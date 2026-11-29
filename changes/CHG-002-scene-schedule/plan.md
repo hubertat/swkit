@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r5
+Revision: r6
 Approved: None
 Related: None
 Blocked on: None
@@ -71,7 +71,7 @@ scheduled and when it is next attempted.
 | Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Assumed (R1-F6) |
 | Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Assumed (R1-F11) |
 | Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Assumed (R2-F1) |
-| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. | Agent | Step 1, AC3 | Assumed (R2-F7) |
+| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. One new requirement: if the config path is a symlink, the directory of its target must be writable by the daemon, otherwise saves fail with a clear error. | Agent | Step 1, AC3 | Assumed (R2-F7) |
 
 ## Proposed solution and scope
 
@@ -260,7 +260,12 @@ not joined on reload or shutdown.
 Whether an occurrence is still to be carried out is decided **once, at
 selection**, inside the scene's selection critical section (`sc.mu`), by
 `eligible(now)`: the occurrence's epoch is still the scheduler's current
-epoch, the clock is plausible, and `0 <= now − due <= 5 min`. The epoch check
+epoch, the clock is plausible, `now` is not before the scheduler's `mark`,
+and `0 <= now − due <= 5 min`. The `mark` comparison catches a rewind that
+the worker's own clock reading sees before the loop's next sample (R5-F2):
+suppression takes effect from the first clock reading that shows the rewind,
+whichever goroutine takes it. (`mark` and `epoch` are read under the
+scheduler's mutex, a leaf below `sc.mu`.) The epoch check
 is what drops an occurrence that was queued, or already taken by the worker
 but not yet selected, when the loop saw the clock go back or become
 implausible; the re-lived span stays silent even for work that was waiting
@@ -315,14 +320,21 @@ device, and a scene blocked in device I/O delays only its own queue. Scenes
 that share a device, a driver lock or call one another interact exactly as
 manual activations do today.
 
-**`Next` (R2-F6, R4-F2).** The published next attempt for a scene is the
-earliest occurrence already handed to its queue and not yet selected or
-dropped, if there is one; otherwise `nextOccurrence(rulesOfScene,
-max(now, mark))`. It is recomputed after each evaluation and whenever a
-worker selects or drops an occurrence, and published under the scheduler's
-own mutex; the state provider reads that snapshot. So an occurrence waiting
-behind blocked work is still shown as next until it is carried out or
-dropped. So after a clock rewind the published time is the first one that
+**`Next` (R2-F6, R4-F2, R5-F1).** `Next(scene, now)` is evaluated when the
+state provider asks, under the scheduler's own mutex, in this order:
+
+1. clock implausible, or behind `mark` → the status says so; while
+   implausible there is no next attempt; while behind `mark` it is
+   `nextOccurrence(rulesOfScene, mark)`;
+2. otherwise the earliest occurrence handed to the scene's queue and not yet
+   selected or dropped, counting only those that would still pass `eligible`
+   (current epoch, within grace), even if a blocked worker has not yet
+   dropped and logged the others;
+3. otherwise `nextOccurrence(rulesOfScene, max(now, mark))`, which the loop
+   caches after each evaluation.
+
+So an occurrence waiting behind blocked work is shown as next only while it
+can still be carried out. So after a clock rewind the published time is the first one that
 will actually be attempted, and while waiting for the clock there is none.
 It is the next *attempt*: an `OnlyFromOff` entry may still be skipped.
 
@@ -389,7 +401,12 @@ Fields:
   sync, rename it over the resolved target, and only then publish the new
   values in memory and trigger the reload. A config path that is a symlink
   stays a symlink and its target is updated, as with today's in-place write
-  (R3-F3). On any failure the file,
+  (R3-F3). New requirement (R5-F3): the directory holding the resolved target
+  must be writable by the daemon. Today that is needed only for the directory
+  of the configured path (the backup is written there); with a symlink into a
+  directory the daemon cannot write, a save now fails with an error naming
+  the target path, leaving disk and memory unchanged, where it used to
+  succeed. On any failure the file,
   the in-memory editable config and its revision are all unchanged. The
   timestamped backup is kept as today. This applies to every field.
 
@@ -409,6 +426,8 @@ Fields:
 - Upgrade: no behaviour change until a schedule is configured.
 - Only the daemon runs schedules. The standalone TUI built from the same
   version displays them and states that they are not running there.
+- If the config path is a symlink, the directory of its target must be
+  writable by the daemon (Q21).
 - An older binary (daemon or standalone TUI) loads a config with schedules,
   ignores them, and removes `Schedules` and `Location` from the file on any
   editor save. Upgrade both binaries together; after a rollback restore the
@@ -505,7 +524,9 @@ tests run with `-race`.
   revision are unchanged and no reload is triggered. A location-only edit
   changes the revision. Saving through a symlinked config path updates the
   target and leaves the link in place; a config with mode 0600 keeps that
-  mode; a config created by the first save under umask 077 gets mode 0600. — config provider tests.
+  mode; a config created by the first save under umask 077 gets mode 0600;
+  a symlink whose target directory is not writable makes the save fail with
+  an error naming the target, disk and memory unchanged. — config provider tests.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -541,6 +562,9 @@ tests run with `-race`.
   at the repeated 08:01: the queued occurrence is dropped (epoch), and so is
   one the worker had already taken but not selected; the same for a
   transition to an implausible clock;
+  (l) the loop has reached 08:02 with an 08:00 occurrence still queued; the
+  clock steps to 08:01 and the worker reaches selection before the loop's
+  next sample: the occurrence is dropped (clock behind the mark);
   (j) a rule with no occurrence today (DST gap; no sunset) is logged once for
   that date with its reason.
   — scheduler tests.
@@ -585,8 +609,11 @@ tests run with `-race`.
   366 days gives the 366-day note; an `OnlyFromOff` entry is still reported;
   preview with draft `lat`/`lon` uses them and without uses the active
   location; `lat` without `lon` is a 400; times carry the controller's
-  offset. With an occurrence queued behind a blocked activation, the
-  published next attempt is that occurrence until it is selected or dropped.
+  offset. With an occurrence queued behind a blocked activation, the next
+  attempt read from the provider is that occurrence while it is still
+  eligible; read again after a rewind, after its grace has passed, and after
+  a transition to an implausible clock, with the worker still blocked, it is
+  no longer reported.
   In the daemon TUI during a short rewind the scene shows the runtime
   next attempt (after the mark) with the clock status, not a forecast label.
   `/api/devices` and `/api/state` include the three fields for a

@@ -309,4 +309,49 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-29): the 3 Major findings are dispositioned as fixed in r5; none rejected or deferred. r5 goes to a confirmation round.
 
+## Round 5
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r5 @ de84d9a
+
+### Round 4 follow-up
+
+- **R4-F1 — Resolved.** AC7(e–g) separates a 20-hour hold, including across reload, from a two-day reset, and equal samples leave the epoch alone. The reload handover bridges a real runtime replacement, and the epoch check fits before scene state publication. `plan.md:224–246,527–533`, `cmd/app/main.go:118–152`, `scene.go:295–320`.
+- **R4-F2 — Resolved for eligible pending work.** `Next` now includes occurrences awaiting selection while immediate steps run synchronously, and AC12 exercises that queue. See R5-F1 for invalidated work. `plan.md:318–327,588–595`, `scene.go:324–348`, `state_provider.go:252–255,590–602`.
+- **R4-F3 — Resolved.** First creation uses 0644 filtered by umask, matching the current write path, and AC3 checks mode 0600 under umask 077. `plan.md:385–391,500–508`, `config_provider.go:276–286,303–309`, `config_provider_test.go:119–143`.
+
+### Findings and dispositions
+
+#### R5-F1 — Major — The next-attempt rule can report an occurrence that the scheduler has invalidated
+
+The pending-first rule keeps a queued or dequeued occurrence visible until a worker selects or drops it (`plan.md:318–327,588–595`). A rewind invalidates it immediately through the epoch check, but a worker blocked in the preceding activation cannot reach that check. For example, in AC7(k) the old 08:00 occurrence still wins over the first occurrence after the 08:02 mark while the worker stays blocked. The same rule can republish pending work during clock suppression if a worker recomputes the snapshot after the loop clears it. The real scene call holds the worker until immediate steps return, and both APIs project provider state directly. `plan.md:221–243,254–270,539–543,353–360`, `scene.go:324–348`, `state_provider.go:252–255,590–602`, `server/control_server.go:230–268`, `server/web_server.go:175–196,215–243`.
+
+Give clock suppression precedence in every publication path. Exclude pending occurrences whose epoch is obsolete or whose grace has expired, even when a blocked worker has yet to drop and log them. Extend AC12 to read the published snapshot while the worker stays blocked through a rewind and a transition to an implausible clock.
+
+**Disposition:** Fixed in r6. `Next` is evaluated at read time: clock status takes precedence, and pending occurrences count only while they would still pass eligibility (AC12).
+
+#### R5-F2 — Major — A worker can select during a rewind before the loop observes it
+
+Q8 says a short rewind suppresses firing until the clock passes the mark. The loop samples at intervals, and the worker checks the epoch, clock plausibility and age without checking the mark (`plan.md:61,208–210,224–243,260–270`). If the loop has reached 08:02, an 08:00 occurrence can still be waiting when the clock steps to 08:01. If the worker reaches selection before the next loop sample, all three checks pass. Selection then publishes the state and schedules its delayed steps, so a later epoch bump comes too late. AC7(k) only covers a rewind the loop observes first. `plan.md:539–543`, `scene.go:295–320,324–348`.
+
+Make the worker compare its selection-time clock reading with a consistent view of the scheduler's mark as well as the epoch. Add a fake-clock case where the worker reaches selection before the loop's next post-rewind sample, and state that suppression depends on a clock reading that sees the rewind.
+
+**Disposition:** Fixed in r6. Eligibility at selection also requires the clock reading not to be before the scheduler's mark; AC7(l) is the reviewer's case.
+
+#### R5-F3 — Major — Saving through a symlink adds a target-directory permission requirement
+
+The atomic-save recipe creates a temporary file in the symlink target's directory and renames over the target (`plan.md:381–394,500–508`). Today the backup is created beside the configured link and `os.WriteFile` opens the target in place. A deployment with a writable config target in a directory managed by another account can therefore edit successfully today if the link's directory is writable. The same save will fail when it tries to create the temporary file beside the target, even though the link and target are unchanged. The daemon runs as `swkit` in the supplied service configuration and accepts a configurable path. `config_provider.go:210–214,276–286,303–320`, `cmd/app/main.go:31,39–46,69–76,203–204`.
+
+Record the resolved target-directory write requirement with Q21 and in the rollout guidance. Specify that the save reports the target-path error and preserves disk and memory when the directory prevents atomic replacement. Cover this case alongside the successful symlink save in AC3.
+
+**Disposition:** Fixed in r6. The target-directory requirement is recorded in Q21 and the rollout notes; the save fails with the target path in the error and leaves disk and memory unchanged (AC3).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-29): the 3 Major findings are dispositioned as fixed in r6; none rejected or deferred. r6 goes to a confirmation round.
+
 ## Decisions

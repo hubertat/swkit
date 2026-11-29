@@ -411,4 +411,71 @@ Outcome: Blocking findings R4-F1, R4-F2, R4-F3 and R4-F4.
 
 Planner follow-up (2026-11-29): r5 replaces the pending-off/retry design with a level-based rule (see "Alternatives considered"). All 9 findings dispositioned as fixed in r5; the behaviour choices behind R4-F3, R4-F4 and R4-F8 are surfaced to the user as Q14, Q13 and Q12. r5 goes to Round 5.
 
+## Round 5
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r5 @ de84d9a
+
+### Round 4 follow-up
+
+- **R4-F1 — Partially resolved.** The error fallback is gone, but a 500 ms scan can still miss a successful Wago poll because both cached reads wait on the lock used for Modbus calls (R5-F1). [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874).
+- **R4-F2 — Resolved.** Readings only update timer state, and a scheduled off must match the deadline and generation after taking the slot, so the direct driver write cannot follow a newer command with a superseded deadline. [state_provider.go:674](../../state_provider.go#L674), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831).
+- **R4-F3 — Resolved by the rule in Q14, awaiting user decision.** A healthy on reading after the trust window starts a full period in both histories, which produce the same Wago output bit. [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R4-F4 — Resolved by the bound in Q13, awaiting user decision.** The drain accounts for one admitted on or off per managed output, including several calls waiting on Grenton's shared gate, and AC9 covers two outputs. [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+- **R4-F5 — Resolved for timed capture and brightness classification.** The accepted command's value takes precedence during the trust window in both decisions, covering delayed Wago readback and the shorter analog pending-level timeout. [timed_control.go:56](../../timed_control.go#L56), [drivers/wago_driver.go:828](../../drivers/wago_driver.go#L828), [dimmable_light.go:267](../../dimmable_light.go#L267).
+- **R4-F6 — Resolved.** A managed timed request installs a new revert only on an accepted write, preserving the previous token on failure and closing the existing unconditional registration path. [timed_control.go:52](../../timed_control.go#L52), [timed_control.go:64](../../timed_control.go#L64).
+- **R4-F7 — Resolved.** Q16 makes raw TUI commands subject to observation, matching the provider's direct driver calls. [state_provider.go:928](../../state_provider.go#L928), [state_provider.go:944](../../state_provider.go#L944).
+- **R4-F8 — Resolved by the daemon-only policy in Q12, awaiting user decision.** The standalone binary stops at `Setup`, so the proposed `startServices` hook gives it no competing timer. [cmd/tui/main.go:65](../../cmd/tui/main.go#L65), [cmd/app/main.go:82](../../cmd/app/main.go#L82).
+- **R4-F9 — Resolved.** Both APIs still take a synchronous snapshot and may wait for a Wago write, which is now consistent with the API contract and AC13. [server/control_server.go:230](../../server/control_server.go#L230), [server/web_server.go:177](../../server/web_server.go#L177), [state_provider.go:202](../../state_provider.go#L202), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831).
+
+### Findings and dispositions
+
+#### R5-F1 — Blocking — The Wago observer can still miss successful polls
+
+Observation and AC6 rely on a scan every 500 ms to see each one-second Wago sample. Both output readers must acquire the same mutex held across Modbus I/O. For example, let a 20 s poll finish just after a scan and a write to another output grab the mutex 450 ms later. A 700 ms write can succeed within the driver's timeout, yet the next scan waits until the snapshot is over one second old and receives an error. A sustained outside-on can then remain unarmed until a later poll, and a shorter one can go undetected despite being present in a successful poll. The validity-only fake in AC6 can pass without exercising this case. [plan.md:225](plan.md#L225), [plan.md:447](plan.md#L447), [drivers/wago_driver.go:20](../../drivers/wago_driver.go#L20), [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:483](../../drivers/wago_driver.go#L483), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874).
+
+**Suggested fix.** Give the observer access to successful Wago poll results independently of the Modbus I/O lock, or state the possibility of missed healthy polls as a limit for user approval. Align the timing claims in Q10 and Q14 with when the observer can actually obtain an eligible reading. Exercise AC6 with a successful poll and a concurrent write that delays the scan past the validity window.
+
+Disposition: Stated as a limit for user approval (Q17) rather than fixed: with a long Wago poll interval a healthy poll can be missed when the driver lock is busy during its one second of validity; with default polling a reading is always available. Timing claims in the intended outcome are aligned; AC6 exercises the missed scan. Lock-free access to poll results needs a Wago driver change and is named as a follow-up option. Awaiting user decision on Q17.
+
+#### R5-F2 — Blocking — Reload can unmap GPIO memory while the observer is reading it
+
+Observation discards results after cancellation but deliberately leaves in-progress reads running. `GpOutput.GetState` reads through go-rpio, whose pin read dereferences the GPIO mapping without taking the lock used by `rpio.Close` to unmap it. `SwKit.Close` closes that driver during reload. An observer admitted just before cancellation can touch unmapped memory and crash the daemon even with HomeKit and the UI idle. This happens during the read, before the canceled result can be discarded, and is separate from Q13's admitted writes. [plan.md:225](plan.md#L225), [plan.md:271](plan.md#L271), [drivers/gpio_driver.go:107](../../drivers/gpio_driver.go#L107), [drivers/gpio_driver.go:229](../../drivers/gpio_driver.go#L229), [swkit.go:531](../../swkit.go#L531), [go-rpio pin read](https://github.com/stianeikeland/go-rpio/blob/v4.6.0/rpio.go#L383-L392), [go-rpio close](https://github.com/stianeikeland/go-rpio/blob/v4.6.0/rpio.go#L767-L779).
+
+**Suggested fix.** Make GPIO observation safe across unmap, for example by excluding new GPIO reads and waiting for its bounded memory read before closing the mapping. Preserve the no-wait rule for drivers with potentially wedged reads. Add a teardown check that holds a GPIO observation at the read boundary and verifies that it cannot access the mapping after close.
+
+Disposition: Fixed in r6. Reads are counted in flight and `Close` waits for them under the same bound before drivers are closed; in-memory reads (GPIO included) finish at once, only a network read blocked past the bound is abandoned (AC9).
+
+#### R5-F3 — Major — An analog brightness touch can write power without the power-write rules
+
+The command mapping uses `touch` when an analog-only light is effectively on and receives a positive brightness target. The actual operation still writes the power channel. Shelly sends `on:true` on this path, and Wago writes a positive value to the same analog register that controls power. The `touch` rule only renews an existing deadline and has no write sequence or trust update. For example, the brightness command can sample on, a wall switch can turn the light off and the observer can sample off, and the brightness write can turn it back on. The overlapping off observation can clear the renewed deadline or make `touch` see no deadline, leaving a commanded on to be picked up later by observation. That contradicts AC5 and the commanded timing guarantee. [plan.md:165](plan.md#L165), [plan.md:195](plan.md#L195), [plan.md:211](plan.md#L211), [plan.md:439](plan.md#L439), [dimmable_light.go:207](../../dimmable_light.go#L207), [dimmable_light.go:233](../../dimmable_light.go#L233), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889).
+
+**Suggested fix.** Specify that analog-only level writes use power-write admission, read invalidation and trust even when the brightness command is classified as a renewal. Define the deadline after an accepted positive write if an off observation has already cleared it. Cover the overlap in AC4 or AC5 and retain the brightness-only rule for a light with a separate power output.
+
+Disposition: Fixed in r6. On an analog-only light every level write is a power write with admission, read invalidation and trust; a positive level sets the deadline regardless of entry state; `touch` is kept only for lights with a separate power output (AC4).
+
+#### R5-F4 — Major — Timed control has no defined revert target when prior state is unavailable
+
+The managed `set_for` path requires a prior effective state outside the trust window but gives no rule for a failed capture. Wago can report stale state during normal operation at long polling intervals while accepting a write. If the implementation retains the present opposite-state fallback, `set_for(off, T)` on an already-off load can succeed and then turn it on at T. AC8 only covers a known prior state or a rejected write, and the provider currently reports success without a result from the timed controller. [plan.md:205](plan.md#L205), [plan.md:249](plan.md#L249), [plan.md:462](plan.md#L462), [timed_control.go:52](../../timed_control.go#L52), [drivers/wago_driver.go:824](../../drivers/wago_driver.go#L824), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [state_provider.go:826](../../state_provider.go#L826).
+
+**Suggested fix.** Specify what a managed timed request does when it has neither a pending revert target nor a usable prior state. Returning a control error before the initial write avoids a guessed revert. Cover a stale read with a driver that would accept the write.
+
+Disposition: Fixed in r6. A managed `set_for` with no pending revert and no usable prior state returns an error before writing (AC8).
+
+#### R5-F5 — Major — HomeKit can acknowledge a repeated on without renewing the timer
+
+The intended outcome includes HomeKit and says a repeated on command restarts the period. The existing accessories use `OnValueRemoteUpdate` to call `SetValue`. In the pinned HAP library, a remote write matching the cached characteristic value returns success before invoking either the write hook or the update callbacks. Thus a second `On=true` while the characteristic is on leaves the original deadline in place. AC4 calls `SetValue` directly and cannot detect this. [plan.md:36](plan.md#L36), [plan.md:44](plan.md#L44), [plan.md:431](plan.md#L431), [light.go:68](../../light.go#L68), [outlet.go:74](../../outlet.go#L74), [dimmable_light.go:189](../../dimmable_light.go#L189), [go.mod:8](../../go.mod#L8), [HAP same-value guard](https://github.com/brutella/hap/blob/v0.0.35/characteristic/c.go#L149-L182), [HAP remote update callback](https://github.com/brutella/hap/blob/v0.0.35/characteristic/bool.go#L48-L56).
+
+**Suggested fix.** Either include a HomeKit path that delivers repeated remote on requests and verify it at the characteristic boundary, or surface the same-value suppression as a user-owned limit and narrow the renewal guarantee.
+
+Disposition: Stated as a limit for user approval (Q18): the HomeKit library suppresses a repeated same-value remote write, so "on again" from HomeKit does not renew; the guarantee and AC4 are narrowed. Awaiting user decision on Q18.
+
+### Outcome
+
+Outcome: Blocking findings R5-F1 and R5-F2.
+
+Planner follow-up (2026-11-29): R5-F2, F3, F4 fixed in r6; R5-F1 and R5-F5 are stated as limits and await user decisions (Q17, Q18). r6 goes to Round 6.
+
 ## Decisions
