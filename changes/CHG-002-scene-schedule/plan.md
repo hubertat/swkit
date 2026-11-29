@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r7
+Revision: r8
 Approved: None
 Related: None
 Blocked on: None
@@ -71,7 +71,7 @@ scheduled and when it is next attempted.
 | Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Assumed (R1-F6) |
 | Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Assumed (R1-F11) |
 | Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Assumed (R2-F1) |
-| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. One new requirement: if the config path is a symlink, the directory of its target must be writable by the daemon, otherwise saves fail with a clear error. | Agent | Step 1, AC3 | Assumed (R2-F7) |
+| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. One new requirement: if the config path is a symlink, the directory of its target must be writable by the daemon, otherwise saves fail with a clear error. Owner, group and mode of the file are kept; where the daemon cannot keep them it writes in place as today. | Agent | Step 1, AC3 | Assumed (R2-F7) |
 
 ## Proposed solution and scope
 
@@ -236,16 +236,25 @@ Each wake:
    instant; ties by state index, then entry index.
 5. `mark = now`. Publish each scene's next attempt.
 
-**Clock samples and epoch (R3-F1, R5-F2, R6-F1).** Every clock reading used
-for a scheduling decision, by the loop or by a worker at selection, is taken
-*while holding the scheduler's mutex* and compared with `mark` there. Samples
-and `mark` updates are therefore totally ordered: a sample below `mark` can
-only mean the wall clock went back, never that the loop moved `mark` after an
-older sample was taken. Whoever takes such a sample first, loop or worker,
-records the rewind: it increments `epoch` and sets the rewind status. `epoch`
-is also incremented on an implausible clock (step 1) and on stop. Every
-occurrence handed to a queue carries the epoch it was found in, so one
-observation of a rewind invalidates all work not yet selected.
+**Clock samples and epoch (R3-F1, R5-F2, R6-F1, R7-F1).** Every clock
+reading used for a scheduling decision, by the loop or by a worker at
+selection, is taken *while holding the scheduler's mutex* and passed through
+one function, `observeClock(now)`, there. Samples and `mark` updates are
+therefore totally ordered. `observeClock` applies, in this order:
+
+1. implausible sample (before 2026-01-01) → enter the waiting-for-clock
+   state, increment `epoch`;
+2. plausible sample while in the waiting state → leave it and set
+   `mark = now` (the fresh baseline; nothing due before it is ever scanned);
+3. sample below `mark` → a rewind: increment `epoch`, set the rewind status,
+   and apply the 25 h rule of step 2 below;
+4. otherwise nothing.
+
+The loop's steps 1 and 2 below are this function seen from the loop; a worker
+runs the same function, so whichever of them first sees an implausible clock
+or a rewind records it for both. Every occurrence handed to a queue carries
+the epoch it was found in, so one such observation invalidates all work not
+yet selected, and work scanned later starts from the new baseline.
 
 Process start sets `mark = now`. On reload `performReload` passes the old
 scheduler's `mark` to the new one, which starts from `max(now, old mark)`.
@@ -266,9 +275,9 @@ Whether an occurrence is still to be carried out is decided **once, at
 selection**, inside the scene's selection critical section (`sc.mu`), by
 the scheduler's `admit(occurrence)`: it locks the scheduler mutex (a leaf
 below `sc.mu`), takes its own clock sample there (the time the scene sampled
-for `changedAt` is not used), applies the rewind rule above, and admits the
-occurrence only if its epoch is the current one, the clock is plausible, and
-`0 <= now − due <= 5 min`. So suppression takes effect from the first clock
+for `changedAt` is not used), runs `observeClock` on it, and admits the
+occurrence only if the scheduler is not waiting for the clock, the
+occurrence's epoch is the current one, and `0 <= now − due <= 5 min`. So suppression takes effect from the first clock
 reading that shows the rewind, and stays in effect for every older
 occurrence even if the clock has returned to `mark` before the loop wakes. The epoch check
 is what drops an occurrence that was queued, or already taken by the worker
@@ -415,7 +424,15 @@ Fields:
   succeed. The existing requirement is kept as well (R6-F3): the save first
   checks that the target file itself can be opened for writing and fails
   otherwise, so a deliberately read-only config is not replaced through the
-  rename. On any failure the file,
+  rename.
+- **Ownership (R7-F2).** A replaced file belongs to the daemon's user and
+  primary group, where today's in-place write keeps the existing owner and
+  group. The save therefore gives the temporary file the existing file's
+  owner and group as well as its mode; if it cannot (the daemon is not
+  allowed to), it does not replace the file but falls back to today's
+  in-place write and logs a warning once. In that fallback a failed write can
+  leave a damaged file as it can today; memory and revision are still
+  restored. On any failure the file,
   the in-memory editable config and its revision are all unchanged. The
   timestamped backup is kept as today. This applies to every field.
 
@@ -537,7 +554,9 @@ tests run with `-race`.
   a symlink whose target directory is not writable makes the save fail with
   an error naming the target, disk and memory unchanged; an existing config
   with mode 0444 in a writable directory is not modified and the save fails,
-  as today. — config provider tests.
+  as today; an existing config whose group differs from the daemon's primary
+  group keeps its group after a save (by chown, or by the in-place fallback
+  when chown is refused, which is simulated in the test). — config provider tests.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -576,6 +595,10 @@ tests run with `-race`.
   (l) the loop has reached 08:02 with an 08:00 occurrence still queued; the
   clock steps to 08:01 and the worker reaches selection before the loop's
   next sample: the occurrence is dropped (clock behind the mark);
+  (n) with the mark at 08:02 and an 08:00 item queued, only the worker
+  samples an implausible clock (item dropped, waiting state entered); the
+  clock recovers to 08:04 before the loop wakes: a rule due at 08:03 does not
+  fire, and scheduling continues from 08:04;
   (m) with the mark at 08:02 a worker samples 08:01 (drops its item and
   records the rewind); the clock returns to 08:02 before the loop wakes and
   the worker takes another 08:00 item: dropped (old epoch); separately, the

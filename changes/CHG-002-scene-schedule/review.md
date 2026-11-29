@@ -399,4 +399,41 @@ Outcome: Blocking finding R6-F1.
 
 Planner follow-up (2026-11-30): all 3 findings dispositioned as fixed in r7; none rejected or deferred. r7 goes to Round 7.
 
+## Round 7
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r7 @ 7e01ff4
+
+### Round 6 follow-up
+
+- **R6-F1 — Resolved for the reported rewind and forward-clock cases.** The worker samples under the scheduler mutex from `pick`, before state publication, and invalidates the old epoch when it sees the rewind first. AC7(m) covers both cases. `scene.go:295–320`, `plan.md:239–248,265–277,579–583`.
+- **R6-F2 — Resolved.** `Next` includes due work in the grace window after the mark, so a provider read before dispatch can expose the 08:00 one-time entry through either API. `state_provider.go:186–194,252–255,590–602`, `server/control_server.go:223–231,257–273`, `server/web_server.go:175–177,215–243`, `plan.md:328–340,628–629`.
+- **R6-F3 — Resolved.** The existing-target write check preserves the permission check made by `os.WriteFile`, and AC3 covers a mode-0444 target in a writable directory. `config_provider.go:276–286,303–321`, `plan.md:415–419,534–540`.
+
+### Findings and dispositions
+
+#### R7-F1 — Blocking — A worker can observe an implausible clock without preventing catch-up
+
+Q8, Q11 and AC7(c) require a fresh baseline when the clock becomes plausible, with no replay before that baseline. The loop has that transition, but `admit` applies the rewind rule and rejects the implausible sample. The plan leaves it unclear whether the worker also enters the waiting-for-clock state (`plan.md:61,64,219–248,265–277,556–557`). A worker can sample a date before 2026 while admitting a queued 08:00 occurrence with the mark at 08:02. If the clock recovers to 08:04 before the next loop sample, the loop can treat an undispatched 08:03 rule as eligible for catch-up. That occurrence would be assigned the new epoch and could publish its state, replace pending timers and apply actions through the normal scene path. `scene.go:295–320,324–348`.
+
+Have both scheduling paths record the waiting-for-clock transition under the scheduler mutex. Give that transition precedence over the rewind branches, invalidate unselected work, and use the first plausible sample to establish the new mark before scanning. Add a fake-clock case where only a worker observes the implausible sample and a rule due before recovery stays unfired.
+
+**Disposition:** Fixed in r8. Loop and workers run the same `observeClock` under the scheduler mutex: an implausible sample enters the waiting state and bumps the epoch whoever sees it, and the first plausible sample afterwards sets the mark before anything is scanned (AC7 n).
+
+#### R7-F2 — Major — Atomic replacement can change who can access an existing config
+
+Q21 and the rollout notes disclose the target-directory requirement, and the save recipe preserves mode bits only (`plan.md:74,399–420,433–443,528–540`). The current in-place write preserves the existing file's owner and group. The replacement inherits the new file's ownership. The supplied daemon runs as `swkit`, and the config can contain `HkPin`. A local filesystem check confirmed that a mode-0640 file kept its group under an in-place write and changed groups after a same-directory replacement that copied the mode. An editor save can therefore revoke access from an existing reader or grant access to a different group, even with a schedule-free config. `config_provider.go:276–286`, `cmd/app/main.go:31,39–46`, `swkit.go:46–49`.
+
+Specify whether atomic save will preserve the target's ownership and access controls or reject replacement when it cannot preserve them. If a documented ownership change is intended, surface it for decision in Q21 and correct the rollout promise. Extend AC3 with an existing file whose group differs from the temporary file's group.
+
+**Disposition:** Fixed in r8. The save keeps owner, group and mode; where the daemon cannot keep them it falls back to today's in-place write with a warning (Q21; AC3).
+
+### Outcome
+
+Outcome: Blocking finding R7-F1.
+
+Planner follow-up (2026-11-30): both findings dispositioned as fixed in r8; none rejected or deferred. r8 goes to Round 8.
+
 ## Decisions

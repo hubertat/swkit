@@ -541,4 +541,67 @@ Outcome: Blocking finding R6-F1.
 
 Planner follow-up (2026-11-30): R6-F1, F2, F3, F5 fixed in r7; R6-F4 stated as a limit under Q11 for the user. r7 goes to Round 7.
 
+## Round 7
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r7 @ 7e01ff4
+
+### Round 6 follow-up
+
+- **R6-F1 — Resolved.** The GPIO fence orders the existing pin reads and writes against unmap even after the controller drain expires. An operation already inside the fence finishes before unmap, and one entering after close returns an error. [plan.md:259](plan.md#L259), [drivers/gpio_driver.go:93](../../drivers/gpio_driver.go#L93), [drivers/gpio_driver.go:107](../../drivers/gpio_driver.go#L107), [drivers/gpio_driver.go:229](../../drivers/gpio_driver.go#L229), [drivers/mcpio_driver.go:71](../../drivers/mcpio_driver.go#L71), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R6-F2 — Partially resolved.** Q14 and AC7 now measure re-arming from the first eligible on read. Q10, Q17 and Observation still overstate when Wago readback is available (R7-F2). [plan.md:81](plan.md#L81), [plan.md:85](plan.md#L85), [plan.md:88](plan.md#L88), [plan.md:250](plan.md#L250), [plan.md:506](plan.md#L506), [drivers/wago_driver.go:483](../../drivers/wago_driver.go#L483), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R6-F3 — Resolved.** Toggle direction and the analog-only on no-op use the shared effective state under the slot, so a member's stale pending level cannot suppress an on after another member's accepted off. AC4 covers that sequence. [plan.md:200](plan.md#L200), [plan.md:484](plan.md#L484), [light.go:145](../../light.go#L145), [dimmable_light.go:399](../../dimmable_light.go#L399), [dimmable_light.go:408](../../dimmable_light.go#L408), [drivers/wago_driver.go:716](../../drivers/wago_driver.go#L716).
+- **R6-F4 — Awaiting user decision (Q11).** The mixed-role limit accurately describes a write through a separate brightness path to a shared analog channel. Q4 now distinguishes that path from analog-only power commands, and AC11 checks the setup warning. [plan.md:75](plan.md#L75), [plan.md:82](plan.md#L82), [plan.md:558](plan.md#L558), [swkit.go:394](../../swkit.go#L394), [dimmable_light.go:207](../../dimmable_light.go#L207), [drivers/wago_driver.go:716](../../drivers/wago_driver.go#L716).
+- **R6-F5 — Partially resolved.** The hook precedes server startup and provider publication, and `cmd/tui` stays inactive. Button subscriptions can already issue device commands during `Setup` (R7-F1). [plan.md:132](plan.md#L132), [cmd/app/main.go:137](../../cmd/app/main.go#L137), [cmd/app/main.go:195](../../cmd/app/main.go#L195), [cmd/tui/main.go:65](../../cmd/tui/main.go#L65), [swkit.go:470](../../swkit.go#L470), [button.go:120](../../button.go#L120).
+
+### Findings and dispositions
+
+#### R7-F1 — Major — Button commands can reach managed devices during `Setup`
+
+The startup rule and AC14 cover publication through the provider. `Setup` also constructs buttons and `NewButton` immediately subscribes to the emitter. MCP23017 and Wago start their detectors during driver setup, and a callback can run a button's on action before `Setup` returns. A button with HomeKit disabled can take this path without waiting for accessory initialization. That command bypasses active auto-off under r7, so a lagging driver can delay the start of the period. The same gap exists when the replacement instance is being set up on reload. [plan.md:132](plan.md#L132), [plan.md:578](plan.md#L578), [swkit.go:335](../../swkit.go#L335), [swkit.go:470](../../swkit.go#L470), [button.go:120](../../button.go#L120), [button.go:139](../../button.go#L139), [actions.go:12](../../actions.go#L12), [drivers/mcpio_driver.go:175](../../drivers/mcpio_driver.go#L175), [drivers/wago_driver.go:300](../../drivers/wago_driver.go#L300).
+
+**Suggested fix.** Enable managed command admission before daemon button callbacks can dispatch, or defer their dispatch until admission is active. Keep the standalone TUI path inactive. Exercise an event from an already-running emitter at the setup boundary with lagging readback in AC14.
+
+Disposition: Fixed in r8. Activation is decided before `Setup` (`EnableAutoOff`), so entries admit commands from device construction, before buttons subscribe; `StartAutoOff` is removed (AC14).
+
+#### R7-F2 — Major — Default Wago polling still has no read-availability guarantee
+
+Q17 says valid Wago readings are continuous at the default interval, and Observation says one is always available. The 10 ms default schedules polls. The one-second validity is measured from the last successful poll. For example, an output write can hold the same mutex the getter needs long enough that the cached reading is stale by the time the getter acquires it, even at the default interval. Q10 also says outside changes are noticed after 30 s, although its own Wago formula can produce a longer window and an observer still has to obtain an eligible sample. These claims overstate the outside-switch timing a user would approve. Q14's re-arming rule already accounts for unavailable readings. [plan.md:49](plan.md#L49), [plan.md:81](plan.md#L81), [plan.md:88](plan.md#L88), [plan.md:250](plan.md#L250), [drivers/wago_driver.go:20](../../drivers/wago_driver.go#L20), [drivers/wago_driver.go:297](../../drivers/wago_driver.go#L297), [drivers/wago_driver.go:483](../../drivers/wago_driver.go#L483), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831).
+
+**Suggested fix.** Say that fast successful polls normally keep the cache fresh. Apply the driver-specific trust window throughout and measure discovery from the first usable reading after it. Keep the missed-poll case in AC6.
+
+Disposition: Fixed in r8 by correcting the claims: fast successful polling normally keeps a Wago reading available, without guarantee (Q17); Q10's consequence refers to the driver-specific window and the first usable reading.
+
+#### R7-F3 — Major — A separate brightness driver can stall power expiry
+
+The slot serializes timer changes, and separate brightness writes renew a running timer on success. The plan leaves open whether the slot surrounds the brightness write or only the renewal. A DimmableLight can use GPIO for power and Wago for brightness. Holding the power slot while writing brightness then puts the GPIO expiry behind the Modbus call. If that call wedges, an independently writable GPIO output can stay on indefinitely. This affects normal expiry as well as reload. [plan.md:164](plan.md#L164), [plan.md:210](plan.md#L210), [plan.md:232](plan.md#L232), [swkit.go:394](../../swkit.go#L394), [swkit.go:410](../../swkit.go#L410), [dimmable_light.go:218](../../dimmable_light.go#L218), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889).
+
+**Suggested fix.** Define the order between separate brightness or colour writes and expiry. One option is to take the power slot only for renewal after the separate driver call succeeds. An expiry that already cleared the deadline then leaves nothing to renew. Exercise a blocked brightness write with an independently writable power output.
+
+Disposition: Fixed in r8. A separate brightness or colour write is made outside the power slot; `touch` takes the slot only afterwards, for the renewal (AC4).
+
+#### R7-F4 — Major — A rejected expiry can discard a pending revert to off
+
+Q6 describes cancelling a revert when auto-off switches the device off. The runtime cancels on expiry admission, before knowing whether the off succeeded. With an initially off load, `set_for(on, 6s)` and a 5 s auto-off period, an off rejection at 5 s cancels the pending off at 6 s. The retry is due at 10 s under the planned rule. The existing timed controller captures and schedules the original off state, so the change can extend a timed on beyond its requested duration even if the driver would accept off at 6 s. [plan.md:77](plan.md#L77), [plan.md:188](plan.md#L188), [plan.md:210](plan.md#L210), [plan.md:300](plan.md#L300), [plan.md:516](plan.md#L516), [timed_control.go:52](../../timed_control.go#L52), [timed_control.go:64](../../timed_control.go#L64).
+
+**Suggested fix.** Align Q6 and AC8 with the cancellation policy on a rejected expiry. If admission always cancels, state that the requested revert is lost even on rejection. If a pending revert to off remains valid on rejection, specify that outcome and test it.
+
+Disposition: Fixed in r8. The pending revert is removed only when the expiry's off is accepted; on rejection it is kept (Q6; AC8).
+
+#### R7-F5 — Minor — An admitted write can recreate timers after shutdown cancels them
+
+`Close` marks the controller closed and cancels timers before draining in-flight calls. The write result table can then arm another deadline, and a successful initial `set_for` can register a revert after cancellation. Grenton can return a successful write after the drain expires because it waits at the gate and driver `Close` leaves the old path usable. The closed admission check prevents the new callbacks from writing power, but the old instance can be retained by live timers after teardown. The existing timed `Close` cancels only entries already registered. [plan.md:177](plan.md#L177), [plan.md:291](plan.md#L291), [plan.md:312](plan.md#L312), [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [timed_control.go:78](../../timed_control.go#L78).
+
+**Suggested fix.** Make write completion and timed revert registration respect the same closed state used for cancellation. Allow an admitted write to finish and release its in-flight count while preventing it from publishing a deadline or scheduling a revert. Verify both cases with AC9's late release.
+
+Disposition: Fixed in r8. A write that completes after close sets no deadline and registers no revert (AC9).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): the 4 Major and 1 Minor findings are dispositioned as fixed in r8; none rejected or deferred. r8 goes to a confirmation round.
+
 ## Decisions
