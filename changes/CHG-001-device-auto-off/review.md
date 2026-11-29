@@ -313,4 +313,102 @@ Outcome: Blocking findings R3-F1, R3-F2, R3-F4 and R3-F6.
 
 Planner follow-up (2026-11-29): R3-F1, F3–F8 dispositioned as fixed in r4. R3-F2 is not fixed and awaits a user decision (Q15); R3-F6's residual is a user decision (Q13). r4 goes to Round 4.
 
+## Round 4
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r4 @ 33721e3
+
+### Round 3 follow-up
+
+- **R3-F1 — Partially resolved.** Accepted retries leave a confirmation window, but the observer can still miss valid Wago samples and retry a successful off (R4-F1). [drivers/wago_driver.go:297](../../drivers/wago_driver.go#L297), [drivers/wago_driver.go:490](../../drivers/wago_driver.go#L490), [drivers/wago_driver.go:824](../../drivers/wago_driver.go#L824), [drivers/wago_driver.go:882](../../drivers/wago_driver.go#L882).
+- **R3-F2 — Awaiting user decision (Q15).** The limit is accurate: reads return the cached component bit and use device-wide health, which a partial status update can refresh. [drivers/shelly/shelly_device.go:193](../../drivers/shelly/shelly_device.go#L193), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222), [drivers/shelly/shelly_device.go:294](../../drivers/shelly/shelly_device.go#L294), [drivers/shelly/shelly_device.go:340](../../drivers/shelly/shelly_device.go#L340).
+- **R3-F3 — Resolved.** Expiry validation and write admission are atomic, as are completion and the timer update, so a read of Wago's independently updated cache cannot apply in either gap. [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R3-F4 — Resolved.** Putting capture, the initial write and token registration under the same slot preserves the order of the existing timed operation relative to expiry, with the revert scheduled after the write. [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:64](../../timed_control.go#L64).
+- **R3-F5 — Resolved for the same output.** All members share the entry and revert key. Q11 accurately describes the distinct Shelly digital and analog outputs that both control the same component. [drivers/wago_driver.go:682](../../drivers/wago_driver.go#L682), [drivers/shelly_driver.go:790](../../drivers/shelly_driver.go#L790), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874), [drivers/shelly_driver.go:899](../../drivers/shelly_driver.go#L899).
+- **R3-F6 — Partially resolved.** Atomic admission covers on and off writes and refuses queued commands. Q13 includes finite Grenton gate waits but understates how many admitted calls can outlive the drain (R4-F4). [drivers/grentonio_driver.go:182](../../drivers/grentonio_driver.go#L182), [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+- **R3-F7 — Resolved.** Driver synchronization and targeted race tests are prerequisites for mock output state, Grenton refresh and Shelly late matching. [drivers/mock_io_driver.go:27](../../drivers/mock_io_driver.go#L27), [drivers/mock_io_driver.go:73](../../drivers/mock_io_driver.go#L73), [drivers/grentonio_driver.go:236](../../drivers/grentonio_driver.go#L236), [drivers/shelly_driver.go:311](../../drivers/shelly_driver.go#L311), [drivers/shelly_driver.go:856](../../drivers/shelly_driver.go#L856).
+- **R3-F8 — Resolved.** `touch` leaves `offPending` and `idle` alone, so the brightness-only write on a light with a separate digital power output cannot rearm it. [dimmable_light.go:202](../../dimmable_light.go#L202), [dimmable_light.go:220](../../dimmable_light.go#L220).
+
+### Findings and dispositions
+
+#### R4-F1 — Blocking — Wago confirmation can still miss healthy polls
+
+Q10 increases the trust window for long Wago poll intervals, but the driver rejects both digital and analog snapshots over one second old. The one-second observer reads entries sequentially and has no guarantee of reaching each one within that second after a successful poll. It can miss eligible samples on a healthy 20-second setup. With longer supported intervals, the 30-second error fallback can also fire before the next successful poll. The timing change can therefore leave an outside-on unobserved or cause a redundant off after a successful one. A fake that keeps a 20-second snapshot readable throughout the interval can pass AC7(e) while missing this behavior. [plan.md:71](plan.md#L71), [plan.md:210](plan.md#L210), [plan.md:236](plan.md#L236), [plan.md:471](plan.md#L471), [drivers/wago_driver.go:22](../../drivers/wago_driver.go#L22), [drivers/wago_driver.go:149](../../drivers/wago_driver.go#L149), [drivers/wago_driver.go:297](../../drivers/wago_driver.go#L297), [drivers/wago_driver.go:490](../../drivers/wago_driver.go#L490), [drivers/wago_driver.go:824](../../drivers/wago_driver.go#L824), [drivers/wago_driver.go:882](../../drivers/wago_driver.go#L882).
+
+**Suggested fix.** Define how the observer obtains a usable Wago sample at supported poll intervals and give a healthy poll an opportunity to complete before the fallback retries. Exercise AC7(e) with the real freshness check or an equivalent fake and a poll phase the independent observer would miss.
+
+Disposition: Fixed in r5. The observer reads every 500 ms, so Wago's one-second validity after each poll is always sampled; there is no error-triggered retry any more. AC6 uses a fake with the real validity rule.
+
+#### R4-F2 — Blocking — A retry can supersede a newer on command
+
+The reading rule can select a retry under the controller mutex before taking the slot. A new `SetValue(true)` can take the slot next, succeed and arm a full period. The queued retry then takes the slot and the shared write admission checks only `closed`, allowing the obsolete off to turn the output back off. The same gap exists for the timeout fallback. The provider allows these requests to overlap and the driver will execute the late off. This contradicts the stated supersession rule in AC7(a). [plan.md:165](plan.md#L165), [plan.md:196](plan.md#L196), [plan.md:210](plan.md#L210), [plan.md:462](plan.md#L462), [state_provider.go:674](../../state_provider.go#L674), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831).
+
+**Suggested fix.** Bind read-triggered and timeout retries to the pending off attempt. With the slot held, revalidate that attempt and mark the write in flight in one controller-mutex operation. Add a barrier case where a newer on wins the slot before each kind of retry.
+
+Disposition: Fixed in r5 by removing read-triggered and fallback retries. The only delayed writes are timer callbacks, which are admitted under the slot only if the entry still has their deadline and `timerGen` ("Power write" step 1).
+
+#### R4-F3 — Blocking — A successful off followed by an outside on can be retried as a failed off
+
+AC11 promises a full new period after an outside switch-on following expiry. If the first off succeeds and the load is switched on at the wall during the trust window, the first eligible reading says on and the plan retries the previous off. This can happen with accurate Wago readback, since the observer deliberately ignores the intermediate off and the driver returns the current bit. The same eligible on can also mean the first off never happened. The plan promises to retry in one case and give a full period in the other, but it has no observation that distinguishes them. [plan.md:47](plan.md#L47), [plan.md:196](plan.md#L196), [plan.md:210](plan.md#L210), [plan.md:508](plan.md#L508), [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+
+**Suggested fix.** Choose the behavior for an outside on before off confirmation. If pending off takes precedence, surface that consequence for approval and narrow AC11 to an outside on after confirmation. If the new activation must win, define the observation evidence needed to distinguish it from an undelivered off. Test the chosen behavior with an outside on during confirmation.
+
+Disposition: Fixed in r5 by choosing the behaviour: the pending-off state is removed; a device read on after an auto-off gets a new full period whether the off failed or someone switched it on. The cost for an undelivered off is surfaced as Q14 for the user (AC7 b, c).
+
+#### R4-F4 — Blocking — Q13 understates the number of old writes that can outlive reload
+
+Q13 and the shutdown text describe one residual write. The slot limits admission per output, so several outputs can already have admitted writes when `Close` marks the controller closed. Even one Grenton driver can have several calls inside `Set`, waiting on its gate. Its `Close` leaves those paths usable while reload sets up the replacement. Several old writes can land, including ons for outputs the replacement no longer controls. AC9 exercises only one output. [plan.md:74](plan.md#L74), [plan.md:152](plan.md#L152), [plan.md:281](plan.md#L281), [plan.md:495](plan.md#L495), [drivers/grentonio_driver.go:52](../../drivers/grentonio_driver.go#L52), [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+
+**Suggested fix.** State the bound per entry and the aggregate exposure in Q13 and shutdown, including a late on when the new instance lacks the old timer. Extend AC9 to cover two concurrently admitted entries and a queued command that is refused.
+
+Disposition: Fixed in r5. Q13 and the shutdown text state the bound as one write per managed output, on or off, including a late on for a device whose auto-off was removed; AC9 uses two outputs and queued commands.
+
+#### R4-F5 — Major — Command decisions can use readback that the entry still distrusts
+
+The slot orders operations, but the plan does not define which power state timed prior-state capture and analog-only brightness classification use during the trust window. For example, a Wago `SetValue(true)` can be accepted while `GetState` still says off. An immediate `set_for(off, T)` then captures off and leaves the load off at T, contrary to AC8's restore-on history. On an analog-only Shelly light, an off report can arrive after the existing three-second pending-level override has elapsed. A positive brightness command during that gap can turn the light back on while the cached bit still says on, get classified as `touch`, and leave the old `offPending` retry in force instead of starting the AC4 period. Both cases can occur within the planned trust window. [plan.md:175](plan.md#L175), [plan.md:221](plan.md#L221), [plan.md:263](plan.md#L263), [plan.md:443](plan.md#L443), [plan.md:483](plan.md#L483), [timed_control.go:56](../../timed_control.go#L56), [drivers/wago_driver.go:828](../../drivers/wago_driver.go#L828), [dimmable_light.go:102](../../dimmable_light.go#L102), [dimmable_light.go:267](../../dimmable_light.go#L267), [drivers/shelly/shelly_device.go:193](../../drivers/shelly/shelly_device.go#L193), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874).
+
+**Suggested fix.** Define the effective power state used for these command decisions under the slot during the trust window, including how an accepted off differs from a rejected off that left the entry overdue. Add lagging-driver cases to AC4 and AC8.
+
+Disposition: Fixed in r5. An effective power state (trusted value inside the window, raw reading otherwise) is defined for decisions under the slot and used by timed prior-state capture and analog-only brightness classification (AC4, AC8).
+
+#### R4-F6 — Major — A rejected timed write can still schedule a power change
+
+The timed sequence registers a revert after the initial write without conditioning registration on success. The existing implementation also schedules unconditionally because `SetValue` returns no error, but r4 introduces an error-returning write and says rejection leaves a pending off in force. An overdue load can already be physically off while confirmation is pending. A rejected `set_for(on, T)` can capture off and install a revert that runs before the retry, issuing an ordinary off and clearing `offPending` without confirmation. If prior-state capture fails and keeps the current opposite-state fallback, a rejected `set_for(off, T)` can instead schedule a future on. [plan.md:165](plan.md#L165), [plan.md:263](plan.md#L263), [plan.md:453](plan.md#L453), [timed_control.go:52](../../timed_control.go#L52), [timed_control.go:64](../../timed_control.go#L64).
+
+**Suggested fix.** Specify that a refused or rejected initial member write leaves existing timed bookkeeping intact and creates no new revert. Cover both a rejected first timed request and a rejected replacement in AC8.
+
+Disposition: Fixed in r5. A refused or rejected initial timed write registers no revert and leaves existing bookkeeping intact (AC8).
+
+#### R4-F7 — Major — TUI raw I/O power writes bypass the entry slot
+
+The TUI's I/O controls and config picker call provider methods that write directly through the driver. Wago's digital toggle can switch the same channel as a configured device, and a raw analog write can energize a Wago analog-only light. Neither control reaches `SetValue`, `Toggle` or `SetBrightness` on the device, so it can switch on while an older deadline remains armed or race past the old instance's admission gate. The plan lists TUI commands under the commanded guarantee and does not say which policy applies to these writes. [plan.md:44](plan.md#L44), [plan.md:130](plan.md#L130), [plan.md:221](plan.md#L221), [ui/tui/tui.go:785](../../ui/tui/tui.go#L785), [ui/tui/tui.go:929](../../ui/tui/tui.go#L929), [ui/tui/tui.go:973](../../ui/tui/tui.go#L973), [state_provider.go:928](../../state_provider.go#L928), [state_provider.go:944](../../state_provider.go#L944), [drivers/wago_driver.go:999](../../drivers/wago_driver.go#L999), [drivers/wago_driver.go:1023](../../drivers/wago_driver.go#L1023).
+
+**Suggested fix.** Specify whether raw TUI writes to managed power outputs use the entry or follow the outside-observation rules. If raw writes are excluded from command ordering, state that limit in the TUI and reload guarantees and account for the old deadline that may still fire.
+
+Disposition: Fixed in r5 by stating the policy: raw I/O writes bypass devices and follow the outside-observation rules (Q16, interpretation section).
+
+#### R4-F8 — Major — Concurrent daemon and standalone timers can cut short a renewed period
+
+Q12 calls concurrent enforcement harmless because off is idempotent. The daemon and standalone TUI each call `Setup` on their own instance and can arm at different times. After the daemon's earlier expiry switches the output off, a new daemon on can complete before the TUI's later expiry. If the TUI has not observed the intervening off, its old deadline switches the load off again, cutting short the daemon's renewed period. This uses the plan's ordinary between-observations behavior. [plan.md:51](plan.md#L51), [plan.md:73](plan.md#L73), [plan.md:121](plan.md#L121), [cmd/app/main.go:57](../../cmd/app/main.go#L57), [cmd/tui/main.go:65](../../cmd/tui/main.go#L65).
+
+**Suggested fix.** Correct Q12 to describe the overlapping-controller consequence and specify whether concurrent enforcement is supported. Standalone operation with sole control of the output can still use the proposed `Setup` observer.
+
+Disposition: Fixed in r5. Auto-off runs only in the daemon; the standalone TUI shows the setting and says timers are not running (Q12, user-owned assumption; AC14).
+
+#### R4-F9 — Major — The API can block behind the off write it is meant to report
+
+AC7(d) requires an overdue response while the first off write is blocked. Both endpoints call the synchronous state provider, which reads driver readiness and power before returning a snapshot. Wago's `Set` holds the driver mutex across the network write, and both readiness and state reads need that mutex. The entry can already be overdue internally while the API request waits for the write to finish. A fake with independently readable state can pass AC7(d) without exercising this case. [plan.md:301](plan.md#L301), [plan.md:470](plan.md#L470), [server/control_server.go:230](../../server/control_server.go#L230), [server/web_server.go:177](../../server/web_server.go#L177), [state_provider.go:202](../../state_provider.go#L202), [state_provider.go:413](../../state_provider.go#L413), [drivers/wago_driver.go:132](../../drivers/wago_driver.go#L132), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831).
+
+**Suggested fix.** Require immediate overdue state in the controller and overdue in API snapshots that complete, or explicitly give the API a path that can return while driver reads are blocked. Align AC7(d) with that contract.
+
+Disposition: Fixed in r5 by removing the claim: there is no overdue state, and the plan states that state snapshots still read drivers synchronously as today.
+
+### Outcome
+
+Outcome: Blocking findings R4-F1, R4-F2, R4-F3 and R4-F4.
+
+Planner follow-up (2026-11-29): r5 replaces the pending-off/retry design with a level-based rule (see "Alternatives considered"). All 9 findings dispositioned as fixed in r5; the behaviour choices behind R4-F3, R4-F4 and R4-F8 are surfaced to the user as Q14, Q13 and Q12. r5 goes to Round 5.
+
 ## Decisions

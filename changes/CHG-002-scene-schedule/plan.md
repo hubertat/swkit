@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r4
+Revision: r5
 Approved: None
 Related: None
 Blocked on: None
@@ -221,7 +221,8 @@ Each wake:
 1. If the clock is before 2026-01-01: do nothing, publish no next attempt and
    the status "waiting for clock" (Q11). On the first plausible reading set
    `mark = now` and continue at the next wake.
-2. If `now <= mark` (the clock went back): nothing is due. If `mark − now`
+2. If `now == mark`: nothing is due; no other effect. If `now < mark` (the
+   clock went back): nothing is due. If `mark − now`
    is more than 25 h the earlier clock is taken to have been wrong: log at
    Warn and set `mark = now`. Otherwise log once and wait until the clock
    passes `mark` again; schedules that fall in the re-lived span do not fire
@@ -236,7 +237,8 @@ Each wake:
 5. `mark = now`. Publish each scene's next attempt.
 
 **Epoch (R3-F1).** The scheduler also keeps a counter, `epoch`, that it
-increments whenever it observes a clock rewind (step 2, either branch), an
+increments whenever it observes a clock rewind (`now < mark`, either
+branch of step 2), an
 implausible clock (step 1) or its own stop. Every occurrence handed to a
 queue carries the epoch it was found in.
 
@@ -313,10 +315,14 @@ device, and a scene blocked in device I/O delays only its own queue. Scenes
 that share a device, a driver lock or call one another interact exactly as
 manual activations do today.
 
-**`Next` (R2-F6).** After each evaluation the loop computes
-`nextOccurrence(rulesOfScene, max(now, mark))` per scene and publishes the
-results under the scheduler's own mutex; the state provider reads that
-snapshot. So after a clock rewind the published time is the first one that
+**`Next` (R2-F6, R4-F2).** The published next attempt for a scene is the
+earliest occurrence already handed to its queue and not yet selected or
+dropped, if there is one; otherwise `nextOccurrence(rulesOfScene,
+max(now, mark))`. It is recomputed after each evaluation and whenever a
+worker selects or drops an occurrence, and published under the scheduler's
+own mutex; the state provider reads that snapshot. So an occurrence waiting
+behind blocked work is still shown as next until it is carried out or
+dropped. So after a clock rewind the published time is the first one that
 will actually be attempted, and while waiting for the clock there is none.
 It is the next *attempt*: an `OnlyFromOff` entry may still be skipped.
 
@@ -378,7 +384,8 @@ Fields:
   running instance, and a reload can read a half-written file. It is changed
   to: build the new config in a copy, marshal it, resolve the config path
   through any symlinks, write a temporary file in the resolved target's
-  directory with the existing file's permission bits (0644 for a new file),
+  directory with the existing file's permission bits (for a new file: created
+  with mode 0644 subject to the process umask, as `os.WriteFile` does today),
   sync, rename it over the resolved target, and only then publish the new
   values in memory and trigger the reload. A config path that is a symlink
   stays a symlink and its target is updated, as with today's in-place write
@@ -498,7 +505,7 @@ tests run with `-race`.
   revision are unchanged and no reload is triggered. A location-only edit
   changes the revision. Saving through a symlinked config path updates the
   target and leaves the link in place; a config with mode 0600 keeps that
-  mode. — config provider tests.
+  mode; a config created by the first save under umask 077 gets mode 0600. — config provider tests.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -517,12 +524,13 @@ tests run with `-race`.
   (c) process start, reload (mark handed over), and the transition from an
   implausible clock attempt nothing due earlier;
   (d) a jump of a year evaluates only the 5-minute window and logs one line;
-  (e) after occurrences on three dates, the clock goes back two days: nothing
-  fires until the clock passes the mark again, including an occurrence that
-  was dropped as too late before the rewind; then scheduling resumes;
+  (e) the clock goes back 20 hours, across a date boundary, over a span that
+  contains two attempted occurrences and one dropped as too late: nothing
+  fires until the clock passes the mark again; then scheduling resumes;
   (f) the same rewind after an unchanged reload behaves the same;
-  (g) a rewind of more than 25 h resets the mark, logs at Warn, and
-  scheduling continues from the new time;
+  (g) a rewind of two days (more than 25 h) resets the mark, logs at Warn,
+  and scheduling continues from the new time; two equal consecutive clock
+  samples change nothing and do not drop an occurrence waiting for selection;
   (h) two occurrences of one scene with the same due instant run in config
   order; an earlier unconditional entry and a later `OnlyFromOff` entry both
   late run in due order, each with its own check;
@@ -577,7 +585,9 @@ tests run with `-race`.
   366 days gives the 366-day note; an `OnlyFromOff` entry is still reported;
   preview with draft `lat`/`lon` uses them and without uses the active
   location; `lat` without `lon` is a 400; times carry the controller's
-  offset. In the daemon TUI during a short rewind the scene shows the runtime
+  offset. With an occurrence queued behind a blocked activation, the
+  published next attempt is that occurrence until it is selected or dropped.
+  In the daemon TUI during a short rewind the scene shows the runtime
   next attempt (after the mark) with the clock status, not a forecast label.
   `/api/devices` and `/api/state` include the three fields for a
   scene with a next attempt and omit them otherwise. A state read and a

@@ -264,4 +264,49 @@ Outcome: Blocking finding R3-F1.
 
 Planner follow-up (2026-11-29): all 3 findings dispositioned as fixed in r4. None rejected or deferred. r4 goes to Round 4.
 
+## Round 4
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r4 @ 33721e3
+
+### Round 3 follow-up
+
+- **R3-F1 — Resolved.** The epoch check fits in `pick` under `sc.mu`, before state publication and timer cancellation. AC7(k) covers both queued and dequeued work when the scheduler observes a rewind. `scene.go:295–320,324–348`, `plan.md:238–241,258–270,531–535`.
+- **R3-F2 — Resolved.** `ScheduleForecastOnly` lets the shared TUI model label standalone forecasts and display daemon rewind status alongside the runtime next time. AC12 covers the daemon case. `cmd/tui/main.go:65–79`, `cmd/app/main.go:344–352`, `server/ssh_server.go:203–214`, `ui/tui/tui.go:862–871`, `plan.md:337–346,580–581`.
+- **R3-F3 — Resolved.** Renaming over the resolved target with its existing permission bits preserves the link and target mode of the current write path. AC3 covers both. `config_provider.go:276–286,303–320`, `plan.md:375–387,499–501`.
+
+### Findings and dispositions
+
+#### R4-F1 — Major — Rewind detection and verification disagree with Q8
+
+Q8 and loop step 2 reset the mark after a rewind greater than 25 h, while AC7(e–f) expects a two-day rewind to preserve the mark, including across reload (`plan.md:61,224–228,521–525`). Two ordinary 24-hour days already exceed the threshold. Step 2 also treats `now == mark` as a rewind, so an unchanged clock reading bumps the new epoch and can discard a queued occurrence that is still within grace (`plan.md:224–228,238–241,258–270`). The real reload replaces the runtime, so AC7(f) exercises the same policy through the handover. A dropped occurrence never reaches the scene's state publication or actions. `cmd/app/main.go:118–152`, `scene.go:300–320,339–348`.
+
+Use a rewind of at most 25 h in AC7(e–f), with a previously dropped occurrence inside that span. Keep AC7(g) for the reset case. Let `now == mark` leave the epoch and rewind status as they were, and test two equal samples with work waiting for selection.
+
+**Disposition:** Fixed in r5. AC7(e–f) use a 20-hour rewind with a dropped occurrence in the span; AC7(g) keeps the reset case with a two-day rewind; `now == mark` has no effect and is tested with work waiting for selection.
+
+#### R4-F2 — Major — The next-attempt time omits occurrences still awaiting selection
+
+The scheduler hands occurrences to workers, advances `mark`, and publishes the first instant strictly after it, while the API contract calls that value what the daemon will attempt next (`plan.md:229–236,252–279,316–333`). For example, the 08:00 occurrence can sit behind blocked scene work and still select at 08:03, while the UI already displays tomorrow or omits the field for a one-time rule. This is possible because an activation makes its device calls synchronously and the worker waits for that call to return before taking the next item. The state and control API project whatever the provider publishes. `scene.go:324–348`, `state_provider.go:252–255,590–602`, `server/web_server.go:215–243`, `server/control_server.go:230–268`.
+
+Define the published time as the next occurrence the scheduler can enqueue after its last scan and label it accordingly. If the UI should show the next pending activation, give that status its own contract and cover a blocked worker with an occurrence awaiting selection in AC12.
+
+**Disposition:** Fixed in r5. The published next attempt is the earliest occurrence still awaiting selection, else the next one after the mark; recomputed when a worker selects or drops (AC12).
+
+#### R4-F3 — Major — The new-file mode can override a restrictive umask
+
+The atomic-save recipe specifies mode 0644 for a new file and AC3 checks only the mode of an existing target (`plan.md:375–387,493–501`). The current `os.WriteFile(..., 0644)` applies the process umask when creating a file. The backup path explicitly allows an absent config and a provider test saves to a fresh path. Applying literal 0644 to the temporary file before renaming would make a recreated config containing `HkPin` readable to other local users under an installation's `077` umask, where the current provider creates mode 0600. `config_provider.go:276–286,303–309`, `config_provider_test.go:119–143`, `swkit.go:46`.
+
+Specify that the new-file default is 0644 filtered by the process umask. Extend AC3 to cover creation with a restrictive umask as well as replacement of an existing file.
+
+**Disposition:** Fixed in r5. A new config file is created with 0644 subject to the umask; AC3 covers creation under umask 077.
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-29): the 3 Major findings are dispositioned as fixed in r5; none rejected or deferred. r5 goes to a confirmation round.
+
 ## Decisions
