@@ -3,7 +3,7 @@ Status: Draft
 Revision: r8
 Approved: None
 Related: None
-Blocked on: None
+Blocked on: independent review of r8 (reviewer usage limit, resets 2026-11-30 03:54)
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome

@@ -436,4 +436,6 @@ Outcome: Blocking finding R7-F1.
 
 Planner follow-up (2026-11-30): both findings dispositioned as fixed in r8; none rejected or deferred. r8 goes to Round 8.
 
+Planner note (2026-11-30): Round 8 on r8 @ fed6ab1 has not been run. The reviewer (Codex) reached its usage limit and fell back to a different model (GPT-6-Luna), whose reply was unusable and is discarded. Last valid outcome: Round 7, blocking finding R7-F1, which r8 addresses but no reviewer has yet confirmed. Rounds 4 and 5 ended Ready for approval.
+
 ## Decisions

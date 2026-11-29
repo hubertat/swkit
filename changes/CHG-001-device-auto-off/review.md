@@ -604,4 +604,6 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): the 4 Major and 1 Minor findings are dispositioned as fixed in r8; none rejected or deferred. r8 goes to a confirmation round.
 
+Planner note (2026-11-30): Round 8 on r8 @ fed6ab1 has not been run. The reviewer (Codex) reached its usage limit and fell back to a different model (GPT-6-Luna), whose reply claimed a round had been appended although nothing was written; that reply is discarded. Last valid outcome: Round 7, Ready for approval on r7. r8 differs from r7 only by the fixes recorded in the Round 7 dispositions.
+
 ## Decisions
