@@ -119,4 +119,99 @@ Outcome: Blocking findings R1-F1, R1-F2, R1-F3, R1-F4.
 
 Planner follow-up (2026-11-29): all 13 findings dispositioned as fixed in r2; none rejected or deferred. r2 goes to Round 2.
 
+## Round 2
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r2 @ 1d76900
+
+### Round 1 follow-up
+
+- **R1-F1 — Partially resolved.** The bounded per-scene queue and FIFO ticket release address accumulation and ticket progress. The scheduled cancellation path still fails for nested activations, and the worker's staleness check misses the scene's own FIFO. See R2-F1, R2-F4 and R2-F5. `scene.go:295–347,378–400,413–447`, `swkit.go:523–538`.
+- **R1-F2 — Partially resolved.** Recording consumption before dispatch, handing history over at reload, and sorting by due time then config order address the ordinary rewind and tie cases. The window and history disagree about late drops, and distinct rules can share a key. See R2-F2 and R2-F3. `cmd/app/main.go:118–152`, `swkit.go:425–430`, `scene.go:156–169`.
+- **R1-F3 — Resolved.** Preflight runs before service cancellation on reload and before driver setup for direct callers. It has the top-level coordinates that `NewScene` lacks. AC1 and AC2 cover rejection, explicit zero coordinates, and survival of the old runtime. `cmd/app/main.go:118–141`, `swkit.go:283–286,329–339`, `scene.go:137–153`.
+- **R1-F4 — Resolved.** The shared civil-day resolver, endpoint ownership, first crossing per direction, and derivative refinement are explicit in r2. AC5 covers the original regression. Evaluating the committed research equations at one-second intervals found crossings within one second of 11:48:19 and 11:55:50 UTC, with both grid endpoints below the threshold. `plan.md:147–168,428–434`, `research.md:44–69`.
+- **R1-F5 — Partially resolved.** Q8 and AC7 choose per-occurrence grace and a bounded search after a large jump. The literal window excludes the exact cutoff that AC7(b) includes. See R2-F2. The existing ticker supplies no competing catch-up rule. `swkit.go:494–515`.
+- **R1-F6 — Resolved.** Q18 and AC10 scope independent progress to scenes with independent I/O paths and preserve existing behavior for shared outputs and nested scenes. `swkit.go:260–279`, `scene.go:324–347`, `drivers/wago_driver.go:831–843`.
+- **R1-F7 — Resolved.** State 0 can have schedules and actions. The gate runs in the selection critical section, so late and concurrent activations use the current scene index. Moving or promoting a state to index 0 no longer makes its rule invalid. `scene.go:295–319`, `server/web_static/scenes.js:660–675`, `server/web_static/schema.js:2673–2698`, `ui/tui/config_editor_scene.go:250–257`.
+- **R1-F8 — Resolved.** The Studio now specifies location in the dirty, discard and save flows, and Q17 and AC13 cover duplication without schedules and confirmation on deletion. The Schema editor's state copy preserves schedule fields and gets explicit top-level location mapping. `server/web_static/scenes.js:273–309,383–418,568–584,647–675,1572–1575`, `server/web_static/schema.js:1880–1899,2049–2055`.
+- **R1-F9 — Partially resolved.** Direct one-time lookup, expiry by resolved instant, a leap-year horizon, query encoding and controller-offset output close the original date and format issues. The plan still needs to define what the runtime advertises as next during clock suppression or after a rewind, and how zero-result reasons are reported. See R2-F6 and R2-F8. `state_provider.go:186–194,252–255,590–602`, `server/web_server.go:175–196,215–243`, `server/control_server.go:223–268`.
+- **R1-F10 — Partially resolved.** Immutable runtime rules and location, deep copies, and a synchronized next snapshot support generation-consistent reads. Restoring memory alone leaves a partial-write failure unaddressed, and AC3 lacks the location revision and generation-swap checks. See R2-F7. `app/config.go:49–70`, `config_provider.go:198–217,259–287`, `state_provider.go:176–194,252–255`.
+- **R1-F11 — Resolved.** R2 promises to log an attempt and errors actually returned by the scene path. AC8 can use a relative brightness step whose read fails. The state stays selected and the scheduler does not retry. `scene.go:300–319,339–348`, `actions.go:12–38`, `light.go:140–151`.
+- **R1-F12 — Resolved.** Q16, the rollout section and AC14 distinguish the daemon from the standalone TUI and document old-binary saves and backups. The separate question of which times the standalone TUI displays is in R2-F6. `cmd/app/main.go:344–346`, `cmd/tui/main.go:59–83`, `config_provider.go:259–286,303–321`.
+- **R1-F13 — Resolved.** The sample uses the same mock driver and output identifier as the existing wiring tests. The byte comparison uses pre-change save output, the fold test names the earlier UTC instant, and the dependency order and output checks are explicit. `scene_wiring_test.go:16–27`, `drivers/mock_io_driver.go:112–127,157–159,179–185`, `config_provider.go:356–369`, `plan.md:380–402,421–425,435–436,483–490`.
+
+### Findings and dispositions
+
+#### R2-F1 — Blocking — Nested scene steps bypass scheduled cancellation
+
+The selection and step checks in `plan.md:246–261` and AC9 apply to the outer scheduled activation. An `on`, `off` or `toggle` step on another scene enters the ordinary `SetValue` or `Toggle` path. That child can wait for its own ticket, then run immediate actions after close because the ordinary path ignores `closed` for immediate work. A scheduled delayed callback enters the same dispatcher. An outer check also leaves a gap between releasing `sc.mu` and calling the step, including after a delayed batch's `isCurrent` check. `actions.go:12–19`, `scene.go:205–207,314–348,378–400,413–447`.
+
+Define when a step is admitted relative to close and carry scheduled cancellation through immediate and delayed nested calls, including child ticket waits. Allow an admitted driver call to finish and keep teardown independent of the scene I/O lock. Extend AC9 with a scheduled parent whose child is already waiting for its ticket when close runs. Release the earlier work after close and verify that the child starts no further step and ticket progress is preserved.
+
+**Disposition:** Fixed in r3. A closed scene does nothing for every caller (selection and per-step checks in `Scene.activate`), so nested children stop too; admission of one step is defined; the existing behaviour change is surfaced as Q20; AC9(b) is the reviewer's case.
+
+#### R2-F2 — Blocking — The catch-up window disagrees with the late-drop and rewind guarantees
+
+The window in `plan.md:212–219` excludes `now − 5 min` when that is the later boundary, so the 08:00 rule at an 08:05 sample is lost despite Q8 and AC7(b). At 08:05:01 the loop also skips the 08:00 occurrence without putting it in the handled set. A rewind to 07:59 can therefore fire the occurrence that Q8 said was dropped and would never replay. The 400-date cap further allows replay of previously consumed dates while the plan promises process-lifetime suppression across reload. The replacement is a fresh instance, so the handover is the only source of old scheduling history. `plan.md:61,222–232,437–447`, `cmd/app/main.go:118–152`. A repeated activation can dispatch non-idempotent verbs. `actions.go:18–38`.
+
+Use the intersection of `(cursor, now]` and `[now − 5 min, now]`. Specify how skipped spans are represented for rewind and which dates remain protected when history is capped. A finite protection window that permits replay changes Q8 and needs explicit acceptance. Add a rewind test for an occurrence skipped by a forward jump and a boundary test for the stated retention guarantee.
+
+**Disposition:** Fixed in r3. The per-rule history is replaced by a single high-water mark: everything at or before it is consumed, including occurrences dropped as too late; the window is the stated intersection with an inclusive 5-minute bound; no cap. The "nothing fires while the clock is behind the mark" and 25 h rules change Q8 and are listed for user acceptance (AC7 b, e–g).
+
+#### R2-F3 — Blocking — Different rules can share one handled-set key
+
+The key in `plan.md:181–183,217–232` collapses two identical entries in the same state. It also collapses entries in different states with the same name and schedule text. The editor rejects duplicate state names, but startup parses raw JSON and `NewScene` accepts such states. If two matching keys target different states, the first consumes the key and silently suppresses the other, regardless of the tie policy. `cmd/app/main.go:69–79`, `scene.go:156–169,180–201`, `app/scene_devices.go:35–80`, `app/config_validate.go:341–359`.
+
+Specify the identity or rejection rules for duplicates in the shared schedule validator and the reload contract for edits that change an occurrence without changing the entry text, such as a coordinate change. Preserve existing schedule-free inputs. Test duplicate entries and a hand-edited config where two matching keys target different states.
+
+**Disposition:** Fixed in r3. No rule identity exists any more; identical entries within one state are a validation error; same-named states in a hand-edited config both fire (AC7 i).
+
+#### R2-F4 — Blocking — A dequeued occurrence can apply after the grace period or during an invalid clock
+
+The worker checks age before calling `ActivateScheduled` (`plan.md:234–257`). The existing scene path selects the state, cancels prior timers and creates new timers before it can block behind a manual or delayed activation. The worker can pass its check at 08:00 and apply its first step after 08:06. The same check accepts negative age after a backward clock step, including a step below the plausible-clock threshold in AC11. The loop's clock guard does not cover a worker holding an item from a previous evaluation. `scene.go:300–347,378–390`, `plan.md:61,64,205–211,452–473`.
+
+Define when an occurrence must still be due, within grace and under a plausible clock, and what happens if it becomes ineligible after being dequeued or selected. Reconcile that policy with FIFO order, state publication and delayed timers. Test a scheduled activation waiting behind blocked manual work and a dequeued item whose clock steps backward before selection.
+
+**Disposition:** Fixed in r3. Eligibility (not stopped, plausible clock, 0 ≤ age ≤ 5 min) is decided once, inside the scene's selection critical section; after selection the activation is an ordinary one and may complete late, which is stated ("Per-scene queue and worker"; AC8).
+
+#### R2-F5 — Major — The scheduler can stop independently of I/O while full teardown still waits
+
+The lifecycle section and AC9 (`plan.md:193–198,243–244,460–467`) can guarantee the scheduler loop stops without joining blocked workers. The actual reload and shutdown paths also wait for a ticker that runs device `Sync` inline, then run `SwKit.Close` synchronously. For example, Wago close needs the same mutex that a blocked scheduled digital output write holds. A fake with a no-op driver close can pass AC9 while the production reload still waits for the driver. `cmd/app/main.go:125–135,370–410`, `swkit.go:494–515,523–538`, `drivers/wago_driver.go:610–635,831–843`.
+
+Scope the non-waiting guarantee and AC9 to scheduler-owned work and scene close, and state the existing dependency on ticker and driver teardown. If full reload must complete despite blocked I/O, include changes to those lifecycle paths and verify with a fake driver whose close takes the blocked write's lock.
+
+**Disposition:** Fixed in r3 by scoping: the non-waiting guarantee covers the scheduler and scene close only; the existing wait on ticker and driver close is stated and AC9 says so.
+
+#### R2-F6 — Major — The published next time cannot support all of the proposed views
+
+`Next` publishes one pair per scene from the scheduler loop (`plan.md:200–220,274–306`). It does not say to exclude handled dates after a rewind or to clear a published time when the clock becomes implausible. Those times can appear as the next attempt on both APIs even though the dispatcher will suppress them. The same pair cannot supply a next time for every entry in the Studio, and the standalone TUI never starts the loop that publishes it. Preview has no rule identity or handled history. `plan.md:327–332,474–493`, `state_provider.go:252–255,590–602`, `server/web_server.go:175–196,215–243`, `server/control_server.go:223–268`, `cmd/tui/main.go:65–83`.
+
+Define the runtime next attempt after rewind or clock suppression. For the Studio and the standalone TUI, specify whether times are forecasts computed from the displayed config or runtime attempts supplied by the daemon, and label them accordingly. Test an already consumed rule after rewind, a transition into the waiting state, and the chosen standalone display. Keep AC12's expiry check tied to the resolved fire instant by adding one-time solar offsets that cross midnight in both directions.
+
+**Disposition:** Fixed in r3. "Next attempt" (runtime, after the mark, none while waiting) and "forecast" (per entry, pure function) are separate and labelled; the standalone TUI shows forecasts; one-time sun offsets across midnight added to AC12.
+
+#### R2-F7 — Major — Restoring editable memory leaves the file exposed to partial writes
+
+`plan.md:316–321` and AC3 restore the editable values on a marshal or write error. The current `os.WriteFile` truncates the live path before writing, so failure after truncation can leave invalid JSON on disk. Even a successful write allows an independently triggered reload to read the file mid-write. The provider mutex covers the save, while reload reads the file directly. `config_provider.go:198–213,276–287,303–321`, `cmd/app/main.go:69–79,118–123,216–223`.
+
+Specify atomic replacement of the config and publication of the editable snapshot only after the replacement succeeds, or define how the old file is recovered on partial failure. Extend AC3 to check disk, memory and revision after an injected write failure. Exercise a location-only revision change and a state or preview read across a generation swap to verify it uses one runtime generation.
+
+**Disposition:** Fixed in r3. Atomic save (temp file, sync, rename, then publish in memory); AC3 injects failures at each stage and checks disk, memory and revision; generation consistency in AC12. Surfaced as Q21 because it changes every save.
+
+#### R2-F8 — Major — Skips without a due instant have no reporting contract
+
+Q10 and the reporting section promise a skip log for missing solar events and DST gaps, but the resolver returns no instant and the loop dispatches only instants within its window (`plan.md:63,172–179,205–220,263–267`). The loop therefore has no defined point at which to log a skip or deduplicate it. Preview has the same gap for a one-time rule on a date with no event: it has no instant from which to compute expiry, and the example 366-day note does not describe direct lookup or an eight-year yearly search. AC5, AC6 and AC12 verify absence of results but cannot verify the promised skip reporting. The existing scene logging runs only after a state or step is selected. `scene.go:295–322,378–390`.
+
+Define when to report an absent event for an eligible anchor date and how often to log it, or revise the contract to surface absence only in preview. Specify the zero-result reason for a one-time missing event and the applicable search horizon for a recurring rule. Verify with a DST gap and a one-time solar date whose event is absent.
+
+**Disposition:** Fixed in r3. Absent events are logged once per rule per local date by the loop; preview notes and horizons are enumerated (AC7 j, AC12).
+
+### Outcome
+
+Outcome: Blocking findings R2-F1, R2-F2, R2-F3, R2-F4.
+
+Planner follow-up (2026-11-29): all 8 findings dispositioned as fixed in r3. None rejected or deferred. r3 goes to Round 3.
+
 ## Decisions
