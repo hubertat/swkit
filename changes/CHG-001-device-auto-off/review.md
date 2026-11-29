@@ -478,4 +478,65 @@ Outcome: Blocking findings R5-F1 and R5-F2.
 
 Planner follow-up (2026-11-29): R5-F2, F3, F4 fixed in r6; R5-F1 and R5-F5 are stated as limits and await user decisions (Q17, Q18). r6 goes to Round 6.
 
+## Round 6
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r6 @ e5dd5c7
+
+### Round 5 follow-up
+
+- **R5-F1 — Awaiting user decision (Q17), with a timing correction needed.** Q17 and AC6 now cover missed long-interval polls, consistent with the shared Modbus lock and one-second cache validity. The default-poll and upper-bound claims still need correction (R6-F2). [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:490](../../drivers/wago_driver.go#L490), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874).
+- **R5-F2 — Partially resolved.** Counting reads protects a GPIO observation that finishes within the drain. Unmap can still race an admitted read when the wait expires (R6-F1). [drivers/gpio_driver.go:107](../../drivers/gpio_driver.go#L107), [drivers/gpio_driver.go:229](../../drivers/gpio_driver.go#L229), [swkit.go:531](../../swkit.go#L531).
+- **R5-F3 — Resolved.** Analog-only level writes now use power admission and trust, including a positive write that follows an overlapping off reading. AC4 covers that history. [dimmable_light.go:207](../../dimmable_light.go#L207), [dimmable_light.go:242](../../dimmable_light.go#L242), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874).
+- **R5-F4 — Resolved.** Managed timed control returns a provider error before writing if neither a pending revert target nor an effective prior state is available. This replaces the opposite-state fallback for managed outputs. [timed_control.go:52](../../timed_control.go#L52), [drivers/wago_driver.go:824](../../drivers/wago_driver.go#L824), [state_provider.go:826](../../state_provider.go#L826).
+- **R5-F5 — Awaiting user decision (Q18).** The intended outcome and AC4 now reflect the pinned HAP library's suppression of same-value writes before the callback. [light.go:68](../../light.go#L68), [outlet.go:74](../../outlet.go#L74), [dimmable_light.go:189](../../dimmable_light.go#L189), [go.mod:8](../../go.mod#L8), [HAP same-value guard](https://github.com/brutella/hap/blob/v0.0.35/characteristic/c.go#L149-L182).
+
+### Findings and dispositions
+
+#### R6-F1 — Blocking — A bounded drain still permits GPIO access after unmap
+
+The shutdown rule closes drivers when its 10-second wait expires. An admitted GPIO read can be descheduled before the register access and resume after unmap. The GPIO getter goes straight to go-rpio's unlocked memory read, and closing the driver unmaps that memory. Cancellation only discards the result, so the process can still fault before producing one. AC9 does not exercise the timeout path with this read held. The same lifetime rule needs to cover admitted GPIO writes and managed command reads, such as `set_for` prior-state capture before write admission. The plan also groups MCP23017 and Wago with immediate in-memory reads, but MCP23017 calls into I²C and the Wago cache reader waits on a mutex held across Modbus requests. [plan.md:243](plan.md#L243), [plan.md:269](plan.md#L269), [plan.md:290](plan.md#L290), [plan.md:512](plan.md#L512), [drivers/gpio_driver.go:93](../../drivers/gpio_driver.go#L93), [drivers/gpio_driver.go:107](../../drivers/gpio_driver.go#L107), [drivers/gpio_driver.go:241](../../drivers/gpio_driver.go#L241), [drivers/mcpio_driver.go:71](../../drivers/mcpio_driver.go#L71), [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [go-rpio read](https://github.com/stianeikeland/go-rpio/blob/v4.6.0/rpio.go#L383-L392), [go-rpio unmap](https://github.com/stianeikeland/go-rpio/blob/v4.6.0/rpio.go#L767-L779).
+
+**Suggested fix.** Require a GPIO lifetime fence that prevents old-instance register access once unmap begins, even if the controller's general drain expires. A driver-side guard that invalidates the old instance under the same lock as register access is one option. Keep Q13's bounded wait for calls that can safely outlive close. In AC9, cross the 10-second deadline while a GPIO operation is held and verify the fence.
+
+Disposition:
+
+#### R6-F2 — Major — The stated timing bounds exclude the wait for a usable reading
+
+The intended outcome caps the trust window at 30 s, while Q10 gives Wago 40 s at the 20 s poll interval used in AC6. Even with default polling, the 10 ms setting controls when polling is scheduled. The cache goes stale one second after the last successful poll, and a Modbus operation can hold the cache mutex for that long. Q14 also promises an extra period plus the trust window after an accepted but undelivered off. The expiry clears the deadline and a read error leaves it clear, so another period starts only when a usable on reading is applied. For example, Shelly can accept the MQTT publish and later reject state reads because its status has gone stale. If readback never recovers there is no second attempt under the stated rule. [plan.md:49](plan.md#L49), [plan.md:58](plan.md#L58), [plan.md:79](plan.md#L79), [plan.md:83](plan.md#L83), [plan.md:86](plan.md#L86), [plan.md:181](plan.md#L181), [plan.md:200](plan.md#L200), [drivers/wago_driver.go:20](../../drivers/wago_driver.go#L20), [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:490](../../drivers/wago_driver.go#L490), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [mqtt/mqtt_rpc.go:175](../../mqtt/mqtt_rpc.go#L175), [drivers/shelly/shelly_device.go:52](../../drivers/shelly/shelly_device.go#L52), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222).
+
+**Suggested fix.** Describe the trust window as driver-dependent and measure re-arming from the first eligible on reading that actually succeeds. Qualify default Wago coverage by successful polling and disclose that unavailable readback can delay re-arming indefinitely. AC7 can keep the level-based rule and show an error followed by a later usable on reading.
+
+Disposition:
+
+#### R6-F3 — Major — The reused analog-only on path can mistake a stale level for an accepted no-op
+
+The plan assigns effective state to decisions under the slot, but also defines `powerWrite` as today's `SetValue` body. The analog-only body skips an on write if that device's `readLevel` says it is on. Two analog-only lights can share a Wago analog output, and their pending levels are per-device. After one member writes off, a second member can still read the cached positive level before the next Wago poll and skip the on write. The entry then publishes on trust and a new deadline while the register is off. Reusing the current digital `Toggle` read outside the slot likewise leaves its direction stale when an expiry wins the slot between the read and the write. [plan.md:141](plan.md#L141), [plan.md:151](plan.md#L151), [plan.md:183](plan.md#L183), [plan.md:210](plan.md#L210), [dimmable_light.go:85](../../dimmable_light.go#L85), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:389](../../dimmable_light.go#L389), [dimmable_light.go:408](../../dimmable_light.go#L408), [light.go:145](../../light.go#L145), [drivers/wago_driver.go:716](../../drivers/wago_driver.go#L716), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874), [drivers/wago_driver.go:904](../../drivers/wago_driver.go#L904).
+
+**Suggested fix.** Make managed toggle direction and the analog-only no-op decision explicitly use the entry's effective state under the slot. Preserve level restoration on an actual on write. Cover an off through one member followed by an on through another before readback changes.
+
+Disposition:
+
+#### R6-F4 — Major — A brightness path can bypass the timer on the same analog output
+
+Q11 shares entries by output, but the command map treats every brightness write by a device with a digital power output as a touch on its digital entry. Setup can bind the same Wago analog output to that device's brightness and to a second, analog-only device's power. A positive brightness write through the first device then energizes the second device's managed output without taking its slot or renewing its deadline. An already-queued expiry can switch it off immediately. This is the same canonical output, so Q11's limit for physically linked but separately addressed outputs does not describe it. Q4 also needs to distinguish brightness-only changes from level writes that switch power. [plan.md:73](plan.md#L73), [plan.md:80](plan.md#L80), [plan.md:141](plan.md#L141), [plan.md:216](plan.md#L216), [swkit.go:394](../../swkit.go#L394), [dimmable_light.go:207](../../dimmable_light.go#L207), [dimmable_light.go:242](../../dimmable_light.go#L242), [drivers/wago_driver.go:716](../../drivers/wago_driver.go#L716), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889), [drivers/wago_driver.go:914](../../drivers/wago_driver.go#L914).
+
+**Suggested fix.** Define how to handle one canonical analog channel used for both brightness and power. Either route writes through the managed power entry with a defined touch policy for the digital output, or state the mixed-role configuration limit in Q11 and specify how setup detects it. Align Q4 with the analog-only rule already in the command map.
+
+Disposition:
+
+#### R6-F5 — Major — Daemon commands can reach hardware before auto-off is active
+
+The plan sends commands straight to hardware before `StartAutoOff` and puts that hook in `startServices`. On boot the SSH, diagnostics web and control listeners are launched before that call. On reload the already-running servers get the replacement from `provider.Reload` before its services start. A request in either gap can reach the new device without an accepted-command deadline. Even if the observer later finds it on, it arms from the first reading, potentially after driver reporting lag that the commanded path is meant to avoid. [plan.md:44](plan.md#L44), [plan.md:132](plan.md#L132), [plan.md:418](plan.md#L418), [plan.md:545](plan.md#L545), [cmd/app/main.go:148](../../cmd/app/main.go#L148), [cmd/app/main.go:262](../../cmd/app/main.go#L262), [cmd/app/main.go:302](../../cmd/app/main.go#L302), [cmd/app/main.go:328](../../cmd/app/main.go#L328), [cmd/app/main.go:344](../../cmd/app/main.go#L344), [state_provider.go:674](../../state_provider.go#L674).
+
+**Suggested fix.** Enable managed command admission before exposing the daemon's devices to callers, both at startup and when swapping the provider on reload. Keep the `cmd/tui` setup-only path inactive. Cover a command at the reload publication boundary with lagging readback.
+
+Disposition:
+
+### Outcome
+
+Outcome: Blocking finding R6-F1.
+
 ## Decisions

@@ -354,4 +354,47 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-29): the 3 Major findings are dispositioned as fixed in r6; none rejected or deferred. r6 goes to a confirmation round.
 
+## Round 6
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r6 @ e5dd5c7
+
+### Round 5 follow-up
+
+- **R5-F1 — Resolved.** Read-time clock and eligibility checks exclude obsolete or expired pending work even while the synchronous scene call keeps the worker blocked. AC12 covers the provider and API path. `plan.md:323–334,612–621`, `scene.go:324–348`, `state_provider.go:252–255`, `server/control_server.go:230–268`, `server/web_server.go:175–196,215–243`.
+- **R5-F2 — Resolved for AC7(l).** The worker's mark comparison can reject the rewound sample before selection publishes the state or changes timers. The effect on other pending work and the ordering of samples remain open in R6-F1. `plan.md:260–272,565–567`, `scene.go:295–320`.
+- **R5-F3 — Resolved.** Q21 and rollout now disclose the resolved target-directory requirement, and AC3 checks the failure and preserved config. Today the backup is created beside the configured path and the live write follows the link. `plan.md:74,393–411,429–430,525–529`, `config_provider.go:210–214,276–286,303–320`.
+
+### Findings and dispositions
+
+#### R6-F1 — Blocking — Clock eligibility can miss an observed rewind or invent one
+
+The worker compares its clock sample with the mark under the scheduler mutex, but only the loop changes the epoch when it sees a rewind (`plan.md:239–243,260–272`). With the mark at 08:02, a worker can see 08:01 and drop its item, then take another 08:00 item after the clock returns to exactly 08:02. If the loop still has not sampled, the epoch is unchanged and the second item passes. It can select a state during the span Q8 says to suppress until the clock passes the mark. In the other direction, the existing selection path samples the time before invoking `pick`. The loop can advance the mark between that sample and the worker's acquisition of the scheduler mutex, making an ordinary forward clock look like a rewind and dropping a valid activation. A successful `pick` commits the index and timer changes before the FIFO runs. `scene.go:295–320,324–348`.
+
+Define how an observation of a rewind invalidates all unselected work when a worker sees it first. Order the selection-time sample and mark update so a newer mark cannot invalidate an older sample from the same forward clock. Add fake-clock cases for a worker seeing a rewind followed by a return to the mark before the loop wakes, and for the loop advancing the mark during an otherwise normal selection.
+
+**Disposition:**
+
+#### R6-F2 — Major — The next-attempt read can skip due work before dispatch
+
+The runtime contract says `Next` reports the next attempt, but with an empty queue it searches strictly after `max(now, mark)` (`plan.md:230–237,323–348`). Take AC7(b)'s 07:50 mark and an 08:00 one-time occurrence. A state poll at 08:02 before the loop wakes omits that occurrence, even though the next scan will hand it to the worker. The same window exists at the due instant before an on-time timer wake. Both HTTP routes independently call `GetState` and project the result, so the read can occur between scans. `state_provider.go:186–194,252–255,590–602`, `server/control_server.go:223–231,257–273`, `server/web_server.go:175–177,215–243`.
+
+Include occurrences within the scan's grace window that are newer than the mark and awaiting a scan, or revise the display contract to disclose their omission. Add an AC12 read before the next scan for a one-time rule that AC7(b) will dispatch.
+
+**Disposition:**
+
+#### R6-F3 — Major — Atomic replacement can overwrite a read-only config
+
+The atomic saver preserves mode bits and applies to every save, while rollout promises unchanged behaviour until a schedule is configured (`plan.md:74,393–411,424–430`). Today the backup can read a mode-0444 config, but the final `os.WriteFile` requires write access to that file. The proposed rename can replace it when the directory is writable, even if the replacement keeps mode 0444. A local filesystem check reproduced the in-place write failing with `EACCES` and the rename succeeding with the mode preserved. This changes whether an editor save can modify a deliberately read-only config, including one with no schedules. `config_provider.go:210–214,276–286,303–321`.
+
+Preserve the existing target write-access requirement or disclose the change in Q21 and rollout. Cover the chosen behavior in AC3 with an existing read-only config in a writable directory.
+
+**Disposition:**
+
+### Outcome
+
+Outcome: Blocking finding R6-F1.
+
 ## Decisions
