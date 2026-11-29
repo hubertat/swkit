@@ -501,7 +501,7 @@ The shutdown rule closes drivers when its 10-second wait expires. An admitted GP
 
 **Suggested fix.** Require a GPIO lifetime fence that prevents old-instance register access once unmap begins, even if the controller's general drain expires. A driver-side guard that invalidates the old instance under the same lock as register access is one option. Keep Q13's bounded wait for calls that can safely outlive close. In AC9, cross the 10-second deadline while a GPIO operation is held and verify the fence.
 
-Disposition:
+Disposition: Fixed in r7. The bounded wait is no longer presented as a safety mechanism; the GPIO driver gets a lifetime fence (pin access under a read lock with a closed check, `Close` under the write lock before unmap) as a prerequisite, and the claim that MCP23017 and Wago reads are immediate is removed (AC9).
 
 #### R6-F2 — Major — The stated timing bounds exclude the wait for a usable reading
 
@@ -509,7 +509,7 @@ The intended outcome caps the trust window at 30 s, while Q10 gives Wago 40 s at
 
 **Suggested fix.** Describe the trust window as driver-dependent and measure re-arming from the first eligible on reading that actually succeeds. Qualify default Wago coverage by successful polling and disclose that unavailable readback can delay re-arming indefinitely. AC7 can keep the level-based rule and show an error followed by a later usable on reading.
 
-Disposition:
+Disposition: Fixed in r7 by correcting the description: the trust window is driver-dependent, re-arming is measured from the first successful eligible on reading, and unreadable driver state delays noticing and the second attempt indefinitely (intended outcome, Q14; AC7).
 
 #### R6-F3 — Major — The reused analog-only on path can mistake a stale level for an accepted no-op
 
@@ -517,7 +517,7 @@ The plan assigns effective state to decisions under the slot, but also defines `
 
 **Suggested fix.** Make managed toggle direction and the analog-only no-op decision explicitly use the entry's effective state under the slot. Preserve level restoration on an actual on write. Cover an off through one member followed by an on through another before readback changes.
 
-Disposition:
+Disposition: Fixed in r7. For member devices `Toggle` direction and the analog-only no-op decision use the entry's effective state under the slot; level restoration on a real on write is kept (AC4).
 
 #### R6-F4 — Major — A brightness path can bypass the timer on the same analog output
 
@@ -525,7 +525,7 @@ Q11 shares entries by output, but the command map treats every brightness write 
 
 **Suggested fix.** Define how to handle one canonical analog channel used for both brightness and power. Either route writes through the managed power entry with a defined touch policy for the digital output, or state the mixed-role configuration limit in Q11 and specify how setup detects it. Align Q4 with the analog-only rule already in the command map.
 
-Disposition:
+Disposition: Stated as a configuration limit for user approval (Q11) with a `Setup` warning; Q4 aligned with the analog-only rule.
 
 #### R6-F5 — Major — Daemon commands can reach hardware before auto-off is active
 
@@ -533,10 +533,12 @@ The plan sends commands straight to hardware before `StartAutoOff` and puts that
 
 **Suggested fix.** Enable managed command admission before exposing the daemon's devices to callers, both at startup and when swapping the provider on reload. Keep the `cmd/tui` setup-only path inactive. Cover a command at the reload publication boundary with lagging readback.
 
-Disposition:
+Disposition: Fixed in r7. The daemon calls `StartAutoOff` right after `Setup`, before servers start and before `provider.Reload` in `performReload`; `cmd/tui` never calls it (AC14).
 
 ### Outcome
 
 Outcome: Blocking finding R6-F1.
+
+Planner follow-up (2026-11-30): R6-F1, F2, F3, F5 fixed in r7; R6-F4 stated as a limit under Q11 for the user. r7 goes to Round 7.
 
 ## Decisions

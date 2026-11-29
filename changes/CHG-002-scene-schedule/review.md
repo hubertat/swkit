@@ -375,7 +375,7 @@ The worker compares its clock sample with the mark under the scheduler mutex, bu
 
 Define how an observation of a rewind invalidates all unselected work when a worker sees it first. Order the selection-time sample and mark update so a newer mark cannot invalidate an older sample from the same forward clock. Add fake-clock cases for a worker seeing a rewind followed by a return to the mark before the loop wakes, and for the loop advancing the mark during an otherwise normal selection.
 
-**Disposition:**
+**Disposition:** Fixed in r7. All scheduling clock samples are taken under the scheduler mutex, so samples and mark updates are totally ordered; whoever first samples below the mark records the rewind and bumps the epoch, which invalidates every unselected occurrence (AC7 m).
 
 #### R6-F2 — Major — The next-attempt read can skip due work before dispatch
 
@@ -383,7 +383,7 @@ The runtime contract says `Next` reports the next attempt, but with an empty que
 
 Include occurrences within the scan's grace window that are newer than the mark and awaiting a scan, or revise the display contract to disclose their omission. Add an AC12 read before the next scan for a one-time rule that AC7(b) will dispatch.
 
-**Disposition:**
+**Disposition:** Fixed in r7. With an empty queue the next attempt is the earliest occurrence after the mark that is not yet past its grace, so due-but-unscanned occurrences are reported (AC12).
 
 #### R6-F3 — Major — Atomic replacement can overwrite a read-only config
 
@@ -391,10 +391,12 @@ The atomic saver preserves mode bits and applies to every save, while rollout pr
 
 Preserve the existing target write-access requirement or disclose the change in Q21 and rollout. Cover the chosen behavior in AC3 with an existing read-only config in a writable directory.
 
-**Disposition:**
+**Disposition:** Fixed in r7. The save keeps today's requirement that the target file itself is writable and fails otherwise (AC3).
 
 ### Outcome
 
 Outcome: Blocking finding R6-F1.
+
+Planner follow-up (2026-11-30): all 3 findings dispositioned as fixed in r7; none rejected or deferred. r7 goes to Round 7.
 
 ## Decisions

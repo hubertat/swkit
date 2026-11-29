@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r6
+Revision: r7
 Approved: None
 Related: None
 Blocked on: None
@@ -236,11 +236,16 @@ Each wake:
    instant; ties by state index, then entry index.
 5. `mark = now`. Publish each scene's next attempt.
 
-**Epoch (R3-F1).** The scheduler also keeps a counter, `epoch`, that it
-increments whenever it observes a clock rewind (`now < mark`, either
-branch of step 2), an
-implausible clock (step 1) or its own stop. Every occurrence handed to a
-queue carries the epoch it was found in.
+**Clock samples and epoch (R3-F1, R5-F2, R6-F1).** Every clock reading used
+for a scheduling decision, by the loop or by a worker at selection, is taken
+*while holding the scheduler's mutex* and compared with `mark` there. Samples
+and `mark` updates are therefore totally ordered: a sample below `mark` can
+only mean the wall clock went back, never that the loop moved `mark` after an
+older sample was taken. Whoever takes such a sample first, loop or worker,
+records the rewind: it increments `epoch` and sets the rewind status. `epoch`
+is also incremented on an implausible clock (step 1) and on stop. Every
+occurrence handed to a queue carries the epoch it was found in, so one
+observation of a rewind invalidates all work not yet selected.
 
 Process start sets `mark = now`. On reload `performReload` passes the old
 scheduler's `mark` to the new one, which starts from `max(now, old mark)`.
@@ -259,13 +264,13 @@ not joined on reload or shutdown.
 
 Whether an occurrence is still to be carried out is decided **once, at
 selection**, inside the scene's selection critical section (`sc.mu`), by
-`eligible(now)`: the occurrence's epoch is still the scheduler's current
-epoch, the clock is plausible, `now` is not before the scheduler's `mark`,
-and `0 <= now − due <= 5 min`. The `mark` comparison catches a rewind that
-the worker's own clock reading sees before the loop's next sample (R5-F2):
-suppression takes effect from the first clock reading that shows the rewind,
-whichever goroutine takes it. (`mark` and `epoch` are read under the
-scheduler's mutex, a leaf below `sc.mu`.) The epoch check
+the scheduler's `admit(occurrence)`: it locks the scheduler mutex (a leaf
+below `sc.mu`), takes its own clock sample there (the time the scene sampled
+for `changedAt` is not used), applies the rewind rule above, and admits the
+occurrence only if its epoch is the current one, the clock is plausible, and
+`0 <= now − due <= 5 min`. So suppression takes effect from the first clock
+reading that shows the rewind, and stays in effect for every older
+occurrence even if the clock has returned to `mark` before the loop wakes. The epoch check
 is what drops an occurrence that was queued, or already taken by the worker
 but not yet selected, when the loop saw the clock go back or become
 implausible; the re-lived span stays silent even for work that was waiting
@@ -330,8 +335,9 @@ state provider asks, under the scheduler's own mutex, in this order:
    selected or dropped, counting only those that would still pass `eligible`
    (current epoch, within grace), even if a blocked worker has not yet
    dropped and logged the others;
-3. otherwise `nextOccurrence(rulesOfScene, max(now, mark))`, which the loop
-   caches after each evaluation.
+3. otherwise the earliest occurrence after `mark` that is not already more
+   than 5 min past due at `now`. This includes an occurrence that is due but
+   not yet handed over because the loop has not woken since (R6-F2).
 
 So an occurrence waiting behind blocked work is shown as next only while it
 can still be carried out. So after a clock rewind the published time is the first one that
@@ -406,7 +412,10 @@ Fields:
   of the configured path (the backup is written there); with a symlink into a
   directory the daemon cannot write, a save now fails with an error naming
   the target path, leaving disk and memory unchanged, where it used to
-  succeed. On any failure the file,
+  succeed. The existing requirement is kept as well (R6-F3): the save first
+  checks that the target file itself can be opened for writing and fails
+  otherwise, so a deliberately read-only config is not replaced through the
+  rename. On any failure the file,
   the in-memory editable config and its revision are all unchanged. The
   timestamped backup is kept as today. This applies to every field.
 
@@ -526,7 +535,9 @@ tests run with `-race`.
   target and leaves the link in place; a config with mode 0600 keeps that
   mode; a config created by the first save under umask 077 gets mode 0600;
   a symlink whose target directory is not writable makes the save fail with
-  an error naming the target, disk and memory unchanged. — config provider tests.
+  an error naming the target, disk and memory unchanged; an existing config
+  with mode 0444 in a writable directory is not modified and the save fails,
+  as today. — config provider tests.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -565,6 +576,11 @@ tests run with `-race`.
   (l) the loop has reached 08:02 with an 08:00 occurrence still queued; the
   clock steps to 08:01 and the worker reaches selection before the loop's
   next sample: the occurrence is dropped (clock behind the mark);
+  (m) with the mark at 08:02 a worker samples 08:01 (drops its item and
+  records the rewind); the clock returns to 08:02 before the loop wakes and
+  the worker takes another 08:00 item: dropped (old epoch); separately, the
+  loop advances the mark while a worker is between dequeue and admission on a
+  normally advancing clock: the occurrence is admitted;
   (j) a rule with no occurrence today (DST gap; no sunset) is logged once for
   that date with its reason.
   — scheduler tests.
@@ -609,7 +625,9 @@ tests run with `-race`.
   366 days gives the 366-day note; an `OnlyFromOff` entry is still reported;
   preview with draft `lat`/`lon` uses them and without uses the active
   location; `lat` without `lon` is a 400; times carry the controller's
-  offset. With an occurrence queued behind a blocked activation, the next
+  offset. A one-time 08:00 rule with the mark at 07:50, read at 08:02 before
+  the loop's next wake, is still reported as the next attempt. With an
+  occurrence queued behind a blocked activation, the next
   attempt read from the provider is that occurrence while it is still
   eligible; read again after a rewind, after its grace has passed, and after
   a transition to an implausible clock, with the worker still blocked, it is
