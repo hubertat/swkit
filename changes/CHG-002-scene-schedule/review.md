@@ -214,4 +214,54 @@ Outcome: Blocking findings R2-F1, R2-F2, R2-F3, R2-F4.
 
 Planner follow-up (2026-11-29): all 8 findings dispositioned as fixed in r3. None rejected or deferred. r3 goes to Round 3.
 
+## Round 3
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r3 @ 70136cb
+
+### Round 2 follow-up
+
+- **R2-F1 — Resolved.** The common close checks reach immediate and delayed nested calls, and the ticket still advances. Scenes can only call earlier scenes, which `SwKit.Close` closes first. AC9(b) covers a child waiting for its ticket. `actions.go:12–19`, `scene.go:327–347,378–400,417–446`, `swkit.go:422–431,523–533`.
+- **R2-F2 — Partially resolved.** The inclusive cutoff and handed-over high-water mark fix the scan and reload cases, including late drops that were never enqueued. A pending worker can still select a rule during a rewind. See R3-F1. `cmd/app/main.go:118–152`, `scene.go:300–313,339–348`.
+- **R2-F3 — Resolved.** Runtime rules target state indices and the scan has no per-rule deduplication key. The shared schedule validator rejects duplicates within one state, and AC7(i) preserves distinct hand-edited states with the same name. `scene.go:156–169,265–271`, `app/config_validate.go:341–359`.
+- **R2-F4 — Resolved.** The scene checks age and plausibility at selection under `sc.mu`, before publishing the state or changing its timers. AC8 explicitly permits late application once selected and checks both forward and backward eligibility failures. `scene.go:295–320,324–348`.
+- **R2-F5 — Resolved.** The guarantee and AC9 cover the scheduler and scene close. Full reload and shutdown still wait for inline `Sync` and driver close, including Wago's shared mutex. `cmd/app/main.go:125–135,370–410`, `swkit.go:494–515,523–538`, `drivers/wago_driver.go:610–612,831–843`.
+- **R2-F6 — Partially resolved.** The runtime snapshot uses the mark and clears next times when the clock is implausible. Studio entries and standalone TUI have forecast sources, and AC12 covers both midnight-offset directions. The TUI label still conflates a daemon rewind with standalone mode. See R3-F2. `state_provider.go:186–194,252–255`, `cmd/app/main.go:344–352`, `cmd/tui/main.go:65–79`.
+- **R2-F7 — Resolved.** Rename before editable publication closes the partial-write window for reload readers. AC3 checks disk, memory and revision on failure, and AC12 pins each read to one generation. See R3-F3 for a separate file-path compatibility issue. `config_provider.go:198–213,276–286`, `cmd/app/main.go:69–79,118–123`, `state_provider.go:176–194`.
+- **R2-F8 — Resolved.** The loop logs absence when it evaluates the eligible anchor date, before scene activation needs a due instant. Preview specifies the one-time missing-event reason and recurring horizons. AC7(j) and AC12 cover both paths. `scene.go:295–322,378–390`, `server/web_server.go:175–196,215–243`.
+
+### Findings and dispositions
+
+#### R3-F1 — Blocking — Queued occurrences can still fire while the clock is behind the mark
+
+Q8 and the scan suspend firing during a rewind (`plan.md:61,221–236`, AC7(e–f)). The worker checks only scheduler stop, plausibility and age (`plan.md:247–269`, AC8). If an earlier occurrence is still applying, the worker cannot take the next item. The scene call returns after its immediate steps, and selection of the next state commits the new index and cancels existing timers. `scene.go:295–320,324–348`. For example, the loop queues an 08:00 entry behind blocked work, advances the mark to 08:02, and observes a rewind to 07:59. If the earlier work finishes at the repeated 08:01, the queued entry passes the worker's checks and selects a state while the loop is suppressing that span. An old pending item can also survive a clock reset and compete with a newly queued copy.
+
+Specify what happens to unselected entries at a rewind or implausible-clock transition. For the stated policy, invalidate them when the loop observes the transition, including an item already dequeued but awaiting selection. Keep the existing commitment for activations that have already selected. Extend AC7 or AC8 with a blocked worker that resumes within grace during the repeated span.
+
+**Disposition:** Fixed in r4. A scheduler epoch is bumped on rewind, implausible clock and stop; queued and dequeued-but-unselected occurrences from an older epoch are dropped at selection; already-selected activations keep their commitment (AC7 k).
+
+#### R3-F2 — Major — The daemon TUI labels a runtime next attempt as a forecast
+
+During a short rewind the daemon publishes its next attempt after the mark alongside `"waiting: clock went back"` (`plan.md:306–311,327–333`, AC12). The same paragraph tells the TUI to use the forecast label whenever status is non-empty. The embedded daemon TUI and standalone TUI both use the same model with a state provider, and that model refreshes through `GetState`. The daemon would therefore label its actual next attempt as a forecast precisely when the mark can make the two times differ. `cmd/app/main.go:344–352`, `cmd/tui/main.go:73–79`, `ui/tui/tui.go:862–870`.
+
+Key the forecast label to standalone mode and render the daemon's clock status independently of its next-attempt label. Cover a daemon TUI refresh during a rewind with a next attempt after the mark.
+
+**Disposition:** Fixed in r4. The forecast label is keyed to `ScheduleForecastOnly`, set only by the standalone TUI; the daemon TUI shows the runtime next attempt and the clock status separately (AC12).
+
+#### R3-F3 — Major — Atomic save can replace a config symlink and change file permissions
+
+The new save renames a temporary file over the config path for every edit (`plan.md:362–370`, AC3). Both binaries accept a user-supplied `-config` path. The current save opens that path for writing, which follows a symlink and preserves the existing file's mode. A rename over a symlink replaces the link itself. A temp file's default mode can also remove an existing reader's access. The byte-only compatibility test would pass even if a daemon save split the path from the target used by a standalone editor or by deployment tooling. `cmd/app/main.go:31,69–76,203–204`, `cmd/tui/main.go:23,73–75`, `config_provider.go:276–286,303–320`.
+
+Preserve the linked config path by replacing its resolved target in the target directory, and preserve the existing target's permission bits. Include a symlink and a non-default file mode in the save compatibility checks.
+
+**Disposition:** Fixed in r4. The save resolves symlinks, writes the temporary file beside the resolved target with the existing permission bits and renames over the target; AC3 covers a symlinked path and mode 0600.
+
+### Outcome
+
+Outcome: Blocking finding R3-F1.
+
+Planner follow-up (2026-11-29): all 3 findings dispositioned as fixed in r4. None rejected or deferred. r4 goes to Round 4.
+
 ## Decisions

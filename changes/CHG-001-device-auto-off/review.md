@@ -223,4 +223,94 @@ Outcome: Blocking findings R2-F1, R2-F2, R2-F3, R2-F4 and R2-F7.
 
 Planner follow-up (2026-11-29): all 8 findings dispositioned as fixed in r3; R2-F4's residual overlap is surfaced to the user as Q13. None rejected or deferred. r3 goes to Round 3.
 
+## Round 3
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision(s): r3 @ 70136cb
+
+### Round 2 follow-up
+
+- **R2-F1 — Partially resolved.** Separate timer and write generations preserve the deadline on error, and AC5 places the barrier before slot acquisition. Expiry still leaves a gap between its state transition and write admission (R3-F3). [state_provider.go:673](../../state_provider.go#L673), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R2-F2 — Partially resolved.** Object keys, releasing `tc.mu` before device calls, claiming under the slot and AC8's tie case address the original deadlock and claimed-revert race. Registering the initial command outside the slot still lets expiry cancel a newer request's revert (R3-F4). [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:64](../../timed_control.go#L64).
+- **R2-F3 — Partially resolved.** The first blocked off is visible as overdue, and the window can exclude Grenton's 20-second cached equality skip. Retry scheduling can starve confirmation, and Shelly's output bit can outlive the window (R3-F1, R3-F2). [drivers/grentonio_driver.go:23](../../drivers/grentonio_driver.go#L23), [drivers/grentonio_driver.go:52](../../drivers/grentonio_driver.go#L52), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222), [drivers/wago_driver.go:824](../../drivers/wago_driver.go#L824).
+- **R2-F4 — Partially resolved.** Slot admission rejects queued commands after close, and AC9 uses a shared load across instances. Q13 understates which admitted commands can overrun the drain (R3-F6). [drivers/grentonio_driver.go:182](../../drivers/grentonio_driver.go#L182), [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+- **R2-F5 — Partially resolved.** The per-driver reader bounds observer concurrency, and the mock needs both output types protected. The observer still overlaps Grenton's existing callers and Shelly's asynchronous matching (R3-F7). [drivers/mock_io_driver.go:27](../../drivers/mock_io_driver.go#L27), [drivers/mock_io_driver.go:73](../../drivers/mock_io_driver.go#L73), [drivers/grentonio_driver.go:42](../../drivers/grentonio_driver.go#L42), [drivers/shelly_driver.go:311](../../drivers/shelly_driver.go#L311).
+- **R2-F6 — Partially resolved.** Idle now requests observation and overdue has a renewal rule. The latter can arm a light that is already off, contrary to Q4 and AC4 (R3-F8). [dimmable_light.go:207](../../dimmable_light.go#L207), [dimmable_light.go:220](../../dimmable_light.go#L220).
+- **R2-F7 — Resolved.** The planned nil guards cover Light and Outlet, and DimmableLight already has one. AC14 exercises the actual no-PIN startup path, which always launches the ticker. [cmd/app/main.go:82](../../cmd/app/main.go#L82), [light.go:90](../../light.go#L90), [outlet.go:82](../../outlet.go#L82), [dimmable_light.go:316](../../dimmable_light.go#L316).
+- **R2-F8 — Partially resolved.** Wago's global and module-relative IDs resolve to the same canonical output and can share one timer. Shelly has a power alias with a different string, and even aliases that share an entry can retain a timed revert (R3-F5). [drivers/wago_driver.go:682](../../drivers/wago_driver.go#L682), [drivers/wago_driver.go:853](../../drivers/wago_driver.go#L853), [drivers/shelly_driver.go:806](../../drivers/shelly_driver.go#L806), [drivers/shelly_driver.go:899](../../drivers/shelly_driver.go#L899).
+
+### Findings and dispositions
+
+#### R3-F1 — Blocking — Accepted retries can prevent off confirmation indefinitely
+
+The observation rule starts the confirmation window after every accepted write, and the retry rule writes again after 30 seconds. With Wago polling every 20 seconds, the window is 40 seconds. Each successful retry restarts it before any read qualifies, even after the first off succeeds. At the default 30-second window, a retry can also win every time before the next one-second observation, or invalidate a read that started just before it. Wago's digital and analog reads also reject snapshots older than one second, regardless of the configured poll interval. The output can remain overdue indefinitely and later retries can switch it off after a new wall switch-on, beyond the stated confirmation period. [plan.md:174](plan.md#L174), [plan.md:190](plan.md#L190), [drivers/wago_driver.go:22](../../drivers/wago_driver.go#L22), [drivers/wago_driver.go:297](../../drivers/wago_driver.go#L297), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874).
+
+**Suggested fix.** Give fresh readback an opportunity to complete before another accepted retry can invalidate it. Specify how Wago confirmation obtains a valid sample at the supported poll intervals. Exercise a healthy, lagging Wago-style read with a confirmation window longer than the retry interval and verify that overdue clears and later retries stop.
+
+Disposition: Fixed in r4. Retries are no longer on a free-running interval: after an accepted off the entry waits for the first reading taken after the trust window, and only that reading (or a rejected write / no obtainable reading for a full interval) triggers another write. Each retry is followed by a full window for confirmation ("Pending off"; AC7 b, e).
+
+#### R3-F2 — Blocking — Elapsed time cannot establish that Shelly reported this output
+
+Q10 and AC7 treat a read started after the window as evidence of fresh off readback. Shelly returns a cached component bit and checks device-wide health. A partial update can refresh that health without updating the relevant component, and `Switch.Set` succeeds when the MQTT publish succeeds. If a short on period starts with a cached off bit, the load turns on without a status report, and the device never executes the published off, an eligible read can return that same healthy cached off bit and end retries while the load stays on. The same issue applies to the light component. [plan.md:71](plan.md#L71), [plan.md:174](plan.md#L174), [plan.md:190](plan.md#L190), [drivers/shelly/shelly_device.go:52](../../drivers/shelly/shelly_device.go#L52), [drivers/shelly/shelly_device.go:193](../../drivers/shelly/shelly_device.go#L193), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222), [drivers/shelly/shelly_device.go:294](../../drivers/shelly/shelly_device.go#L294), [mqtt/mqtt_rpc.go:175](../../mqtt/mqtt_rpc.go#L175).
+
+**Suggested fix.** Require evidence that the component's power state was sampled after the off attempt, such as a correlated status response or suitable per-output freshness metadata. Keep the retry obligation when that evidence is absent. Extend AC7 with an old off bit that survives beyond the window while unrelated device status continues to arrive.
+
+Disposition: Not fixed by design; surfaced to the user as Q15. Auto-off believes a driver's healthy reading as every other part of swkit does; per-output freshness evidence needs driver interface changes and is named as a possible follow-up. The plan no longer claims the window proves a fresh sample ("What auto-off relies on"). Awaiting user decision on Q15.
+
+#### R3-F3 — Major — A read can apply between expiry validation and write admission
+
+The expiry rule sets `offPending` under the controller mutex, then cancels the timed revert and starts write bookkeeping. As written, a read can apply in between and clear `offPending` while the callback still goes on to write. For example, a Wago poll can make an outside off visible in that gap, then a new outside on can occur before the previously validated write. Similarly, the ordinary command sequence clears `writing` before publishing the new `lastWriteOK` and timer state, leaving a reader a window to use the old trust time. The Round 2 disposition describes an atomic start that the plan does not require. [plan.md:150](plan.md#L150), [plan.md:164](plan.md#L164), [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+
+**Suggested fix.** Make expiry validation, the overdue transition and marking the write in progress one controller-mutex operation. Publish write completion and any accepted timer change in one operation as well. Keep the driver calls outside the controller mutex and cover the admission gap with a barrier test.
+
+Disposition: Fixed in r4. Expiry validation, the `offPending` transition and write admission are one controller-mutex operation; write completion, trust time and timer change are published in one operation ("Power write", "Expiry"; AC5).
+
+#### R3-F4 — Blocking — An expiry can cancel a timed request before that request sets the output
+
+The timed-control sequence registers a token before calling `dev.SetValue`, which must then acquire the output slot. Consider a fresh `set_for(on, T)` with `T < A` arriving while the old expiry owns that slot. If the new token is registered just before the expiry calls `Cancel(dev)`, the expiry deletes it. The queued on still runs and arms a fresh auto-off at A, but its revert at T is lost. Two concurrent timed requests can also register in one order and write in the opposite order. The existing controller serializes the prior-state capture, initial write and scheduling, with the requested duration starting after the write returns. [plan.md:246](plan.md#L246), [plan.md:442](plan.md#L442), [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:64](../../timed_control.go#L64), [state_provider.go:798](../../state_provider.go#L798).
+
+**Suggested fix.** Order prior-state capture, the initial timed write and its revert token with expiry and other timed requests in the same per-output slot. Preserve the original revert target on retrigger and the duration measured from the initial write. Keep `tc.mu` out of driver calls and slot waits. Add a barrier case for a new timed request arriving while expiry owns the slot.
+
+Disposition: Fixed in r4. For member devices every timed-control operation (prior-state capture, write, revert registration, revert, cancellation) runs inside the entry slot; `tc.mu` only guards the map ("Timed control"; AC8 additions).
+
+#### R3-F5 — Major — Aliases of one load can still have conflicting timers and reverts
+
+The entry model uses `String()` as physical identity. A Shelly digital light output and an analog-only dimmable light can control the same `Light.Set` power state through different strings. Separate entries can cut short a later on through the other alias, so the consequence goes beyond a redundant off. Even when two aliases do share an entry, timed reverts are keyed by device and expiry cancels only `dev`. A timed off on alias B can capture on, a later on through A can arm the shared period, and expiry can leave B's revert free to turn the load back on. A zero-period alias can also bypass the slot altogether under the proposed registration rule. [plan.md:120](plan.md#L120), [plan.md:246](plan.md#L246), [drivers/shelly_driver.go:790](../../drivers/shelly_driver.go#L790), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874), [drivers/shelly_driver.go:899](../../drivers/shelly_driver.go#L899), [dimmable_light.go:124](../../dimmable_light.go#L124), [swkit.go:342](../../swkit.go#L342), [swkit.go:356](../../swkit.go#L356).
+
+**Suggested fix.** Define shared-load identity for known power aliases, including the Shelly digital and power-carrying analog pair. Define whether zero-period aliases participate in an existing entry and how expiry invalidates pending reverts across its members. Cover a timed revert through the other alias in AC11 and describe any remaining alias limitations as consequences for the user to accept.
+
+Disposition: Fixed in r4 for devices on the same output: every device on an output is a member whether configured or not, and timed reverts are keyed by entry so an expiry removes a revert created through any member. Loads reachable through different outputs are a stated limit for the user (Q11).
+
+#### R3-F6 — Blocking — A late old-instance write can turn the replacement's load on
+
+Q13 describes only an expired off surviving the 10-second drain. The slot also admits ordinary on commands and timed reverts to on. A Grenton on can wait for the shared gate before refresh and again before set. The 4.5-second HTTP timeouts start after those waits, so even finite calls can overrun the 10-second drain. Grenton's `Close` leaves the old path usable. A late on can undo a newer off after reload and leave a load on indefinitely if the replacement removed its timer or device. [plan.md:74](plan.md#L74), [plan.md:266](plan.md#L266), [drivers/grentonio_driver.go:52](../../drivers/grentonio_driver.go#L52), [drivers/grentonio_driver.go:182](../../drivers/grentonio_driver.go#L182), [drivers/grentonio_driver.go:254](../../drivers/grentonio_driver.go#L254), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+
+**Suggested fix.** Specify the atomic boundary between admitting a write and counting it in the drain. Either prevent late writes to the replacement's load or revise Q13 and AC9 to include both on and off, finite gate waits, and the case where the replacement no longer enforces auto-off.
+
+Disposition: Fixed in r4 as a correction of the description: admission and the in-flight count are one operation, queued writes of any kind are refused after close, and Q13 now says that the one write already inside a driver may be an on or an off and may land after the new instance starts, as in-flight commands can today. The residual is a user-owned tradeoff (Q13); AC9 covers on and off.
+
+#### R3-F7 — Major — The observer overlaps unsynchronized driver state updates
+
+One observer per driver still adds concurrency with existing callers and background work. Grenton's refresh writes every output's `state` and `refreshedAt` under `gateLock`, while `GetState` reads both outside the lock. A state-provider read can trigger refresh while the observer reads the same fields. On Shelly, delayed matching assigns digital and analog output `dev` pointers under `ioMu`, while the new observer calls `GetState` without that lock. That race can occur after setup even without HomeKit or a state-provider request. A race run limited to the mock exercises neither path. [plan.md:226](plan.md#L226), [plan.md:466](plan.md#L466), [drivers/grentonio_driver.go:42](../../drivers/grentonio_driver.go#L42), [drivers/grentonio_driver.go:182](../../drivers/grentonio_driver.go#L182), [drivers/grentonio_driver.go:236](../../drivers/grentonio_driver.go#L236), [drivers/shelly_driver.go:241](../../drivers/shelly_driver.go#L241), [drivers/shelly_driver.go:311](../../drivers/shelly_driver.go#L311), [drivers/shelly_driver.go:778](../../drivers/shelly_driver.go#L778), [drivers/shelly_driver.go:856](../../drivers/shelly_driver.go#L856).
+
+**Suggested fix.** Specify that these output reads are synchronized with Grenton refresh and late Shelly matching, and exercise concurrent refresh and matching with focused race tests. Keep isolation scoped to the observer goroutines for different drivers.
+
+Disposition: Fixed in r4. Output state reads in the mock, Grenton and Shelly drivers are synchronised as prerequisites, each with a focused `-race` test (step 2; AC10).
+
+#### R3-F8 — Major — A brightness adjustment can arm a light that is already off
+
+Q4 and AC4 say a brightness adjustment leaves an off light without a timer. The command mapping unconditionally turns `offPending` into `armed`. A digital dimmable light can already be physically off after a successful auto-off and remain `offPending` while confirmation is gated. A brightness write in that interval changes only the analog channel, yet it arms a new power timer that can expire before the first eligible read. The same mapping gives no power-state distinction between this case and a failed off that left the light on. [plan.md:65](plan.md#L65), [plan.md:190](plan.md#L190), [plan.md:210](plan.md#L210), [plan.md:414](plan.md#L414), [dimmable_light.go:202](../../dimmable_light.go#L202), [dimmable_light.go:218](../../dimmable_light.go#L218).
+
+**Suggested fix.** Define how an accepted adjustment renews the period when off is pending, including the case where power is already off and the case where power cannot yet be determined. Order the adjustment and timer transition with expiry, and align Q4 and AC4 with the chosen behavior.
+
+Disposition: Fixed in r4. `touch` only restarts a running timer; it does nothing when the entry is idle or `offPending` (Q4, AC4).
+
+### Outcome
+
+Outcome: Blocking findings R3-F1, R3-F2, R3-F4 and R3-F6.
+
+Planner follow-up (2026-11-29): R3-F1, F3–F8 dispositioned as fixed in r4. R3-F2 is not fixed and awaits a user decision (Q15); R3-F6's residual is a user decision (Q13). r4 goes to Round 4.
+
 ## Decisions

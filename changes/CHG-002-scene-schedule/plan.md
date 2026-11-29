@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r3
+Revision: r4
 Approved: None
 Related: None
 Blocked on: None
@@ -235,6 +235,11 @@ Each wake:
    instant; ties by state index, then entry index.
 5. `mark = now`. Publish each scene's next attempt.
 
+**Epoch (R3-F1).** The scheduler also keeps a counter, `epoch`, that it
+increments whenever it observes a clock rewind (step 2, either branch), an
+implausible clock (step 1) or its own stop. Every occurrence handed to a
+queue carries the epoch it was found in.
+
 Process start sets `mark = now`. On reload `performReload` passes the old
 scheduler's `mark` to the new one, which starts from `max(now, old mark)`.
 So nothing due before a start, a reload or a clock rewind is fired.
@@ -252,8 +257,13 @@ not joined on reload or shutdown.
 
 Whether an occurrence is still to be carried out is decided **once, at
 selection**, inside the scene's selection critical section (`sc.mu`), by
-`eligible(now)`: the scheduler is not stopped, the clock is plausible, and
-`0 <= now − due <= 5 min`. If not, the occurrence is dropped with no side
+`eligible(now)`: the occurrence's epoch is still the scheduler's current
+epoch, the clock is plausible, and `0 <= now − due <= 5 min`. The epoch check
+is what drops an occurrence that was queued, or already taken by the worker
+but not yet selected, when the loop saw the clock go back or become
+implausible; the re-lived span stays silent even for work that was waiting
+behind a blocked activation. An activation that had already selected is
+unaffected. If not, the occurrence is dropped with no side
 effects (reason logged: stopped, clock, too late, clock went back). In the
 same critical section: scene closed → dropped; `onlyFromOff` and the current
 state is not 0 → skipped. Otherwise the state is selected exactly as a manual
@@ -328,9 +338,12 @@ Fields:
   `SceneNextScheduleIndex int`; zero time when there is none.
   `app.AppState.ScheduleStatus string`: empty, `"waiting for clock"`,
   `"waiting: clock went back"`, or `"not running in this program"`.
-- In the standalone TUI the state provider fills the two scene fields with a
-  forecast and sets the status to `"not running in this program"`; the TUI
-  labels the time "forecast" whenever the status is non-empty.
+- `app.AppState.ScheduleForecastOnly bool`: true only in the standalone TUI,
+  where the state provider fills the two scene fields with a forecast and
+  sets the status to `"not running in this program"`. The TUI model (shared
+  by the daemon's SSH TUI and the standalone binary) labels the time
+  "forecast" only when this flag is set; in the daemon it always shows the
+  runtime next attempt and renders the clock status separately (R3-F2).
 - Control API `/api/devices`, scenes only, omitted when there is no next
   attempt: `schedule_next_in_ms` (relative, at least 1),
   `schedule_next_local` (RFC 3339 with the controller's UTC offset) and
@@ -363,9 +376,13 @@ Fields:
   then truncates and rewrites the live file (`os.WriteFile`), so a failed or
   interrupted write can leave invalid JSON on disk and memory ahead of the
   running instance, and a reload can read a half-written file. It is changed
-  to: build the new config in a copy, marshal it, write a temporary file in
-  the same directory, sync, rename it over the config, and only then publish
-  the new values in memory and trigger the reload. On any failure the file,
+  to: build the new config in a copy, marshal it, resolve the config path
+  through any symlinks, write a temporary file in the resolved target's
+  directory with the existing file's permission bits (0644 for a new file),
+  sync, rename it over the resolved target, and only then publish the new
+  values in memory and trigger the reload. A config path that is a symlink
+  stays a symlink and its target is updated, as with today's in-place write
+  (R3-F3). On any failure the file,
   the in-memory editable config and its revision are all unchanged. The
   timestamped backup is kept as today. This applies to every field.
 
@@ -479,7 +496,9 @@ tests run with `-race`.
   change). With a write failure injected at each stage (temp write, sync,
   rename), the config file on disk, the in-memory editable config and the
   revision are unchanged and no reload is triggered. A location-only edit
-  changes the revision. — config provider tests.
+  changes the revision. Saving through a symlinked config path updates the
+  target and leaves the link in place; a config with mode 0600 keeps that
+  mode. — config provider tests.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -509,6 +528,11 @@ tests run with `-race`.
   late run in due order, each with its own check;
   (i) two identical entries in one state are rejected by validation; two
   states with the same name and schedule in a hand-edited config both fire;
+  (k) an occurrence queued behind a blocked activation at 08:00; the loop
+  advances to 08:02, then sees the clock at 07:59; the blocked work finishes
+  at the repeated 08:01: the queued occurrence is dropped (epoch), and so is
+  one the worker had already taken but not selected; the same for a
+  transition to an implausible clock;
   (j) a rule with no occurrence today (DST gap; no sunset) is logged once for
   that date with its reason.
   — scheduler tests.
@@ -553,7 +577,9 @@ tests run with `-race`.
   366 days gives the 366-day note; an `OnlyFromOff` entry is still reported;
   preview with draft `lat`/`lon` uses them and without uses the active
   location; `lat` without `lon` is a 400; times carry the controller's
-  offset. `/api/devices` and `/api/state` include the three fields for a
+  offset. In the daemon TUI during a short rewind the scene shows the runtime
+  next attempt (after the mark) with the clock status, not a forecast label.
+  `/api/devices` and `/api/state` include the three fields for a
   scene with a next attempt and omit them otherwise. A state read and a
   preview during a reload each see one runtime generation. — handler and
   provider tests.
