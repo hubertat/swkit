@@ -1,9 +1,9 @@
 # CHG-002 — Fire a scene state at a scheduled time
-Status: Ready for approval
-Revision: r12
+Status: Draft
+Revision: r13
 Approved: None
 Related: None
-Blocked on: None
+Blocked on: independent review of r13
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -51,27 +51,27 @@ scheduled and when it is next attempted.
 
 | ID | Topic | Recommendation or next action | Owner | Blocks | State / resolution |
 | --- | --- | --- | --- | --- | --- |
-| Q1 | Where the schedule lives in the config | On the scene **state** it fires: `States[i].Schedules: [...]`. No state reference to break on rename, reorder or delete. Alternative: a scene-level list with a `State` name per entry (one overview per scene, but a rename can orphan entries). | User | Config shape, all steps | Assumed: per state |
-| Q2 | Several entries per scene/state | Yes, a list. | User | Config shape | Assumed |
-| Q3 | Entry notation | Small object with a compact time string: `{"At": "sunset-30m", "Days": ["Mon","Fri"], "OnlyFromOff": true}`. Offsets use Go duration syntax like scene steps (`30m`, `1h30m`), whole minutes, at most 12 h. | User | Config shape | Assumed |
-| Q4 | "Specific day" | `"Date": "2026-12-24"` fires once; `"Date": "12-24"` fires every year. `Date` and `Days` are mutually exclusive. `02-29` fires in leap years only. | User | Parser, AC3 | Assumed: both forms |
+| Q1 | Where the schedule lives in the config | On the scene **state** it fires: `States[i].Schedules: [...]`. No state reference to break on rename, reorder or delete. Alternative: a scene-level list with a `State` name per entry (one overview per scene, but a rename can orphan entries). | User | Config shape, all steps | Resolved (D3): default accepted |
+| Q2 | Several entries per scene/state | Yes, a list. | User | Config shape | Resolved (D3): default accepted |
+| Q3 | Entry notation | Small object with a compact time string: `{"At": "sunset-30m", "Days": ["Mon","Fri"], "OnlyFromOff": true}`. Offsets use Go duration syntax like scene steps (`30m`, `1h30m`), whole minutes, at most 12 h. | User | Config shape | Resolved (D3): default accepted |
+| Q4 | "Specific day" | `"Date": "2026-12-24"` fires once; `"Date": "12-24"` fires every year. `Date` and `Days` are mutually exclusive. `02-29` fires in leap years only. | User | Parser, AC3 | Resolved (D3): default accepted |
 | Q5 | Sun computation: custom or dependency | Custom, about 150–200 lines, standard library only, NOAA/Meeus equations; within about a minute of NOAA tables. No existing small package handles "no sunrise today" cleanly (research §1). | Agent | Step 3 | Resolved by research.md §1 |
-| Q6 | Location | Top-level `"Location": {"Latitude": 52.2297, "Longitude": 21.0122}`, required only when a sun-relative entry exists. No city list in this change: every offline list is either large or too coarse (a Warsaw default is up to 33 min wrong inside Poland, research §2). | User | Config shape, editor | Assumed: coordinates only |
-| Q7 | Civil twilight keywords | Also accept `dawn` and `dusk` (sun 6° below the horizon; about 40–50 min outside sunrise/sunset in Poland). Same code path, useful for lights. | User | Parser | Assumed: include |
-| Q8 | Missed and late fire times | **Per-occurrence grace of 5 min**, judged when the scene selects the state: an occurrence is carried out if that happens within 5 min of its due time (slow wake, clock step forward, suspend); otherwise it is dropped, logged, and never replayed. Nothing due before a process start, a config reload, or the clock becoming plausible (Q11) is ever fired, however recent. If the clock is set back, nothing fires until it passes the point already reached (unless it went back more than 25 h, which is treated as a corrected wrong clock). Several late occurrences of one scene run in due order, each checked separately. | User | Scheduler, AC7 | Assumed (R1-F5, R2-F2) |
-| Q9 | DST | A local time skipped by the spring change does not fire that day; a time repeated in autumn fires once, at the first occurrence. | User | Scheduler, AC6 | Assumed |
-| Q10 | Days with no sunrise/sunset (polar day/night) or no dawn/dusk | The entry does not fire that day; logged. | Agent | Scheduler | Assumed |
-| Q11 | Boot with a wrong clock (Raspberry Pi without RTC before NTP) | Nothing fires while the clock is before 2026-01-01; the UIs say the schedule is waiting for the clock. When it becomes plausible the scheduler starts fresh without replay. A wrong but plausible clock cannot be detected. | Agent | Scheduler | Assumed |
-| Q12 | TUI | Read-only: the scene view lists each state's schedules and the next attempt, like `ToggleTimeoutSeconds` today. Editing in the TUI can be a follow-up. | User | Step 9 | Assumed: read-only |
-| Q13 | Control web UI and Presto | Control UI scene tile shows the next scheduled change ("Evening 16:12"). Presto unchanged in this change. | User | Step 10 | Assumed |
+| Q6 | Location | Top-level `"Location": {"Latitude": 52.2297, "Longitude": 21.0122}`, required only when a sun-relative entry exists. No city list in this change: every offline list is either large or too coarse (a Warsaw default is up to 33 min wrong inside Poland, research §2). | User | Config shape, editor | Resolved (D3): default accepted |
+| Q7 | Civil twilight keywords | Also accept `dawn` and `dusk` (sun 6° below the horizon; about 40–50 min outside sunrise/sunset in Poland). Same code path, useful for lights. | User | Parser | Resolved (D3): default accepted |
+| Q8 | Missed and late fire times | **Per-occurrence grace of 5 min**, judged when the scene selects the state: an occurrence is carried out if that happens within 5 min of its due time (slow wake, clock step forward, suspend); otherwise it is dropped, logged, and never replayed. Nothing due before a process start, a config reload, or the clock becoming plausible (Q11) is ever fired, however recent. If the clock is set back, nothing fires until it passes the point already reached (unless it went back more than 25 h, which is treated as a corrected wrong clock). Several late occurrences of one scene run in due order, each checked separately. | User | Scheduler, AC7 | Resolved (D3): default accepted |
+| Q9 | DST | A local time skipped by the spring change does not fire that day; a time repeated in autumn fires once, at the first occurrence. | User | Scheduler, AC6 | Resolved (D3): default accepted |
+| Q10 | Days with no sunrise/sunset (polar day/night) or no dawn/dusk | The entry does not fire that day; logged. | Agent | Scheduler | Resolved (D3): default accepted |
+| Q11 | Boot with a wrong clock (Raspberry Pi without RTC before NTP) | Nothing fires while the clock is before 2026-01-01; the UIs say the schedule is waiting for the clock. When it becomes plausible the scheduler starts fresh without replay. A wrong but plausible clock cannot be detected. | Agent | Scheduler | Resolved (D3): default accepted |
+| Q12 | TUI | Read-only: the scene view lists each state's schedules and the next attempt, like `ToggleTimeoutSeconds` today. Editing in the TUI can be a follow-up. | User | Step 9 | Resolved (D3): default accepted |
+| Q13 | Control web UI and Presto | Control UI scene tile shows the next scheduled change ("Evening 16:12"). The Presto panel shows the same on the scene detail screen (r13, D1). | User | Steps 10, 12 | Resolved: D1 |
 | Q14 | `OnlyFromOff` on a state-0 entry | Allowed. State 0 can have real actions and re-activating it cancels pending delayed steps, and editors can move any state to index 0; a restriction would make such edits unsavable. | Agent | Validation | Resolved in r2 (R1-F7) |
-| Q15 | A scheduled activation and the toggle timeout / delayed steps | It is an ordinary activation: it cancels the previous state's pending `after:` steps, restarts the toggle-timeout clock, and runs its own `after:` steps. | Agent | Nothing | Assumed |
-| Q16 | Which binaries run schedules | Only the daemon (`cmd/app`). The standalone TUI (`cmd/tui`) shows schedules and says they are not running there; if it executed them next to a daemon, every entry would fire twice. | User | Step 7, AC14 | Assumed (R1-F12) |
-| Q17 | Duplicating a scene or state in the Scene Studio | Schedules are not copied (a copy would be a second live trigger at the same time); the editor says so. Deleting a state or scene that has schedules asks for confirmation and names them. | User | Step 10 | Assumed (R1-F8) |
-| Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Assumed (R1-F6) |
-| Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Assumed (R1-F11) |
-| Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Assumed (R2-F1) |
-| Q21 | Making the config save atomic (temp file + rename) | **Not in this change** (r10). Replacing the file changes who can access it unless owner, group, mode, ACLs, inherited default ACLs and hard links are all handled, and three review rounds kept finding cases. The save stays the in-place write it is today; only the order changes: memory, revision and reload follow a successful write. Kept limit, as today: a write that fails part-way can leave a damaged config file (the timestamped backup written just before holds the previous content, and backups are no longer overwritten by a retry in the same second), and a reload arriving during a write can read a partial file, fail to parse it and keep the running instance. An atomic save can be its own change. | User | Step 1, AC3 | Assumed (R2-F7, R7-F2, R8-F3, R8-F4, R9-F1, R9-F3) |
+| Q15 | A scheduled activation and the toggle timeout / delayed steps | It is an ordinary activation: it cancels the previous state's pending `after:` steps, restarts the toggle-timeout clock, and runs its own `after:` steps. | Agent | Nothing | Resolved: D2 (default confirmed; every attempt and its outcome is logged) |
+| Q16 | Which binaries run schedules | Only the daemon (`cmd/app`). The standalone TUI (`cmd/tui`) shows schedules and says they are not running there; if it executed them next to a daemon, every entry would fire twice. | User | Step 7, AC14 | Resolved (D3): default accepted |
+| Q17 | Duplicating a scene or state in the Scene Studio | Schedules are not copied (a copy would be a second live trigger at the same time); the editor says so. Deleting a state or scene that has schedules asks for confirmation and names them. | User | Step 10 | Resolved (D3): default accepted |
+| Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Resolved (D3): default accepted |
+| Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Resolved (D3): default accepted |
+| Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Resolved (D3): default accepted |
+| Q21 | Making the config save atomic (temp file + rename) | **Not in this change** (r10). Replacing the file changes who can access it unless owner, group, mode, ACLs, inherited default ACLs and hard links are all handled, and three review rounds kept finding cases. The save stays the in-place write it is today; only the order changes: memory, revision and reload follow a successful write. Kept limit, as today: a write that fails part-way can leave a damaged config file (the timestamped backup written just before holds the previous content, and backups are no longer overwritten by a retry in the same second), and a reload arriving during a write can read a partial file, fail to parse it and keep the running instance. An atomic save can be its own change. | User | Step 1, AC3 | Resolved (D3): default accepted |
 
 ## Proposed solution and scope
 
@@ -355,10 +355,22 @@ for the sync ticker and for driver `Close`, either of which can wait on a
 blocked driver call (CLAUDE.md accepted issue 2). This change does not alter
 that.
 
-**Reporting (R1-F11, Q19).** Each occurrence handed over ends in exactly one
-log line: attempted (with any error the scene path returned), skipped: not at
-state 0, dropped (reason). The selected state stays selected even if a device
-write failed; there are no retries.
+**Reporting (R1-F11, Q19; D2).** Each occurrence handed over ends in exactly
+one log line carrying scene, state, the entry (`At` and its day or date
+filter) and the due time:
+
+| Outcome | Level |
+| --- | --- |
+| activated, no error returned | Info |
+| activated, with the error the scene path returned | Warn |
+| skipped: scene not at state 0 (`OnlyFromOff`) | Info |
+| dropped (too late, clock, clock went back, stopped, queue overflow) | Warn |
+
+"No error returned" is as much as the scheduler can know: several device
+types log a failed driver write themselves and return nothing (Q19), so a
+failed device write may appear only in that device's own log line. The
+selected state stays selected even if a device write failed; there are no
+retries.
 
 **Guarantee about independence (R1-F6, Q18).** The loop never waits for a
 device, and a scene blocked in device I/O delays only its own queue. Scenes
@@ -479,6 +491,7 @@ Fields:
 | TUI (`config_editor_scene.go`, `tui.go`) | Read-only schedule lines per state, next attempt, and the schedule status line (Q12, Q16); saves keep the fields. |
 | Diagnostics UI (`app.js`) | Next scheduled change on scene rows; status banner when waiting for the clock. |
 | Control UI (`control.js`) | Next scheduled change on the scene tile/row (Q13). |
+| Presto (`presto/src`) | Scene detail screen: one line with the next scheduled change, "Evening 16:12" (state name and the `HH:MM` printed from `schedule_next_local`, with the weekday when `schedule_next_in_ms` is more than 18 h), read-only. Nothing is shown when the fields are absent (no schedule, or an older controller) or while polls are stale. `model.py` passes the three fields through; the mock server and model test are updated (Q13, D1). It is a separate deployment (`presto/deploy.sh`). |
 | Agent tools | Both serializers (`agent/tools_info.go`, `agent/tools_device.go`) include the next attempt for scenes. |
 
 ### Rollout and rollback (R1-F12)
@@ -511,7 +524,7 @@ Fields:
   one-device scene covers that case.
 - No change to how device write errors are reported (Q19). Manual activation
   changes only for scenes that are already closed (Q20).
-- No HomeKit exposure. No TUI editing (Q12). No Presto change (Q13).
+- No HomeKit exposure. No TUI editing (Q12). No schedule editing on the Presto panel.
 
 ### Alternatives considered
 
@@ -561,6 +574,8 @@ Each step compiles and passes tests on its own, in this order.
     control UI; `schema.js` location mapping.
 11. **Agent tools** and **docs** (CLAUDE.md Scenes section and config example,
     README).
+12. **Presto** (Q13): `model.py`/`ui.py`, `sim/mock_swkit.py`,
+    `sim/test_model.py`, `presto/README.md`. Needs 8.
 
 Dependencies: none outside the repository; no new Go modules.
 
@@ -729,7 +744,17 @@ tests run with `-race`.
   "not running in this program" and labels its times as forecasts; the daemon
   attempts them. — test on the wiring, and
   a manual run of both.
-- AC15: `go test -race ./...` and `go vet ./...` pass.
+- AC15: `go test -race ./...`, `go vet ./...` and the `presto/sim` checks
+  pass.
 - AC16: On the user's controller, a `sunset`-relative entry and an `HH:MM`
   entry fire at the expected local times over at least one day, and a restart
   does not replay them. — user, on site; cannot be verified by the agent.
+- AC17: Log. An activated occurrence, one whose scene path returned an
+  error, one skipped by `OnlyFromOff`, and one dropped for each drop reason
+  each produce exactly one line at the level in the reporting table, naming
+  scene, state, entry and due time. — scheduler tests with a captured logger.
+- AC18: Presto. The model test passes with and without the three
+  `schedule_next_*` fields; in the simulator the scene detail screen shows
+  the next scheduled change, with the weekday when it is more than 18 h
+  away, and nothing for a scene without one. — `presto/sim` tests and
+  screenshots by the agent, user confirms on the panel.

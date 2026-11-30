@@ -628,3 +628,9 @@ Outcome: Ready for approval
 Planner follow-up (2026-11-30): both findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
 
 ## Decisions
+
+- **D1 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q13.** "add info regarding scheduled runs on Presto as well". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c. Applied in r13: the Presto scene detail screen shows the next scheduled change (UI table, step 12, AC18).
+- **D2 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q15.** "confirmed, but something should be logged - I assume scheduled try is logged, success/fail as well". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c. Applied in r13: the reporting rule now states one log line per occurrence with level and content (AC17).
+  Planner's note (not the user's words): "fail" is limited to errors the scene path returns; device types that swallow a failed driver write log it themselves (Q19, accepted in D3).
+- **D3 (user, 2026-11-30, plan r12 @ 56e9f3c) — all other topics.** "Q-all other defaults confirmed": the defaults of Q1 to Q4, Q6 to Q12 and Q16 to Q21 as listed in the approval request. Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c.
+  This records decisions on the open topics. It is not recorded as approval to implement: the message did not name a revision to implement, and r13 is newer than the revision it answered.

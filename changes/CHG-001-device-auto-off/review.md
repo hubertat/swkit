@@ -852,3 +852,8 @@ Outcome: Ready for approval
 Planner follow-up (2026-11-30): all three findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
 
 ## Decisions
+
+- **D1 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q3.** Expected behaviour, in the user's words: "timer running, device is set OFF (from whatever source): timer cancelled" and "timer running, device get ON signal - timer is reset, no parallel timer just reset and start again". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c.
+  Planner's reading (not the user's words): r12 already behaves this way, so the plan is unchanged. One timer exists per power output; an off from swkit or seen in a reading clears it; an on command restarts it. The user did not restate whether a switch-on from outside swkit starts a timer when none is running; r12 keeps that default (yes). Two limits already in r12 apply to "ON signal": an on from outside swkit to a device that is already on produces no change swkit can read, and HomeKit does not deliver a repeated on (Q18, accepted in D2).
+- **D2 (user, 2026-11-30, plan r12 @ 56e9f3c) — all other topics.** "Q-all other: defaults accepted": the defaults of Q1, Q2, Q4 to Q9 and Q11 to Q18 as listed in the approval request. Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c.
+  This records decisions on the open topics. It is not recorded as approval to implement: the message did not name a revision to implement.
