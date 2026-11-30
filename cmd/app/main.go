@@ -62,6 +62,11 @@ func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swk
 	if err != nil {
 		return nil, err
 	}
+	return setupSwKit(sk, ctx, logger)
+}
+
+// setupSwKit is loadSwKit after parsing: Preflight, EnableAutoOff, Setup.
+func setupSwKit(sk *swkit.SwKit, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
 	if err := sk.Preflight(); err != nil {
 		return nil, err
 	}
@@ -90,6 +95,10 @@ func parseSwKit(configPath string) (*swkit.SwKit, error) {
 var (
 	startHomeKit = (*swkit.SwKit).StartHomeKit
 	runTicker    = (*swkit.SwKit).StartTicker
+	// beforeProviderSwap runs in performReload after the new instance's
+	// Setup succeeded and before the providers are swapped to it (tests
+	// hold the reload there).
+	beforeProviderSwap = func(*swkit.SwKit) {}
 )
 
 // startServices starts HomeKit (if configured) and then the sync ticker for sk.
@@ -173,6 +182,7 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	// keeps reading/writing through the old (now-closed) SwKit, and a save
 	// triggered from the web UI (which itself causes a reload) would revert
 	// any changes this reload just picked up.
+	beforeProviderSwap(newSk)
 	provider.Reload(newSk)
 	configProvider.Swap(newSk)
 

@@ -47,9 +47,6 @@ func TestButtonEventBeforeHomeKit(t *testing.T) {
 	emitter := &subscribeEmitter{name: "e"}
 	b := NewButton(ButtonConfig{Name: "B"}, emitter,
 		[]ControlDevice{{dev: light, e: drivers.PushEventSinglePress, verb: "toggle"}}, logger)
-	if err := b.start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
 
 	emitter.Emit(drivers.PushEventSinglePress)
 	if !out.Hardware() {

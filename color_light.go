@@ -34,6 +34,8 @@ type ColorLight struct {
 
 	hk    *accessory.ColoredLightbulb
 	fault *characteristic.StatusFault
+	// hkFence serialises the updates of hk's characteristics (see hkFence).
+	hkFence hkFence
 
 	lock sync.Mutex
 
@@ -80,13 +82,38 @@ func (cl *ColorLight) InitHk() *accessory.A {
 	cl.fault.SetValue(characteristic.StatusFaultNoFault)
 	cl.hk.Lightbulb.AddC(cl.fault.C)
 
-	cl.hk.Lightbulb.On.OnValueRemoteUpdate(cl.SetValue)
-	cl.hk.Lightbulb.Brightness.OnValueRemoteUpdate(cl.updateBrightness)
-	cl.hk.Lightbulb.Hue.OnValueRemoteUpdate(cl.updateHue)
-	cl.hk.Lightbulb.Saturation.OnValueRemoteUpdate(cl.updateSaturation)
+	lb := cl.hk.Lightbulb
+	cl.hkFence.remote(lb.On.C, func(v any) {
+		if on, ok := v.(bool); ok {
+			cl.SetValue(on)
+		}
+	})
+	cl.hkFence.remote(lb.Brightness.C, func(v any) {
+		if pct, ok := v.(int); ok {
+			cl.updateBrightness(pct)
+		}
+	})
+	cl.hkFence.remote(lb.Hue.C, func(v any) {
+		if hue, ok := v.(float64); ok {
+			cl.updateHue(hue)
+		}
+	})
+	cl.hkFence.remote(lb.Saturation.C, func(v any) {
+		if sat, ok := v.(float64); ok {
+			cl.updateSaturation(sat)
+		}
+	})
 
 	cl.logger.Debug("homekit accessory initialized", "colorLight", cl.name)
 	return cl.hk.A
+}
+
+// armHkFence: see hkFenced.
+func (cl *ColorLight) armHkFence() {
+	if cl.hk != nil {
+		lb := cl.hk.Lightbulb
+		cl.hkFence.arm(lb.On.C, lb.Brightness.C, lb.Hue.C, lb.Saturation.C)
+	}
 }
 
 // updateBrightness is called when Brightness state is changed by some kind of controller device
@@ -96,7 +123,7 @@ func (cl *ColorLight) updateBrightness(newBrightness int) {
 	saturation := cl.hk.Lightbulb.Saturation.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(hue, saturation, newBrightness))
-	cl.writeRgbw(r, g, b, w)
+	_ = cl.writeRgbw(r, g, b, w)
 }
 
 // updateHue is called when Hue state is changed by some kind of controller device
@@ -106,7 +133,7 @@ func (cl *ColorLight) updateHue(newHue float64) {
 	brightness := cl.hk.Lightbulb.Brightness.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(newHue, saturation, brightness))
-	cl.writeRgbw(r, g, b, w)
+	_ = cl.writeRgbw(r, g, b, w)
 }
 
 // updateSaturation is called when Saturation state is changed by some kind of controller device
@@ -116,17 +143,29 @@ func (cl *ColorLight) updateSaturation(newSaturation float64) {
 	brightness := cl.hk.Lightbulb.Brightness.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(hue, newSaturation, brightness))
-	cl.writeRgbw(r, g, b, w)
+	_ = cl.writeRgbw(r, g, b, w)
 }
 
 // writeRgbw writes the colour output. It is separate from the power output,
-// so the write is made outside the auto-off slot; once it has succeeded, a
-// running auto-off period is restarted (Q4).
-func (cl *ColorLight) writeRgbw(r, g, b, w uint8) {
-	if err := cl.rgbwOut.Set(r, g, b, w); err != nil {
-		return
+// so the write is made outside the auto-off slot. On an auto-off member it
+// is admitted against the controller first (refused, with no driver call,
+// once the instance is closing; counted in flight for its bounded drain
+// otherwise); once it has succeeded, a running auto-off period is restarted
+// (Q4). It returns errAutoOffClosed when refused.
+func (cl *ColorLight) writeRgbw(r, g, b, w uint8) error {
+	managed, err := cl.autoOff.admitSecondary(cl)
+	if err != nil {
+		return autoOffCommandResult(cl.logger, cl.name, err)
+	}
+	err = cl.rgbwOut.Set(r, g, b, w)
+	if managed {
+		cl.autoOff.done()
+	}
+	if err != nil {
+		return nil // dropped, as before
 	}
 	cl.autoOff.touch(cl)
+	return nil
 }
 
 // Sync() is called periodically by swkit managing server to sync from drivers io
@@ -154,15 +193,16 @@ func (cl *ColorLight) Sync(force bool) (err error) {
 	cl.isFaulty.Store(false)
 	cl.fault.SetValue(characteristic.StatusFaultNoFault)
 
-	cl.hk.Lightbulb.On.SetValue(onState)
-
 	// briInMin, briInMax := cl.brightnessOut.GetMinMax()
 	// briOut := convertIntRange(brighntess, briInMin, briInMax, 0, 100)
 
 	h, s, v := rgbToHsv(rgbwToRgb(r, g, b, w))
-	cl.hk.Lightbulb.Hue.SetValue(h)
-	cl.hk.Lightbulb.Saturation.SetValue(s)
-	cl.hk.Lightbulb.Brightness.SetValue(v)
+	cl.hkFence.local(func() {
+		cl.hk.Lightbulb.On.SetValue(onState)
+		cl.hk.Lightbulb.Hue.SetValue(h)
+		cl.hk.Lightbulb.Saturation.SetValue(s)
+		cl.hk.Lightbulb.Brightness.SetValue(v)
+	})
 
 	return nil
 }

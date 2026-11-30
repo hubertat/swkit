@@ -34,6 +34,8 @@ type Light struct {
 	hk    *accessory.Lightbulb
 	fault *characteristic.StatusFault
 	lock  sync.Mutex
+	// hkFence serialises the updates of hk's characteristics (see hkFence).
+	hkFence hkFence
 
 	// autoOff is the instance's auto-off controller, set by Setup before the
 	// light can be commanded (nil when built outside Setup). Power commands
@@ -74,18 +76,35 @@ func (li *Light) InitHk() *accessory.A {
 	li.fault.SetValue(characteristic.StatusFaultNoFault)
 	li.hk.Lightbulb.AddC(li.fault.C)
 
-	li.hk.Lightbulb.On.OnValueRemoteUpdate(li.SetValue)
+	li.hkFence.remote(li.hk.Lightbulb.On.C, func(v any) {
+		if on, ok := v.(bool); ok {
+			li.SetValue(on)
+		}
+	})
 
 	// set callback to update on remote value change
-	li.withCallback = li.output.SetOnStateUpdate(li.hk.Lightbulb.On.SetValue) == nil
+	li.withCallback = li.output.SetOnStateUpdate(li.setHkOn) == nil
 
 	state, err := li.output.GetState()
 	if err == nil {
-		li.hk.Lightbulb.On.SetValue(state)
+		li.setHkOn(state)
 	}
 
 	li.logger.Debug("homekit accessory initialized", "light", li.name, "withCallback", li.withCallback, "initialState", state)
 	return li.hk.A
+}
+
+// setHkOn updates HomeKit's On from the hardware (driver state callback,
+// Sync), inside the characteristic fence.
+func (li *Light) setHkOn(on bool) {
+	li.hkFence.local(func() { li.hk.Lightbulb.On.SetValue(on) })
+}
+
+// armHkFence: see hkFenced.
+func (li *Light) armHkFence() {
+	if li.hk != nil {
+		li.hkFence.arm(li.hk.Lightbulb.On.C)
+	}
 }
 
 // Name() returns an objects name
@@ -137,7 +156,7 @@ func (li *Light) Sync(force bool) (err error) {
 
 	if onState != li.hk.Lightbulb.On.Value() {
 		li.logger.Debug("sync detected state mismatch, updating homekit", "light", li.name, "hwState", onState, "hkState", li.hk.Lightbulb.On.Value())
-		li.hk.Lightbulb.On.SetValue(onState)
+		li.setHkOn(onState)
 	}
 
 	return nil

@@ -94,6 +94,9 @@ type DimmableLight struct {
 	hk         *accessory.Lightbulb
 	brightness *characteristic.Brightness
 	fault      *characteristic.StatusFault
+	// hkFence serialises the updates of the HomeKit characteristics (see
+	// hkFence).
+	hkFence hkFence
 
 	lock sync.Mutex
 
@@ -123,6 +126,13 @@ type pendingLevel struct {
 // NewDimmableLight creates a dimmable light. dOut may be nil for an
 // analog-only light (see DimmableLight); aOut is required.
 func NewDimmableLight(config DimmableLightConfig, dOut drivers.DigitalOutput, aOut drivers.AnalogOutput, logger *log.Logger) *DimmableLight {
+	return newDimmableLight(config, dOut, aOut, logger, false)
+}
+
+// newDimmableLight is NewDimmableLight; with skipDefault a light with a
+// digital output does not write its DefaultSetpoint at startup (Setup sets
+// it for a mixed-role analog output with auto-off enabled, Q11).
+func newDimmableLight(config DimmableLightConfig, dOut drivers.DigitalOutput, aOut drivers.AnalogOutput, logger *log.Logger, skipDefault bool) *DimmableLight {
 	dl := &DimmableLight{
 		name:           config.Name,
 		disableHomekit: config.DisableHomekit,
@@ -151,7 +161,7 @@ func NewDimmableLight(config DimmableLightConfig, dOut drivers.DigitalOutput, aO
 	}
 
 	logger.Debug("dimmable light created", "name", config.Name, "digitalOut", dOut.String(), "analogOut", aOut.String())
-	if config.DefaultSetpoint > 0 {
+	if config.DefaultSetpoint > 0 && !skipDefault {
 		native := convertIntRange(config.DefaultSetpoint, 0, 100, min, max)
 		if err := dl.writeLevel(native, false); err != nil {
 			logger.Warn("failed to apply default setpoint", "dimmableLight", config.Name, "err", err)
@@ -197,11 +207,26 @@ func (dl *DimmableLight) InitHk() *accessory.A {
 	dl.fault.SetValue(characteristic.StatusFaultNoFault)
 	dl.hk.Lightbulb.AddC(dl.fault.C)
 
-	dl.hk.Lightbulb.On.OnValueRemoteUpdate(dl.SetValue)
-	dl.brightness.OnValueRemoteUpdate(dl.updateBrightness)
+	dl.hkFence.remote(dl.hk.Lightbulb.On.C, func(v any) {
+		if on, ok := v.(bool); ok {
+			dl.SetValue(on)
+		}
+	})
+	dl.hkFence.remote(dl.brightness.C, func(v any) {
+		if pct, ok := v.(int); ok {
+			dl.updateBrightness(pct)
+		}
+	})
 
 	dl.logger.Debug("homekit accessory initialized", "dimmableLight", dl.name)
 	return dl.hk.A
+}
+
+// armHkFence: see hkFenced.
+func (dl *DimmableLight) armHkFence() {
+	if dl.hk != nil {
+		dl.hkFence.arm(dl.hk.Lightbulb.On.C, dl.brightness.C)
+	}
 }
 
 // updateBrightness is the HomeKit callback for Brightness changes; it delegates
@@ -225,33 +250,69 @@ func (dl *DimmableLight) SetBrightness(pct int) {
 //
 // Analog-only, on an auto-off member, the level is the power: the write is a
 // power write through the controller. With a separate power output the
-// level is written here, outside the auto-off slot, and only after it has
-// succeeded does touch restart a running period (Q4).
+// level is written by writeBrightness, outside the auto-off slot.
 func (dl *DimmableLight) setBrightness(pct int) error {
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 100 {
-		pct = 100
-	}
+	pct = clampPct(pct)
 	if dl.onOut == nil {
 		if handled, err := dl.autoOff.setLevelPct(dl, pct); handled {
 			dl.logger.Debug("setting dimmable light brightness", "dimmableLight", dl.name, "brightness", pct)
 			return autoOffCommandResult(dl.logger, dl.name, err)
 		}
 	}
-	min, max := dl.briOut.GetMinMax()
-	native := convertIntRange(pct, 0, 100, min, max)
-	dl.logger.Debug("setting dimmable light brightness", "dimmableLight", dl.name, "brightness", pct, "native", native)
+	return dl.writeBrightness(func() (int, error) { return pct, nil })
+}
 
-	dl.cmdMu.Lock()
-	err := dl.writeLevel(native, true)
-	dl.cmdMu.Unlock()
+// writeBrightness writes the brightness target returns (a percentage,
+// clamped) to the analog output under cmdMu: the brightness output of a
+// light with a separate power output, or the level of an analog-only light
+// that is not an auto-off member. target may read the current level first
+// (a relative change); its error is returned and nothing is written.
+//
+// On an auto-off member (separate power output) the write is admitted
+// against the controller before target runs, without the power slot:
+// refused with errAutoOffClosed and no driver call, read or write, when the
+// controller is closed, and counted in flight for its bounded drain
+// otherwise. Admission is checked again once cmdMu is held, immediately
+// before the setter. Only after the write has succeeded does touch take the
+// slot briefly to restart a running period (Q4).
+func (dl *DimmableLight) writeBrightness(target func() (int, error)) error {
+	managed, err := dl.autoOff.admitSecondary(dl)
 	if err != nil {
-		dl.logger.Error("failed to set dimmable light brightness", "dimmableLight", dl.name, "err", err)
-		return nil
+		return autoOffCommandResult(dl.logger, dl.name, err)
 	}
-	if dl.onOut != nil {
+	wrote, err := func() (bool, error) {
+		if managed {
+			defer dl.autoOff.done()
+		}
+		pct, err := target()
+		if err != nil {
+			return false, err
+		}
+		pct = clampPct(pct)
+		min, max := dl.briOut.GetMinMax()
+		native := convertIntRange(pct, 0, 100, min, max)
+		dl.logger.Debug("setting dimmable light brightness", "dimmableLight", dl.name, "brightness", pct, "native", native)
+
+		dl.cmdMu.Lock()
+		defer dl.cmdMu.Unlock()
+		if managed {
+			if err := dl.autoOff.checkOpen(); err != nil {
+				return false, err
+			}
+		}
+		if err := dl.writeLevel(native, true); err != nil {
+			dl.logger.Error("failed to set dimmable light brightness", "dimmableLight", dl.name, "err", err)
+			return false, nil
+		}
+		return true, nil
+	}()
+	if err != nil {
+		if errors.Is(err, errBrightnessRead) {
+			return err
+		}
+		return autoOffCommandResult(dl.logger, dl.name, err)
+	}
+	if wrote && dl.onOut != nil {
 		// The write landed; a refusal here (instance closing) changes nothing.
 		dl.autoOff.touch(dl)
 	}
@@ -268,7 +329,9 @@ var errBrightnessRead = errors.New("read brightness")
 // errAutoOffClosed when refused; driver write errors are logged.
 //
 // On an analog-only auto-off member the read, the computation and the write
-// happen under the entry's slot (R11-F2); otherwise as two steps, as before.
+// happen under the entry's slot (R11-F2). Otherwise the read and the write
+// are two steps, as before; on a member with a separate power output both
+// are admitted against the controller (writeBrightness).
 func (dl *DimmableLight) adjustBrightness(delta int) error {
 	if dl.onOut == nil {
 		if handled, err := dl.autoOff.adjustLevelPct(dl, delta); handled {
@@ -278,11 +341,13 @@ func (dl *DimmableLight) adjustBrightness(delta int) error {
 			return autoOffCommandResult(dl.logger, dl.name, err)
 		}
 	}
-	cur, err := dl.GetBrightness()
-	if err != nil {
-		return fmt.Errorf("%w: %w", errBrightnessRead, err)
-	}
-	return dl.setBrightness(cur + delta) // clamps to 0-100
+	return dl.writeBrightness(func() (int, error) {
+		cur, err := dl.GetBrightness()
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", errBrightnessRead, err)
+		}
+		return cur + delta, nil
+	})
 }
 
 // writeLevel writes native to the analog output. Callers hold cmdMu (or are
@@ -328,7 +393,16 @@ func (dl *DimmableLight) writeLevel(native int, remember bool) error {
 // With remember, the resulting level is also stored as the level to restore,
 // in the same critical section that resolved it, so a write that starts in
 // between cannot have its newer level overwritten by this older read.
+//
+// On an analog-only auto-off member the pending level and the level to
+// restore are the entry's, shared by every member of the output: the read
+// goes through the controller (readEntryLevel) and remember is implied.
 func (dl *DimmableLight) readLevel(remember bool) (int, error) {
+	if dl.onOut == nil {
+		if e := dl.autoOff.managed(dl); e != nil {
+			return dl.autoOff.readEntryLevel(e, dl)
+		}
+	}
 	native, err := dl.briOut.GetState()
 	if err != nil {
 		return 0, err
@@ -406,11 +480,12 @@ func (dl *DimmableLight) Sync(force bool) (err error) {
 	dl.isFaulty.Store(false)
 	dl.fault.SetValue(characteristic.StatusFaultNoFault)
 
-	dl.hk.Lightbulb.On.SetValue(onState)
-
 	min, max := dl.briOut.GetMinMax()
 	brightness := convertIntRange(native, min, max, 0, 100)
-	dl.brightness.SetValue(brightness)
+	dl.hkFence.local(func() {
+		dl.hk.Lightbulb.On.SetValue(onState)
+		dl.brightness.SetValue(brightness)
+	})
 
 	return nil
 }
@@ -562,10 +637,3 @@ func (dl *DimmableLight) rawLevel() (int, error) { return dl.briOut.GetState() }
 
 // levelRange is the analog output's native (min, max).
 func (dl *DimmableLight) levelRange() (int, int) { return dl.briOut.GetMinMax() }
-
-// rememberLevel records native as the level to restore, if above the minimum.
-func (dl *DimmableLight) rememberLevel(native int) {
-	dl.levelMu.Lock()
-	defer dl.levelMu.Unlock()
-	dl.rememberLevelLocked(native)
-}

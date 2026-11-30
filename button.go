@@ -99,11 +99,21 @@ func ParseControlDeviceString(s string) (e drivers.PushEvent, act app.Action, er
 	return
 }
 
-// NewButton builds a button without subscribing to its input: nothing it
-// controls can be triggered until start is called. SwKit.Setup calls start
-// for every button only after its last fallible step, so a Setup that fails
-// has issued no button command.
+// NewButton builds a button and subscribes it to its input, as it always
+// has: from then on push events run its control actions.
 func NewButton(config ButtonConfig, emitter drivers.PushEventEmitter, control []ControlDevice, logger *log.Logger) *Button {
+	b := newButton(config, emitter, control, logger)
+	if err := b.start(); err != nil {
+		logger.Debug("button could not subscribe to its input", "button", config.Name, "err", err)
+	}
+	return b
+}
+
+// newButton builds a button without subscribing to its input: nothing it
+// controls can be triggered until start is called. SwKit.Setup uses it and
+// calls start for every button only after its last fallible step, so a
+// Setup that fails has issued no button command.
+func newButton(config ButtonConfig, emitter drivers.PushEventEmitter, control []ControlDevice, logger *log.Logger) *Button {
 	b := &Button{
 		name:           config.Name,
 		disableHomekit: config.DisableHomekit,

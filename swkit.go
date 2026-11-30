@@ -76,6 +76,9 @@ type SwKit struct {
 	// clockHooks, when set (tests only), replaces the clock and timers of
 	// the controllers and lights Setup builds.
 	clockHooks *swkitClockHooks
+	// testHookSetupReturn, when set (tests only), runs at the very end of a
+	// successful Setup, after the buttons subscribed and observation started.
+	testHookSetupReturn func()
 }
 
 // swkitClockHooks is a test clock for the auto-off and timed controllers.
@@ -361,6 +364,20 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 			TrustWindow: autoOffTrustWindowFor(drv),
 		}
 	}
+	// Mixed-role analog outputs (Q11), found from the config before any
+	// device is constructed: warned about here, and with auto-off enabled the
+	// brightness-role device does not write its DefaultSetpoint at startup
+	// (on a Shelly output the level then also switches the load on).
+	mixedRole := sw.mixedRoleAnalogOutputs()
+	for i, powerNames := range mixedRole {
+		dl := sw.DimmableLights[i]
+		msg := fmt.Sprintf("auto-off: analog output %s is brightness for %s and power for %s; not supported with auto-off, brightness writes through %s are seen only by reading",
+			dl.AnalogOutName, dl.Name, strings.Join(powerNames, ", "), dl.Name)
+		if sw.autoOffEnabled && dl.DefaultSetpoint > 0 {
+			msg += "; its DefaultSetpoint is not written at startup"
+		}
+		logger.Warn(msg)
+	}
 	sw.ioDrivers = make(map[string]drivers.IoDriver)
 	ioSlice := map[string][]string{}
 
@@ -483,7 +500,7 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 		aoSpecs = append(aoSpecs, aoSpec(cl, coloLight.AutoOffSeconds, dOut, powerDriver))
 	}
 
-	for _, dimLight := range sw.DimmableLights {
+	for dimIndex, dimLight := range sw.DimmableLights {
 		// The digital output is optional: without one the analog output
 		// also switches the light on/off (see DimmableLight).
 		var dOut drivers.DigitalOutput
@@ -510,7 +527,8 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 			return errors.Join(err, fmt.Errorf("failed to get analog output for dimmable light %s", dimLight.Name))
 		}
 
-		dl := NewDimmableLight(dimLight, dOut, aOut, logger)
+		_, mixed := mixedRole[dimIndex]
+		dl := newDimmableLight(dimLight, dOut, aOut, logger, mixed && sw.autoOffEnabled)
 		dl.autoOff = sw.autoOff
 		if h := sw.clockHooks; h != nil {
 			dl.now = h.now
@@ -519,10 +537,14 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 		if dOut != nil {
 			s := aoSpec(dl, dimLight.AutoOffSeconds, dOut, dDriver)
 			s.LevelOutput = aOut.String()
+			s.MixedRoleWarned = mixed
 			aoSpecs = append(aoSpecs, s)
 		} else {
 			s := aoSpec(dl, dimLight.AutoOffSeconds, aOut, driver)
 			s.AnalogOnly = true
+			if pa, ok := aOut.(drivers.PowerChannelAliased); ok {
+				s.PowerAlias = pa.PowerChannelAlias()
+			}
 			aoSpecs = append(aoSpecs, s)
 		}
 	}
@@ -581,7 +603,7 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 			}
 		}
 
-		sw.buttons = append(sw.buttons, NewButton(button, eventEmitter, ctrlDevs, logger))
+		sw.buttons = append(sw.buttons, newButton(button, eventEmitter, ctrlDevs, logger))
 	}
 
 	// Buttons subscribe to their inputs only now, after the last step that
@@ -596,7 +618,31 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 	// Observation starts last, bound to the Setup context (enabled only).
 	sw.autoOff.Start(ctx)
 
+	if hook := sw.testHookSetupReturn; hook != nil {
+		hook()
+	}
 	return nil
+}
+
+// mixedRoleAnalogOutputs finds, from the config alone, every dimmable light
+// with a digital power output whose analog (brightness) output is the power
+// output of an analog-only dimmable light with a period (Q11). It maps the
+// brightness-role light's index in DimmableLights to the names of those
+// analog-only lights. Io ids are compared case-insensitively, as the drivers
+// resolve them.
+func (sw *SwKit) mixedRoleAnalogOutputs() map[int][]string {
+	out := map[int][]string{}
+	for i, b := range sw.DimmableLights {
+		if b.DigitalOutName == "" {
+			continue
+		}
+		for _, p := range sw.DimmableLights {
+			if p.DigitalOutName == "" && p.AutoOffSeconds > 0 && strings.EqualFold(p.AnalogOutName, b.AnalogOutName) {
+				out[i] = append(out[i], p.Name)
+			}
+		}
+	}
+	return out
 }
 
 func (sw *SwKit) getDriverAndNameForIo(ioIdString string, expectedType drivers.IoType) (string, drivers.IoDriver, error) {
@@ -730,6 +776,44 @@ func (sw *SwKit) PrintIoStatus(writer io.Writer) {
 	fmt.Fprintln(writer)
 }
 
+// newHkServer initialises every HomeKit accessory and builds the HAP server
+// on store. The characteristic fences of the devices are armed only after
+// hap.NewServer registered its notification callbacks, and before the
+// server serves anything (see hkFence).
+func (sw *SwKit) newHkServer(store hap.Store, firmwareVersion string) (*hap.Server, error) {
+	hkName := sw.Name
+	if len(hkName) < 1 {
+		hkName = homeKitBridgeName
+	}
+	bridge := accessory.NewBridge(accessory.Info{
+		Name:         hkName,
+		Manufacturer: homeKitBridgeAuthor,
+		Firmware:     firmwareVersion,
+	})
+
+	acc := []*accessory.A{}
+	var fenced []hkFenced
+	for _, th := range sw.getHkThings() {
+		accessory := th.InitHk()
+		if accessory != nil {
+			accessory.Id = th.GetUniqueId()
+			acc = append(acc, accessory)
+			if f, ok := th.(hkFenced); ok {
+				fenced = append(fenced, f)
+			}
+		}
+	}
+
+	hkServer, err := hap.NewServer(store, bridge.A, acc...)
+	if err != nil {
+		return nil, errors.Join(err, errors.New("failed to create HomeKit server"))
+	}
+	for _, f := range fenced {
+		f.armHkFence()
+	}
+	return hkServer, nil
+}
+
 // DriverStatusProvider is an optional interface for drivers to provide status info
 type DriverStatusProvider interface {
 	Status() string
@@ -741,35 +825,15 @@ type DriverDetailProvider interface {
 }
 
 func (sw *SwKit) StartHomeKit(ctx context.Context, firmwareVersion string) (cancel func(), errCh <-chan error, err error) {
-	hkName := sw.Name
-	if len(hkName) < 1 {
-		hkName = homeKitBridgeName
-	}
-	bridge := accessory.NewBridge(accessory.Info{
-		Name:         hkName,
-		Manufacturer: homeKitBridgeAuthor,
-		Firmware:     firmwareVersion,
-	})
-
 	var store hap.Store
-	acc := []*accessory.A{}
-
-	for _, th := range sw.getHkThings() {
-		accessory := th.InitHk()
-		if accessory != nil {
-			accessory.Id = th.GetUniqueId()
-			acc = append(acc, accessory)
-		}
-	}
-
 	if len(sw.HkDirectory) > 1 {
 		store = hap.NewFsStore(sw.HkDirectory)
 	} else {
 		store = hap.NewFsStore(defaultHomeKitDirectory)
 	}
-	hkServer, err := hap.NewServer(store, bridge.A, acc...)
+	hkServer, err := sw.newHkServer(store, firmwareVersion)
 	if err != nil {
-		return nil, nil, errors.Join(err, errors.New("failed to create HomeKit server"))
+		return nil, nil, err
 	}
 	hkServer.Pin = sw.HkPin
 	if len(sw.HkAddress) > 0 {

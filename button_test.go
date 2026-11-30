@@ -56,9 +56,7 @@ func TestButtonPressFiresRelativeBrightness(t *testing.T) {
 
 	emitter := &fakeEmitter{}
 	ctrl := []ControlDevice{{dev: dl, e: drivers.PushEventDoublePress, verb: "brightness_up", level: 15}}
-	if err := NewButton(ButtonConfig{Name: "B", DisableHomekit: true}, emitter, ctrl, log.New(nil)).start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
+	NewButton(ButtonConfig{Name: "B", DisableHomekit: true}, emitter, ctrl, log.New(nil))
 
 	emitter.emit(drivers.PushEventDoublePress)
 	if got, _ := aOut.GetState(); got != 55 {

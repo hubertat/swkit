@@ -502,10 +502,10 @@ func TestAutoOffAC11_SetupLogsWarnings(t *testing.T) {
 	if len(warns) != 2 {
 		t.Fatalf("warnings = %d, want 2:\n%s", len(warns), out)
 	}
-	if !strings.Contains(warns[0], "fake|d_out|1 is shared by Hall, Hall socket") {
+	if !strings.Contains(out, "fake|d_out|1 is shared by Hall, Hall socket") {
 		t.Errorf("shared-output warning missing:\n%s", out)
 	}
-	if !strings.Contains(warns[1], "fake|a_out|3 is brightness for Desk and power for Strip") {
+	if !strings.Contains(out, "fake|a_out|3 is brightness for Desk and power for Strip") {
 		t.Errorf("mixed-role warning missing:\n%s", out)
 	}
 	// The unconfigured member shares the deadline.
