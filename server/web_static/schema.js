@@ -2265,20 +2265,22 @@
     const GO_SPACE = '\t\n\v\f\r \u0085   -     　';
     const GO_TRIM_RE = new RegExp('^[' + GO_SPACE + ']+|[' + GO_SPACE + ']+$', 'g');
     const GO_PRINT_RE = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u;
-    const GO_DURATION_UNITS = {
-        'ns': 1n, 'us': 1000n, 'µs': 1000n, 'μs': 1000n,
-        'ms': 1000000n, 's': 1000000000n, 'm': 60000000000n, 'h': 3600000000000n,
-    };
+    // Lookup tables are Maps: a unit such as "constructor" or "__proto__"
+    // must not resolve to an inherited object property.
+    const GO_DURATION_UNITS = new Map([
+        ['ns', 1n], ['us', 1000n], ['µs', 1000n], ['μs', 1000n],
+        ['ms', 1000000n], ['s', 1000000000n], ['m', 60000000000n], ['h', 3600000000000n],
+    ]);
 
     // goQuote is strconv.Quote (what %q prints for a string).
     function goQuote(s) {
-        const named = { '\x07': '\\a', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t', '\v': '\\v' };
+        const named = new Map([['\x07', '\\a'], ['\b', '\\b'], ['\f', '\\f'], ['\n', '\\n'], ['\r', '\\r'], ['\t', '\\t'], ['\v', '\\v']]);
         let out = '"';
         for (const ch of s) {
             const cp = ch.codePointAt(0);
             if (ch === '"' || ch === '\\') { out += '\\' + ch; continue; }
             if ((cp >= 0x20 && cp < 0x7f) || (cp >= 0x80 && GO_PRINT_RE.test(ch))) { out += ch; continue; }
-            if (named[ch]) { out += named[ch]; continue; }
+            if (named.has(ch)) { out += named.get(ch); continue; }
             if (cp < 0x20 || cp === 0x7f) out += '\\x' + cp.toString(16).padStart(2, '0');
             else if (cp < 0x10000) out += '\\u' + cp.toString(16).padStart(4, '0');
             else out += '\\U' + cp.toString(16).padStart(8, '0');
@@ -2307,7 +2309,7 @@
             s = s.slice(digits.length);
             const unitText = /^[^.0-9]*/.exec(s)[0];
             if (unitText === '') return false;
-            const unit = GO_DURATION_UNITS[unitText];
+            const unit = GO_DURATION_UNITS.get(unitText);
             if (unit === undefined) return false;
             s = s.slice(unitText.length);
             if (v > LIMIT / unit) return false;
@@ -2335,9 +2337,9 @@
             if (goParseDurationOK(s)) return { error: 'auto off ' + q + ': the smallest unit is a second (s)' };
             return invalid;
         }
-        const per = { h: 3600n, m: 60n, s: 1n };
+        const per = new Map([['h', 3600n], ['m', 60n], ['s', 1n]]);
         let total = 0n;
-        for (const m of s.matchAll(/([0-9]+)([hms])/g)) total += BigInt(m[1]) * per[m[2]];
+        for (const m of s.matchAll(/([0-9]+)([hms])/g)) total += BigInt(m[1]) * per.get(m[2]);
         return total > BigInt(AUTO_OFF_MAX_SECONDS) ? tooLong : { seconds: Number(total) };
     }
 

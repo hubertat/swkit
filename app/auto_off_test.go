@@ -128,8 +128,9 @@ func TestValidateEditableConfigAutoOffRange(t *testing.T) {
 // TestParseAutoOffSharedCases pins app.ParseAutoOff to the case table shared
 // with its JavaScript twin (parseAutoOff in server/web_static/schema.js),
 // exact messages included. The same file is run against the JavaScript
-// parser in a browser (window.swkitSchema.parseAutoOff); a change to either
-// parser must keep both matching the table.
+// parser under node by server.TestSchemaParseAutoOffSharedCases
+// (window.swkitSchema.parseAutoOff); a change to either parser must keep
+// both matching the table.
 func TestParseAutoOffSharedCases(t *testing.T) {
 	data, err := os.ReadFile("testdata/auto_off_cases.json")
 	if err != nil {

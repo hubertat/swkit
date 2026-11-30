@@ -318,5 +318,37 @@
   {
     "in": "😀",
     "error": "auto off \"😀\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1constructor",
+    "error": "auto off \"1constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1toString",
+    "error": "auto off \"1toString\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1__proto__",
+    "error": "auto off \"1__proto__\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1hasOwnProperty",
+    "error": "auto off \"1hasOwnProperty\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1valueOf",
+    "error": "auto off \"1valueOf\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1h1constructor",
+    "error": "auto off \"1h1constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "constructor",
+    "error": "auto off \"constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "__proto__",
+    "error": "auto off \"__proto__\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
   }
 ]
