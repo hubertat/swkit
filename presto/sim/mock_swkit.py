@@ -40,6 +40,21 @@ DEVICES = [
 ]
 
 
+def now():
+    """The mock's clock (tests replace it)."""
+    return time.time()
+
+
+def start_timer(seconds, fn):
+    """Runs fn after seconds on a timer thread (tests replace it)."""
+    t = threading.Timer(seconds, fn)
+    t.daemon = True
+    t.start()
+
+
+_token = [0]
+
+
 def init():
     for i, d in enumerate(DEVICES):
         d.setdefault("is_on", False)
@@ -47,36 +62,78 @@ def init():
         d.setdefault("brightness", 0)
         d["index"] = i
         d["scene_index"] = 0       # selected state (published at toggle time)
-        d["changed_at"] = time.time()
+        d["changed_at"] = now()
         d["last_event_time"] = None
         # The mock's auto-off: AutoOffSeconds is the period; switching on
         # (or on again) starts it, off clears it.
         d["auto_off_at"] = None
+        d["revert"] = None         # pending set_for revert: {"token", "to"}
         if d.get("auto_off_seconds") and d["is_on"]:
-            d["auto_off_at"] = time.time() + d["auto_off_seconds"]
+            d["auto_off_at"] = now() + d["auto_off_seconds"]
 
 
 def set_on(d, on):
-    """The device reports its new state; any on (also on again) restarts the period."""
+    """The device reports its new state; any on (also on again) restarts the period.
+    Callers hold LOCK."""
     d["is_on"] = on
-    d["auto_off_at"] = time.time() + d["auto_off_seconds"] if on and d.get("auto_off_seconds") else None
+    d["auto_off_at"] = now() + d["auto_off_seconds"] if on and d.get("auto_off_seconds") else None
+
+
+def expire_due(d):
+    """Applies a due auto-off. Like the real controller, the accepted off also
+    removes the device's pending set_for revert, so the revert cannot switch
+    the load back on (auto-off is a hard upper bound). Callers hold LOCK."""
+    if d["is_on"] and d.get("auto_off_at") and now() >= d["auto_off_at"]:
+        d.update(is_on=False, auto_off_at=None, revert=None)
+
+
+def locked(fn):
+    def run():
+        with LOCK:
+            fn()
+    return run
 
 
 def later(fn):
-    threading.Timer(random.uniform(*REPORT_DELAY), fn).start()
+    """The device reports a command's effect after a delay (under LOCK)."""
+    start_timer(random.uniform(*REPORT_DELAY), locked(fn))
+
+
+def set_for(d, value, seconds):
+    """Sets d to value now and reverts after seconds. A replacement keeps the
+    original revert target; each registration gets a fresh token, and only
+    the registered token's timer reverts. Callers hold LOCK."""
+    pending = d.get("revert")
+    prev = pending["to"] if pending else d["is_on"]
+    _token[0] += 1
+    token = _token[0]
+    d["revert"] = {"token": token, "to": prev}
+    later(lambda: set_on(d, value))
+    start_timer(seconds, locked(lambda: fire_revert(d, token)))
+
+
+def fire_revert(d, token):
+    """A set_for revert timer. Callers hold LOCK."""
+    expire_due(d)  # an expiry due first removes the revert
+    r = d.get("revert")
+    if not r or r["token"] != token:
+        return
+    d["revert"] = None
+    set_on(d, r["to"])
 
 
 def next_state(d):
     """What a toggle would select now: state 0 after TOGGLE_TIMEOUT idle seconds."""
     n = len(d["scene_states"])
-    if d["scene_index"] != 0 and time.time() - d["changed_at"] >= TOGGLE_TIMEOUT:
+    if d["scene_index"] != 0 and now() - d["changed_at"] >= TOGGLE_TIMEOUT:
         return 0
     return (d["scene_index"] + 1) % n
 
 
 def snapshot():
+    """The /api/devices body. Callers hold LOCK."""
     out = []
-    now = time.time()
+    t_now = now()
     for d in DEVICES:
         t = d["type"]
         r = {
@@ -88,12 +145,10 @@ def snapshot():
         }
         if d.get("auto_off_seconds"):
             r["auto_off_seconds"] = d["auto_off_seconds"]
+            expire_due(d)
+            r["is_on"] = d["is_on"] and not d.get("state_error")
             if d["is_on"] and d["auto_off_at"]:
-                if now >= d["auto_off_at"]:
-                    d.update(is_on=False, auto_off_at=None)
-                    r["is_on"] = False
-                else:
-                    r["auto_off_in_ms"] = max(1, int((d["auto_off_at"] - now) * 1000))
+                r["auto_off_in_ms"] = max(1, int((d["auto_off_at"] - t_now) * 1000))
         if d.get("state_error"):
             r["state_error"] = d["state_error"]
         if t == "scene":
@@ -103,7 +158,7 @@ def snapshot():
             r["scene_next"] = next_state(d)
         if t == "button" and d["last_event_time"]:
             r["last_event_type"] = d["last_event_type"]
-            r["last_event_age_ms"] = max(1, int((now - d["last_event_time"]) * 1000))
+            r["last_event_age_ms"] = max(1, int((t_now - d["last_event_time"]) * 1000))
         out.append(r)
     return out
 
@@ -114,7 +169,7 @@ def press_buttons():
         with LOCK:
             b = random.choice([d for d in DEVICES if d["type"] == "button"])
             b["last_event_type"] = random.choice(["single_press", "single_press", "double_press", "long_press"])
-            b["last_event_time"] = time.time()
+            b["last_event_time"] = now()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -155,28 +210,35 @@ class Handler(BaseHTTPRequestHandler):
         if not d["is_healthy"]:
             return self.reply(500, text="device not healthy")
         with LOCK:
-            if action == "toggle":
-                if d["type"] == "scene":
-                    # Selected (and published) now; the lights follow after the delay.
-                    nxt = next_state(d)
-                    d.update(scene_index=nxt, changed_at=time.time())
-                    later(lambda: set_on(d, nxt != 0))
-                    return self.reply(200, {"device_name": d["name"], "action": action, "is_on": nxt != 0, "scene_index": nxt})
-                else:
-                    v = not d["is_on"]
-                    later(lambda: set_on(d, v))
-            elif action in ("set", "set_for"):
-                v = bool(body.get("value"))
-                later(lambda: set_on(d, v))
-                if action == "set_for":
-                    prev = d["is_on"]
-                    threading.Timer(int(body.get("seconds", 0)), lambda: set_on(d, prev)).start()
-            elif action == "set_brightness":
-                v = max(0, min(100, int(body.get("value", 0))))
-                later(lambda: (d.update(brightness=v), set_on(d, v > 0)))
-            else:
-                return self.reply(404, text="not found")
-        self.reply(200, {"device_name": d["name"], "action": action, "is_on": d["is_on"]})
+            res = command(d, action, body)
+        if res is None:
+            return self.reply(404, text="not found")
+        self.reply(200, res)
+
+
+def command(d, action, body):
+    """Applies a control command to d; returns the reply body, or None for an
+    unknown action. Callers hold LOCK."""
+    if action == "toggle":
+        if d["type"] == "scene":
+            # Selected (and published) now; the lights follow after the delay.
+            nxt = next_state(d)
+            d.update(scene_index=nxt, changed_at=now())
+            later(lambda: set_on(d, nxt != 0))
+            return {"device_name": d["name"], "action": action, "is_on": nxt != 0, "scene_index": nxt}
+        v = not d["is_on"]
+        later(lambda: set_on(d, v))
+    elif action == "set":
+        v = bool(body.get("value"))
+        later(lambda: set_on(d, v))
+    elif action == "set_for":
+        set_for(d, bool(body.get("value")), int(body.get("seconds", 0)))
+    elif action == "set_brightness":
+        v = max(0, min(100, int(body.get("value", 0))))
+        later(lambda: (d.update(brightness=v), set_on(d, v > 0)))
+    else:
+        return None
+    return {"device_name": d["name"], "action": action, "is_on": d["is_on"]}
 
 
 def main():

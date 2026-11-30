@@ -303,6 +303,8 @@ python3 sim/test_model.py
 python3 sim/test_settings.py
 MICROPYPATH=.frozen:src micropython sim/test_model.py
 MICROPYPATH=.frozen:src micropython sim/test_settings.py
+# the mock controller's auto-off and set_for revert (CPython only)
+python3 sim/test_mock_swkit.py
 
 # whole app, headless, on the MicroPython unix port: taps through every
 # screen, checks that a tap repaints only small regions, paging, light
