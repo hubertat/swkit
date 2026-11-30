@@ -28,6 +28,9 @@ func scheduleState() app.AppState {
 			{Name: "Idle", Type: app.DeviceTypeScene, IsHealthy: true, SceneStateNames: []string{"Off", "On"}},
 			{Name: "Due", Type: app.DeviceTypeScene, IsHealthy: true, SceneStateNames: []string{"Off", "On"},
 				SceneNextScheduleAt: time.Now().Add(-time.Second).In(cet), SceneNextScheduleIndex: 0},
+			// A hand-written config may leave a state unnamed.
+			{Name: "Unnamed", Type: app.DeviceTypeScene, IsHealthy: true, SceneStateNames: []string{"Off", ""},
+				SceneNextScheduleAt: time.Now().Add(time.Hour).In(cet), SceneNextScheduleIndex: 1},
 		},
 	}
 }
@@ -61,6 +64,11 @@ func checkScheduleFields(t *testing.T, endpoint string, devices []map[string]any
 	due := byName["Due"]
 	if due["schedule_next_in_ms"] != float64(1) || due["schedule_next_state"] != "Off" {
 		t.Errorf("%s Due: %v, want schedule_next_in_ms 1 and state Off", endpoint, due)
+	}
+	// Review finding 13: all three fields for an unnamed target state.
+	un := byName["Unnamed"]
+	if un["schedule_next_state"] != "State 2" || un["schedule_next_local"] == nil || un["schedule_next_in_ms"] == nil {
+		t.Errorf("%s Unnamed: %v, want the three fields with schedule_next_state \"State 2\"", endpoint, un)
 	}
 }
 

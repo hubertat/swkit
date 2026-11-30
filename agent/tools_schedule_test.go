@@ -102,3 +102,27 @@ func TestAgentToolsReportSceneSchedules(t *testing.T) {
 		}
 	}
 }
+
+// Review finding 13: an unnamed scheduled state is reported as "State <n>"
+// in the schedules and as the next attempt's target.
+func TestAgentToolsUnnamedScheduledState(t *testing.T) {
+	ctrl := newMockController()
+	next := time.Now().Add(time.Hour).Truncate(time.Minute)
+	ctrl.state.Devices = []app.DeviceState{
+		{Name: "Porch", Type: app.DeviceTypeScene, IsHealthy: true, SceneStateNames: []string{"Off", ""},
+			SceneSchedules:      [][]app.ScheduleEntry{nil, {{At: "18:00"}}},
+			SceneNextScheduleAt: next, SceneNextScheduleIndex: 1},
+	}
+	registry := NewToolRegistry()
+	registerInfoTools(registry, ctrl)
+	registerDeviceTools(registry, ctrl)
+	var m map[string]any
+	runToolJSON(t, registry, "get_device_state", `{"name": "Porch"}`, &m)
+	sched, _ := m["schedules"].([]any)
+	if len(sched) != 1 || sched[0].(map[string]any)["state"] != "State 2" {
+		t.Errorf("schedules %v, want state \"State 2\"", m["schedules"])
+	}
+	if m["schedule_next_state"] != "State 2" {
+		t.Errorf("schedule_next_state %v, want \"State 2\"", m["schedule_next_state"])
+	}
+}

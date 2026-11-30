@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -155,13 +156,24 @@ func (d DeviceState) ScheduleNextRemaining(now time.Time) time.Duration {
 	return max(d.SceneNextScheduleAt.Sub(now), time.Millisecond)
 }
 
-// ScheduleNextStateName is the name of the state of the next scheduled
-// attempt, or "" when there is none.
+// ScheduleNextStateName is the label of the state of the next scheduled
+// attempt (SceneStateLabel: its name, or "State <n>" for an unnamed state,
+// so a next attempt always names its target), or "" when there is none.
 func (d DeviceState) ScheduleNextStateName() string {
-	if d.SceneNextScheduleAt.IsZero() || d.SceneNextScheduleIndex < 0 || d.SceneNextScheduleIndex >= len(d.SceneStateNames) {
+	if d.SceneNextScheduleAt.IsZero() || d.SceneNextScheduleIndex < 0 {
 		return ""
 	}
-	return d.SceneStateNames[d.SceneNextScheduleIndex]
+	return SceneStateLabel(d.SceneStateNames, d.SceneNextScheduleIndex)
+}
+
+// SceneStateLabel is how a scene state is shown: its name, or for a state
+// without one (a hand-written config may leave Name empty) "State <n>" with
+// n its 1-based position, as the control page numbers states.
+func SceneStateLabel(names []string, index int) string {
+	if index >= 0 && index < len(names) && names[index] != "" {
+		return names[index]
+	}
+	return fmt.Sprintf("State %d", index+1)
 }
 
 // AutoOffRemaining is the time until the running auto-off timer switches the

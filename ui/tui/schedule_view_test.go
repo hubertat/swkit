@@ -209,3 +209,22 @@ func TestConfigEditorSaveKeepsSchedulesAndLocation(t *testing.T) {
 		t.Errorf("saved Location = %+v", saved.Location)
 	}
 }
+
+// Review finding 13: the next attempt of an unnamed state names it
+// "State <n>" on the scene row and in the detail.
+func TestDashboardSceneScheduleUnnamedState(t *testing.T) {
+	now := time.Now()
+	m := NewModelFromOptions(Options{Provider: &fakeStateProvider{state: mockDriverState()}})
+	defer m.Close()
+	d := scheduleSceneState(now, 2*time.Hour)
+	d.SceneStateNames = []string{"Off", ""}
+	m.state = app.AppState{Timestamp: now, Devices: []app.DeviceState{d}}
+	at := now.Add(2 * time.Hour).Format("15:04")
+	if list := m.renderDeviceList(10); !strings.Contains(list, "→ State 2 "+at) {
+		t.Errorf("scene row without the unnamed state's next change:\n%s", list)
+	}
+	m.cursor = 0
+	if detail := m.renderDeviceDetail(); !strings.Contains(detail, "State 2 "+at) {
+		t.Errorf("detail without the unnamed state's next change:\n%s", detail)
+	}
+}

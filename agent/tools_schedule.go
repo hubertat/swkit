@@ -37,10 +37,7 @@ func sceneSchedule(d app.DeviceState, st app.AppState, now time.Time) sceneSched
 		return v
 	}
 	for i, entries := range d.SceneSchedules {
-		name := ""
-		if i < len(d.SceneStateNames) {
-			name = d.SceneStateNames[i]
-		}
+		name := app.SceneStateLabel(d.SceneStateNames, i)
 		for _, e := range entries {
 			v.Schedules = append(v.Schedules, scheduleEntryView{State: name, At: e.At, Days: e.Days, Date: e.Date, OnlyFromOff: e.OnlyFromOff})
 		}
