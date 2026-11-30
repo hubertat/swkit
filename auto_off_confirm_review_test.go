@@ -121,3 +121,76 @@ func TestAutoOffConfirmReview1_TimedKeepsWrapperSetValue(t *testing.T) {
 		})
 	}
 }
+
+// ---- finding 3: a value that is unhashable only at run time ----
+
+// anyFieldControllable is an external, value-type, Stateful Controllable
+// whose type is comparable but whose interface field may hold a slice: such
+// a value panics when hashed as a map key.
+type anyFieldControllable struct {
+	name  string
+	state *bool
+	log   *[]bool
+	extra any
+}
+
+func (a anyFieldControllable) SetValue(v bool)         { *a.state = v; *a.log = append(*a.log, v) }
+func (a anyFieldControllable) Toggle()                 { a.SetValue(!*a.state) }
+func (a anyFieldControllable) Name() string            { return a.name }
+func (a anyFieldControllable) GetState() (bool, error) { return *a.state, nil }
+
+// SetDeviceValueFor takes the name fallback for it: no panic, the write and
+// the revert happen, and a replacement (off, while on) inherits the first
+// request's revert target (off, the prior state) where computing its own
+// (the state read now, or the opposite of off) would give on.
+func TestAutoOffConfirmReview3_DynamicallyUnhashableControllable(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			r := newAORig(t)
+			r.setup(&SwKit{Lights: []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1"}}}, enabled)
+			var state bool
+			var writes []bool
+			dev := anyFieldControllable{name: "ext", state: &state, log: &writes, extra: []int{1}}
+			if err := r.sw.SetDeviceValueFor(dev, true, 5*sec); err != nil {
+				t.Fatal(err)
+			}
+			r.clk.Advance(2 * sec)
+			if err := r.sw.SetDeviceValueFor(dev, false, 5*sec); err != nil {
+				t.Fatal(err)
+			}
+			r.clk.Advance(5 * sec)
+			if got, want := fmt.Sprint(writes), "[true false false]"; got != want {
+				t.Fatalf("writes = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// unhashableDimmerWrapper embeds *DimmableLight (so it has the auto-off
+// member methods) in a value type with a slice field.
+type unhashableDimmerWrapper struct {
+	*DimmableLight
+	tags []string
+}
+
+// Beyond the list: a wrapper that is not hashable must not reach the auto-off
+// member lookup (a map keyed by member) either; it is not a member, so the
+// request goes through its SetValue on the unmanaged path.
+func TestAutoOffConfirmReview3_UnhashableWrapperOfMember(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{DimmableLights: []DimmableLightConfig{
+		{Name: "A", AnalogOutName: "fake|a_out|1", AutoOffSeconds: 10},
+	}}, true)
+	dl := r.device("A").(*DimmableLight)
+	w := unhashableDimmerWrapper{DimmableLight: dl, tags: []string{"x"}}
+	if err := r.sw.SetDeviceValueFor(w, true, 5*sec); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := dl.GetState(); !on {
+		t.Fatal("the request did not switch the light on")
+	}
+	r.clk.Advance(5 * sec)
+	if on, _ := dl.GetState(); on {
+		t.Fatal("the revert did not switch the light off")
+	}
+}

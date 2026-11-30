@@ -532,7 +532,7 @@ func TestAutoOffAC8_StaleRevertTokenWritesNothing(t *testing.T) {
 		h.clk.Advance(2 * sec)
 		h.tc.SetValueFor(m, true, 10*sec)
 		calls := m.out.Calls()
-		h.tc.fireDeviceRevert(m, stale)
+		h.tc.fireDeviceRevert(m, timedKey(m), stale)
 		if m.out.Calls() != calls {
 			t.Fatal("a stale revert wrote")
 		}
@@ -614,7 +614,9 @@ func (s sliceControllable) Name() string    { return s.name }
 // CHG-001 full review finding 8: the public SetDeviceValueFor accepts an
 // uncomparable custom Controllable again (keyed by name, as before CHG-001):
 // no panic, the write and the revert happen, and a replacement keeps the
-// original revert target.
+// original revert target. The device is not Stateful, so each request's own
+// target is the opposite of its state: the replacement (off) would compute
+// on, and inheriting the first request's off is what the final write shows.
 func TestAutoOffFullReview8_UncomparableControllable(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
@@ -626,11 +628,11 @@ func TestAutoOffFullReview8_UncomparableControllable(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.clk.Advance(2 * sec)
-			if err := r.sw.SetDeviceValueFor(dev, true, 5*sec); err != nil {
+			if err := r.sw.SetDeviceValueFor(dev, false, 5*sec); err != nil {
 				t.Fatal(err)
 			}
 			r.clk.Advance(5 * sec)
-			if got, want := fmt.Sprint(writes), "[true true false]"; got != want {
+			if got, want := fmt.Sprint(writes), "[true false false]"; got != want {
 				t.Fatalf("writes = %s, want %s", got, want)
 			}
 		})

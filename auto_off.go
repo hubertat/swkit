@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -390,9 +391,13 @@ func (c *autoOffController) managed(m autoOffMember) *autoOffEntry {
 }
 
 // managedDevice is managed for a Controllable (nil when it is not a member).
+// Members are the built-in pointer devices; an external value that embeds
+// one gets the member methods too and may not be hashable (a slice field),
+// so it is checked before the member map lookup: such a value is never a
+// member.
 func (c *autoOffController) managedDevice(dev Controllable) (*autoOffEntry, autoOffMember) {
 	m, ok := dev.(autoOffMember)
-	if !ok {
+	if !ok || !reflect.ValueOf(dev).Comparable() {
 		return nil, nil
 	}
 	if e := c.managed(m); e != nil {

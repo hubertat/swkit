@@ -156,19 +156,23 @@ type timedNameKey struct{ name string }
 
 // timedKey is the key of dev's unmanaged bookkeeping: the device itself (its
 // object identity for the built-in pointer devices, so two devices with the
-// same name stay apart), or, for a Controllable whose dynamic type is not
-// comparable (an external value type holding a slice or map, which cannot
-// be hashed), its name, as timed control keyed every device before CHG-001.
+// same name stay apart), or, for a Controllable value that cannot be hashed
+// (an external value type holding a slice or map, directly or in an
+// interface field), its name, as timed control keyed every device before
+// CHG-001. Comparability is checked on the value, not only its type: a
+// struct whose interface field holds a slice has a comparable type and
+// still panics as a map key. A request computes the key once and its revert
+// reuses it.
 func timedKey(dev Controllable) any {
-	if t := reflect.TypeOf(dev); t != nil && !t.Comparable() {
+	if v := reflect.ValueOf(dev); v.IsValid() && !v.Comparable() {
 		return timedNameKey{dev.Name()}
 	}
 	return dev
 }
 
-// deviceLock returns dev's ordering mutex.
-func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
-	key := timedKey(dev)
+// deviceLock returns the ordering mutex of the device with bookkeeping key
+// key (timedKey).
+func (tc *timedController) deviceLock(key any) *sync.Mutex {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	m, ok := tc.devMu[key]
@@ -220,14 +224,14 @@ func (tc *timedController) isClosed() bool {
 // in the device when Close runs completes, but registers no revert.
 func (tc *timedController) setValueForDevice(dev Controllable, state bool, d time.Duration) error {
 	name := dev.Name()
-	dm := tc.deviceLock(dev)
+	key := timedKey(dev)
+	dm := tc.deviceLock(key)
 	if hook := tc.testHookBeforeDeviceLock; hook != nil {
 		hook()
 	}
 	dm.Lock()
 	defer dm.Unlock()
 
-	key := timedKey(dev)
 	revertTo := !state
 	tc.mu.Lock()
 	if tc.closed {
@@ -267,7 +271,7 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	}
 	tc.token++
 	token := tc.token
-	cancel := tc.afterFunc(d, func() { tc.fireDeviceRevert(dev, token) })
+	cancel := tc.afterFunc(d, func() { tc.fireDeviceRevert(dev, key, token) })
 	tc.pending[key] = &pendingRevert{cancel: cancel, revertTo: revertTo, token: token, dev: dev}
 	tc.mu.Unlock()
 
@@ -275,12 +279,13 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	return nil
 }
 
-func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
-	dm := tc.deviceLock(dev)
+// fireDeviceRevert is the timer callback of an unmanaged revert; key is the
+// bookkeeping key its request computed.
+func (tc *timedController) fireDeviceRevert(dev Controllable, key any, token uint64) {
+	dm := tc.deviceLock(key)
 	dm.Lock()
 	defer dm.Unlock()
 
-	key := timedKey(dev)
 	tc.mu.Lock()
 	p, ok := tc.pending[key]
 	if !ok || p.token != token {
