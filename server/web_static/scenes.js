@@ -1861,6 +1861,9 @@
     const SUN_OFFSET_PRESETS_MIN = [15, 30, 45, 60, 90];
     const WEEKDAY_AFTER_MS = 18 * 3600 * 1000;  // show the weekday beyond this
     const FORECAST_TTL_MS = 60000;
+    // A forecast is never fetched again sooner than this after its last
+    // answer, whatever the clocks say (review finding 3).
+    const FORECAST_MIN_REFRESH_MS = 30000;
     const NOT_COPIED_MSG = 'Scheduled times are not copied: the copy would switch at the same times. Add its own under Schedule.';
 
     function pad2(n) { return (n < 10 ? '0' : '') + n; }
@@ -1875,20 +1878,109 @@
 
     // parseAt mirrors app.ParseScheduleAt: { kind: 'clock', hh, mm } or
     // { kind: <sun event>, offsetMs (signed) }; null when invalid.
-    function parseAt(at) {
-        const v = String(at || '').trim().toLowerCase();
-        let m = /^(\d\d):(\d\d)$/.exec(v);
-        if (m) {
+    function parseAt(at) { return parseScheduleAt(at); }
+
+    // parseScheduleAt accepts exactly what app.ParseScheduleAt accepts, with
+    // the same value: Go's strings.TrimSpace and strings.ToLower, and the
+    // offset in any time.ParseDuration form (".5h", "1800s", "90m",
+    // "0.5h30m"; Go's integer and float64 arithmetic, overflow and
+    // wrap-around included) that is whole minutes and at most 12 h. The
+    // shared case table is app/testdata/schedule_at_cases.json (run against
+    // this function under node by the server tests). Self-contained, so the
+    // tests can extract it.
+    function parseScheduleAt(at) {
+        const SPACE = '\t\n\v\f\r \u0085   -     　';
+        const TRIM = new RegExp('^[' + SPACE + ']+|[' + SPACE + ']+$', 'g');
+        const MAX_OFFSET_NS = 12n * 3600n * 1000000000n; // app.MaxScheduleOffset
+        const MINUTE_NS = 60000000000n;
+        const LIMIT = 1n << 63n;
+        const UNITS = {
+            'ns': 1n, 'us': 1000n, 'µs': 1000n, 'μs': 1000n,
+            'ms': 1000000n, 's': 1000000000n, 'm': 60000000000n, 'h': 3600000000000n,
+        };
+        // strings.ToLower maps each rune on its own (simple case mapping);
+        // String#toLowerCase applies the full mapping, which differs for
+        // U+0130 (one rune "i" in Go, two in JavaScript) and the final sigma.
+        const goLower = str => Array.from(str, ch => {
+            if (ch === 'İ') return 'i';
+            const l = ch.toLowerCase();
+            return Array.from(l).length === 1 ? l : ch;
+        }).join('');
+        // time.ParseDuration for text without a leading sign: nanoseconds
+        // as a BigInt, or null when Go rejects it.
+        const parseDuration = function (str) {
+            if (str === '0') return 0n;
+            if (str === '') return null;
+            let d = 0n;
+            while (str !== '') {
+                if (!(str[0] === '.' || (str[0] >= '0' && str[0] <= '9'))) return null;
+                let v = 0n, i = 0;
+                for (; i < str.length && str[i] >= '0' && str[i] <= '9'; i++) {
+                    if (v > LIMIT / 10n) return null;
+                    v = v * 10n + BigInt(str.charCodeAt(i) - 48);
+                    if (v > LIMIT) return null;
+                }
+                const pre = i > 0;
+                str = str.slice(i);
+                let f = 0n, scale = 1, post = false;
+                if (str !== '' && str[0] === '.') {
+                    str = str.slice(1);
+                    let j = 0, overflow = false;
+                    for (; j < str.length && str[j] >= '0' && str[j] <= '9'; j++) {
+                        if (overflow) continue;
+                        if (f > (LIMIT - 1n) / 10n) { overflow = true; continue; }
+                        const y = f * 10n + BigInt(str.charCodeAt(j) - 48);
+                        if (y > LIMIT) { overflow = true; continue; }
+                        f = y;
+                        scale *= 10;
+                    }
+                    post = j > 0;
+                    str = str.slice(j);
+                }
+                if (!pre && !post) return null;
+                let k = 0;
+                while (k < str.length && str[k] !== '.' && !(str[k] >= '0' && str[k] <= '9')) k++;
+                if (k === 0) return null;
+                const unit = UNITS[str.slice(0, k)];
+                str = str.slice(k);
+                if (unit === undefined) return null;
+                if (v > LIMIT / unit) return null;
+                v *= unit;
+                if (f > 0n) {
+                    // Go: v += uint64(float64(f) * (float64(unit) / scale))
+                    v += BigInt(Math.trunc(Number(f) * (Number(unit) / scale)));
+                    if (v > LIMIT) return null;
+                }
+                d = BigInt.asUintN(64, d + v);
+                if (d > LIMIT) return null;
+            }
+            return d > LIMIT - 1n ? null : d;
+        };
+
+        const v = goLower(String(at == null ? '' : at).replace(TRIM, ''));
+        if (v === '') return null;
+        if (v[0] >= '0' && v[0] <= '9') {
+            const m = /^([0-9]{2}):([0-9]{2})$/.exec(v);
+            if (!m) return null;
             const hh = parseInt(m[1], 10), mm = parseInt(m[2], 10);
             return hh < 24 && mm < 60 ? { kind: 'clock', hh: hh, mm: mm } : null;
         }
-        m = /^(sunrise|sunset|dawn|dusk)(?:([+-])(.+))?$/.exec(v);
-        if (!m) return null;
-        if (!m[2]) return { kind: m[1], offsetMs: 0 };
-        const ms = parseGoDuration(m[3]);
-        if (ms === null || ms % 60000 || ms > MAX_SUN_OFFSET_MS) return null;
-        return { kind: m[1], offsetMs: m[2] === '-' ? -ms : ms };
+        for (const ev of ['sunrise', 'sunset', 'dawn', 'dusk']) {
+            if (v.slice(0, ev.length) !== ev) continue;
+            const rest = v.slice(ev.length);
+            if (rest === '') return { kind: ev, offsetMs: 0 };
+            const sign = rest[0];
+            if (sign !== '+' && sign !== '-') return null;
+            const durStr = rest.slice(1);
+            if (durStr === '' || durStr[0] === '+' || durStr[0] === '-') return null;
+            const ns = parseDuration(durStr);
+            if (ns === null || ns > MAX_OFFSET_NS || ns % MINUTE_NS !== 0n) return null;
+            const ms = Number(ns / 1000000n);
+            return { kind: ev, offsetMs: sign === '-' && ms ? -ms : ms };
+        }
+        return null;
     }
+    // end parseScheduleAt
 
     // parseDateStr mirrors app.ParseScheduleDate: { y (null = every year), m, d } or null.
     function parseDateStr(str) {
@@ -1980,7 +2072,14 @@
 
     // ---------- forecasts ----------
 
-    const FC = new Map(); // query string -> { at, pending, res, err }
+    const FC = new Map(); // cache key (see forecastKey) -> { at, pending, res, err, srvNow }
+
+    // monoNow is a monotonic clock in ms (performance.now where available):
+    // a forecast's age is measured on it, so a browser wall clock that is
+    // wrong or stepped plays no part.
+    function monoNow() {
+        return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    }
 
     // forecastQuery is the preview query for an entry, or null when the
     // answer is known locally (a sun time with no location at all).
@@ -2000,20 +2099,36 @@
         return q.toString();
     }
 
+    // forecastKey is the cache key of a query. A query without lat/lon is
+    // answered from the active location, so its key carries the location
+    // the editor last loaded: after a location-only save (or any reload
+    // that changes it) the old answer is not shown again.
+    function forecastKey(query) {
+        return /(^|&)lat=/.test(query) ? query : query + '#active=' + S.locationBaseline;
+    }
+
+    // needsFetch: never within FORECAST_MIN_REFRESH_MS of the last answer;
+    // after FORECAST_TTL_MS; and when the first occurrence has passed by
+    // the controller's clock, estimated as the "now" its answer carried
+    // plus the time elapsed here since (never this browser's wall clock,
+    // which may be ahead of the controller's).
     function needsFetch(ent) {
         if (!ent) return true;
         if (ent.pending) return false;
-        if (Date.now() - ent.at > FORECAST_TTL_MS) return true;
+        const age = monoNow() - ent.at;
+        if (age < FORECAST_MIN_REFRESH_MS) return false;
+        if (age > FORECAST_TTL_MS) return true;
         const first = ent.res && ent.res.occurrences && ent.res.occurrences[0];
-        return !!first && Date.parse(first) <= Date.now();
+        if (!first || ent.srvNow === null) return false;
+        return Date.parse(first) <= ent.srvNow + age;
     }
 
-    async function fetchForecast(key) {
-        const ent = FC.get(key) || { at: 0, res: null, err: null };
+    async function fetchForecast(key, query) {
+        const ent = FC.get(key) || { at: 0, res: null, err: null, srvNow: null };
         ent.pending = true;
         FC.set(key, ent);
         try {
-            const resp = await fetch('/api/schedule/preview?' + key, { cache: 'no-store' });
+            const resp = await fetch('/api/schedule/preview?' + query, { cache: 'no-store' });
             const data = await resp.json().catch(() => ({}));
             if (resp.ok) { ent.res = data; ent.err = null; }
             else { ent.res = null; ent.err = data.error || 'Preview failed (HTTP ' + resp.status + ').'; }
@@ -2021,19 +2136,23 @@
             ent.res = null;
             ent.err = "Couldn't reach swkit for a preview.";
         }
+        const srv = ent.res && ent.res.now ? Date.parse(ent.res.now) : NaN;
+        ent.srvNow = isNaN(srv) ? null : srv;
         ent.pending = false;
-        ent.at = Date.now();
+        ent.done = true;
+        ent.at = monoNow();
         paintForecasts();
     }
 
     // forecastView returns what to show for an entry: { tone, text, times }
     // (times: up to three formatted instants), fetching when needed.
     function forecastView(e) {
-        const key = forecastQuery(e);
-        if (key === null) return { tone: 'warn', text: 'Needs the controller’s location', times: [] };
+        const query = forecastQuery(e);
+        if (query === null) return { tone: 'warn', text: 'Needs the controller’s location', times: [] };
+        const key = forecastKey(query);
         let ent = FC.get(key);
-        if (needsFetch(ent)) { fetchForecast(key); ent = FC.get(key); }
-        if (!ent || !ent.at) return { tone: 'wait', text: 'Working out the next time…', times: [] };
+        if (needsFetch(ent)) { fetchForecast(key, query); ent = FC.get(key); }
+        if (!ent || !ent.done) return { tone: 'wait', text: 'Working out the next time…', times: [] };
         if (ent.err) return { tone: 'err', text: ent.err, times: [] };
         const occ = (ent.res && ent.res.occurrences) || [];
         if (!occ.length) return { tone: ent.res && ent.res.note === 'expired' ? 'muted' : 'warn', text: forecastNote(ent.res && ent.res.note, e), times: [] };
@@ -2129,14 +2248,19 @@
         return t.getFullYear() + '-' + pad2(t.getMonth() + 1) + '-' + pad2(t.getDate());
     }
 
-    // draftFromEntry turns an entry into the dialog's form state.
+    // draftFromEntry turns an entry into the dialog's form state. The
+    // offset is kept as the text shown in its field (offsetText), so what
+    // is validated, previewed and saved is always what the field shows. An
+    // At or Date the editor cannot decode is never replaced by a default:
+    // it is kept as rawAt / rawDate (mode 'raw' / days 'raw'), shown as
+    // written, and Save stays disabled until a new value is chosen.
     function draftFromEntry(e) {
         const today = todayStr();
         const d = {
-            mode: 'clock', time: '18:00', dir: 'before', offsetMin: 30,
+            mode: 'clock', time: '18:00', dir: 'before', offsetText: '30m',
             days: 'every', wd: WEEKDAYS.slice(0, 5), dateKind: 'once', once: today,
             month: parseInt(today.slice(5, 7), 10), day: parseInt(today.slice(8, 10), 10),
-            onlyFromOff: false,
+            onlyFromOff: false, rawAt: null, rawDate: null,
         };
         if (!e) return d;
         const p = parseAt(e.At);
@@ -2144,13 +2268,17 @@
         else if (p) {
             d.mode = p.kind;
             d.dir = p.offsetMs < 0 ? 'before' : p.offsetMs > 0 ? 'after' : 'at';
-            if (p.offsetMs) d.offsetMin = Math.abs(p.offsetMs) / 60000;
+            if (p.offsetMs) d.offsetText = fmtDelayGo(Math.abs(p.offsetMs));
+        } else {
+            d.mode = 'raw';
+            d.rawAt = String(e.At == null ? '' : e.At);
         }
         if (e.Date) {
             const dt = parseDateStr(e.Date);
             d.days = 'date';
             if (dt && dt.y === null) { d.dateKind = 'yearly'; d.month = dt.m; d.day = dt.d; }
-            else if (dt) { d.dateKind = 'once'; d.once = e.Date; }
+            else if (dt) { d.dateKind = 'once'; d.once = String(e.Date).trim(); }
+            else { d.days = 'raw'; d.rawDate = String(e.Date); }
         } else if (Array.isArray(e.Days)) {
             d.days = 'weekdays';
             d.wd = WEEKDAYS.filter(w => e.Days.some(x => String(x).trim().toLowerCase() === w.toLowerCase()));
@@ -2159,20 +2287,40 @@
         return d;
     }
 
-    // entryFromDraft builds the config entry, or { error }.
+    // parseOffsetInput reads the offset field: any duration the config
+    // accepts (parseScheduleAt's offset grammar), or a bare number of
+    // minutes. { ms } (positive) or { error }.
+    function parseOffsetInput(text) {
+        let t = String(text == null ? '' : text).trim();
+        if (/^[0-9]+$/.test(t)) t += 'm';
+        const p = t ? parseScheduleAt('sunset+' + t) : null;
+        if (p && p.offsetMs > 0) return { ms: p.offsetMs };
+        if (p) return { error: 'The offset must be at least 1 minute; choose “At” for no offset.' };
+        const any = t ? parseGoDuration(t) : null;
+        if (any !== null && any > MAX_SUN_OFFSET_MS) return { error: 'The offset can be at most 12 h.' };
+        return { error: 'Use whole minutes, like 20m or 1h15m (at most 12 h).' };
+    }
+
+    // entryFromDraft builds the config entry, or { error, field } (field
+    // 'offset' for a problem with the offset field). The dialog uses this
+    // one result for its error, its preview and whether Save is enabled.
     function entryFromDraft(d) {
         const e = {};
-        if (d.mode === 'clock') {
+        if (d.mode === 'raw') {
+            return { error: 'The saved time “' + d.rawAt + '” cannot be edited here. Choose a time to replace it.' };
+        } else if (d.mode === 'clock') {
             if (!/^\d\d:\d\d$/.test(d.time || '') || !parseAt(d.time)) return { error: 'Choose a time of day.' };
             e.At = d.time;
         } else {
             if (d.dir === 'at') e.At = d.mode;
             else {
-                const ms = Math.round(d.offsetMin * 60000);
-                if (!Number.isInteger(d.offsetMin) || d.offsetMin < 1) return { error: 'The offset must be a whole number of minutes, at least 1.' };
-                if (ms > MAX_SUN_OFFSET_MS) return { error: 'The offset can be at most 12 h.' };
-                e.At = d.mode + (d.dir === 'before' ? '-' : '+') + fmtDelayGo(ms);
+                const off = parseOffsetInput(d.offsetText);
+                if (off.error) return { error: off.error, field: 'offset' };
+                e.At = d.mode + (d.dir === 'before' ? '-' : '+') + fmtDelayGo(off.ms);
             }
+        }
+        if (d.days === 'raw') {
+            return { error: 'The saved date “' + d.rawDate + '” cannot be edited here. Choose the days to replace it.' };
         }
         if (d.days === 'weekdays') {
             if (!d.wd.length) return { error: 'Pick at least one weekday.' };
@@ -2217,17 +2365,17 @@
             time.addEventListener('change', setTime);
             time.addEventListener('input', setTime);
 
-            const offIn = h('input', { class: 'ss-input ss-delay-input', value: fmtDelayGo(d.offsetMin * 60000), placeholder: 'e.g. 45m', 'aria-label': 'Offset', autocomplete: 'off' });
+            // The field is the offset: every keystroke updates the draft, and
+            // refresh() validates it, so the error, the preview and Save
+            // always agree with what the field shows.
+            const offIn = h('input', { class: 'ss-input ss-delay-input', value: d.offsetText, placeholder: 'e.g. 45m', 'aria-label': 'Offset', autocomplete: 'off' });
             const offErr = h('div', { class: 'ss-field-err', hidden: true });
-            offIn.addEventListener('change', function () {
-                const ms = parseDelayInput(offIn.value.trim().replace(/^(\d+)$/, '$1m'));
-                if (ms === null || ms % 60000 || ms < 60000) { offErr.textContent = 'Use whole minutes, like 20m or 1h15m.'; offErr.hidden = false; return; }
-                if (ms > MAX_SUN_OFFSET_MS) { offErr.textContent = 'The offset can be at most 12 h.'; offErr.hidden = false; return; }
-                offErr.hidden = true;
-                d.offsetMin = ms / 60000;
-                refresh();
-            });
-            offIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); offIn.dispatchEvent(new Event('change')); } });
+            const setOffset = () => { d.offsetText = offIn.value; refresh(); };
+            offIn.addEventListener('input', setOffset);
+            offIn.addEventListener('change', setOffset);
+            offIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); setOffset(); } });
+
+            const rawRow = h('div', { class: 'ss-hint warn' });
 
             const locLine = h('div', { class: 'ss-sched-loc' });
 
@@ -2241,6 +2389,7 @@
             const only = h('input', { type: 'checkbox', checked: d.onlyFromOff });
             only.addEventListener('change', () => { d.onlyFromOff = only.checked; refresh(); });
 
+            const rawDateRow = h('div', { class: 'ss-hint warn' });
             const clockRow = h('div', { class: 'ss-row' }, time);
             const sunRow = h('div', { class: 'ss-row' }, dirSlot, h('div', { class: 'ss-sched-off' }, offChips, offIn), offErr, locLine);
             const onceRow = h('div', { class: 'ss-row' }, once);
@@ -2253,22 +2402,33 @@
                     [{ value: 'clock', label: 'Clock' }].concat(SUN_EVENTS.map(ev => ({ value: ev, label: SUN_LABEL[ev] }))),
                     d.mode, v => { d.mode = v; refresh(); }, 'Time'));
                 clockRow.hidden = d.mode !== 'clock';
-                sunRow.hidden = d.mode === 'clock';
-                if (d.mode !== 'clock') {
+                sunRow.hidden = d.mode === 'clock' || d.mode === 'raw';
+                rawRow.hidden = d.mode !== 'raw';
+                if (d.mode === 'raw') {
+                    rawRow.replaceChildren(document.createTextNode('Saved as '), h('code', { class: 'ss-code' }, d.rawAt),
+                        document.createTextNode(', which this editor cannot show. Choose Clock or a sun time above to replace it, or Cancel to keep it.'));
+                }
+                if (d.mode !== 'clock' && d.mode !== 'raw') {
                     dirSlot.replaceChildren(segmented([
                         { value: 'before', label: 'Before' }, { value: 'at', label: 'At ' + d.mode }, { value: 'after', label: 'After' },
                     ], d.dir, v => { d.dir = v; refresh(); }, 'Offset'));
                     offChips.parentElement.hidden = d.dir === 'at';
+                    const curOff = parseOffsetInput(d.offsetText).ms;
                     offChips.replaceChildren.apply(offChips, SUN_OFFSET_PRESETS_MIN.map(mn => h('button', {
-                        class: 'ss-chipbtn' + (d.offsetMin === mn ? ' on' : ''), 'aria-pressed': d.offsetMin === mn ? 'true' : 'false',
-                        onclick: () => { d.offsetMin = mn; offIn.value = fmtDelayGo(mn * 60000); offErr.hidden = true; refresh(); },
+                        class: 'ss-chipbtn' + (curOff === mn * 60000 ? ' on' : ''), 'aria-pressed': curOff === mn * 60000 ? 'true' : 'false',
+                        onclick: () => { d.offsetText = fmtDelayGo(mn * 60000); refresh(); },
                     }, fmtDelayHuman(mn * 60000))));
-                    if (document.activeElement !== offIn) offIn.value = fmtDelayGo(d.offsetMin * 60000);
+                    if (offIn.value !== d.offsetText) offIn.value = d.offsetText;
                     locLine.replaceChildren(hasLocation()
                         ? h('span', { class: 'ss-muted' }, 'At the controller’s location, ' + fmtLocation(S.location) + '. ',
                             h('button', { class: 'ss-link', onclick: toLocation }, 'Change'))
                         : h('span', { class: 'ss-hint warn' }, 'Sun times need the controller’s location. ',
                             h('button', { class: 'ss-btn small', onclick: toLocation }, 'Set the location')));
+                }
+                rawDateRow.hidden = d.days !== 'raw';
+                if (d.days === 'raw') {
+                    rawDateRow.replaceChildren(document.createTextNode('Saved date '), h('code', { class: 'ss-code' }, d.rawDate),
+                        document.createTextNode(' cannot be shown here. Choose the days above to replace it, or Cancel to keep it.'));
                 }
                 daysSlot.replaceChildren(segmented([
                     { value: 'every', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'date', label: 'Date' },
@@ -2290,8 +2450,11 @@
                 if (!problem && list.some((x, i) => i !== idx && sameTrigger(x, res.entry))) {
                     problem = 'This state already has a scheduled time with the same time and days.';
                 }
-                err.textContent = problem || '';
-                err.hidden = !problem;
+                const offProblem = res.field === 'offset' && !sunRow.hidden;
+                offErr.textContent = offProblem ? problem : '';
+                offErr.hidden = !offProblem;
+                err.textContent = problem && !offProblem ? problem : '';
+                err.hidden = !problem || offProblem;
                 ok.disabled = !!problem;
                 code.textContent = res.entry ? JSON.stringify(res.entry) : '';
                 clearTimeout(previewTimer);
@@ -2311,11 +2474,17 @@
             }
 
             ok.addEventListener('click', function () {
+                // Commit what the fields show, validated once more.
+                if (d.mode !== 'clock' && d.mode !== 'raw') d.offsetText = offIn.value;
+                refresh();
                 const res = entryFromDraft(d);
                 if (res.error || ok.disabled) return;
                 if (orig) {
-                    // An entry saved unchanged stays the loaded object.
-                    if (JSON.stringify(serializeEntry(orig)) !== JSON.stringify(res.entry)) list[idx] = res.entry;
+                    // An entry saved unchanged stays the loaded object (also
+                    // when its At is written in another accepted form, such
+                    // as "sunset+.5h").
+                    const same = sameTrigger(orig, res.entry) && !!orig.OnlyFromOff === !!res.entry.OnlyFromOff;
+                    if (!same) list[idx] = res.entry;
                 } else {
                     list.push(res.entry);
                 }
@@ -2329,8 +2498,8 @@
             refresh();
             return {
                 body: [
-                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Time'), modeSlot, clockRow, sunRow),
-                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Days'), daysSlot, wdSlot, dateRow),
+                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Time'), modeSlot, rawRow, clockRow, sunRow),
+                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Days'), daysSlot, rawDateRow, wdSlot, dateRow),
                     h('label', { class: 'ss-check' }, only,
                         h('span', null, h('b', null, 'Only when the scene is off'),
                             h('span', { class: 'ss-muted' }, 'Skip this time unless “' + offName + '” is the active state then.'))),

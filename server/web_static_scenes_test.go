@@ -1,0 +1,437 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestSceneStudioParseScheduleAtSharedCases runs the Scene Studio's
+// parseScheduleAt (server/web_static/scenes.js) under node against the case
+// table that app.TestParseScheduleAtSharedCases pins ParseScheduleAt to: the
+// JavaScript must accept exactly what Go accepts, with the same value
+// (review finding 2: "sunset+.5h" or "sunset+1800s" must not be lost when
+// an entry is opened in the editor).
+func TestSceneStudioParseScheduleAtSharedCases(t *testing.T) {
+	fn := extractJSFunction(t, "web_static/scenes.js", "parseScheduleAt")
+	data, err := os.ReadFile("../app/testdata/schedule_at_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		In            string `json:"in"`
+		Event         string `json:"event"`
+		Hour          int    `json:"hour"`
+		Minute        int    `json:"minute"`
+		OffsetMinutes int    `json:"offset_minutes"`
+		Error         string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var ins []string
+	for _, c := range cases {
+		ins = append(ins, c.In)
+	}
+	in, _ := json.Marshal(ins)
+	out := runNode(t, fn+"\nconsole.log(JSON.stringify("+string(in)+".map(parseScheduleAt)));")
+	var got []*struct {
+		Kind     string  `json:"kind"`
+		HH       int     `json:"hh"`
+		MM       int     `json:"mm"`
+		OffsetMs float64 `json:"offsetMs"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
+		t.Fatalf("node output %q: %v", out, err)
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("%d results for %d cases", len(got), len(cases))
+	}
+	for i, c := range cases {
+		g := got[i]
+		switch {
+		case c.Error != "":
+			if g != nil {
+				t.Errorf("parseScheduleAt(%q) = %+v, Go rejects it: %s", c.In, *g, c.Error)
+			}
+		case g == nil:
+			t.Errorf("parseScheduleAt(%q) = null, Go accepts it as %s", c.In, c.Event)
+		case g.Kind != c.Event:
+			t.Errorf("parseScheduleAt(%q) kind %q, Go %q", c.In, g.Kind, c.Event)
+		case c.Event == "clock" && (g.HH != c.Hour || g.MM != c.Minute):
+			t.Errorf("parseScheduleAt(%q) = %02d:%02d, Go %02d:%02d", c.In, g.HH, g.MM, c.Hour, c.Minute)
+		case c.Event != "clock" && g.OffsetMs != float64(c.OffsetMinutes)*60000:
+			t.Errorf("parseScheduleAt(%q) offset %vms, Go %d min", c.In, g.OffsetMs, c.OffsetMinutes)
+		}
+	}
+}
+
+// runScenesScenario runs scenario (the body of an async function with the
+// harness helpers T in scope, see testdata/scenes_dom.js) against the real
+// web_static/scenes.js under node, and decodes what it returns into out.
+// Skipped when node is not installed.
+func runScenesScenario(t *testing.T, scenario string, out any) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	path := filepath.Join(t.TempDir(), "scenario.js")
+	if err := os.WriteFile(path, []byte(scenesFixture+scenario), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := exec.CommandContext(ctx, node, "testdata/scenes_dom.js", "web_static/scenes.js", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node: %v\n%s", err, res)
+	}
+	if err := json.Unmarshal(res, out); err != nil {
+		t.Fatalf("scenario output %q: %v", res, err)
+	}
+}
+
+// scenesFixture is the scenario prelude: a config with one scene whose
+// "On" state has a hand-written sun entry, the config edit API (GET and a
+// POST that records the payload and answers ok) and the preview API
+// (answered by T.preview, which tests replace).
+const scenesFixture = `
+const cfg = {
+  Lights: [{ Name: 'Porch lamp', DigitalOutName: 'mock_driver|d_out|1' }],
+  Location: { Latitude: 52.2297, Longitude: 21.0122 },
+  Scenes: [{
+    Name: 'Porch', Devices: ['Porch lamp'],
+    States: [
+      { Name: 'Off', Actions: ['off:Porch lamp'] },
+      { Name: 'On', Actions: ['on:Porch lamp'], Schedules: [{ At: 'sunset+.5h', Days: ['Mon', 'Fri'] }, { At: '06:00' }] },
+    ],
+  }],
+};
+T.config = cfg;
+T.revision = 'r1';
+T.preview = function (q) {
+  return { status: 200, body: { occurrences: ['2026-11-30T16:12:00+01:00'], zone: 'CET', now: '2026-11-30T10:00:00+01:00' } };
+};
+T.route = async function (req) {
+  if (req.url === '/api/config/edit' && req.method === 'GET') {
+    return { body: { config: JSON.parse(JSON.stringify(T.config)), meta: { output_device_names: ['Porch lamp', 'Porch'] }, revision: T.revision } };
+  }
+  if (req.url === '/api/config/edit' && req.method === 'POST') { T.config = req.body.config; T.revision += '+'; return { body: { ok: true } }; }
+  if (req.url.indexOf('/api/schedule/preview?') === 0) {
+    // A refresh loop would never end; stop answering after 100 previews.
+    if (T.gets('/api/schedule/preview').length > 100) throw new Error('preview request cap reached');
+    return T.preview(new URLSearchParams(req.url.split('?')[1]));
+  }
+  return { status: 404, body: {} };
+};
+T.open = async function () {
+  T.render();
+  await T.settle();
+  // Select the "On" state.
+  T.byText('button', 'On').filter(b => b.className.indexOf('ss-state') >= 0)[0].click();
+  await T.settle();
+};
+// seg returns the selected option of a segmented control; pick selects one.
+T.seg = (label, scope) => { const b = T.one('[aria-label="' + label + '"]', scope || T.dialog()).querySelector('[aria-checked="true"]'); return b ? b.textContent : null; };
+T.pick = async (label, option, scope) => { T.button(option, T.one('[aria-label="' + label + '"]', scope || T.dialog())).click(); await T.settle(); };
+T.dlgState = function () {
+  const d = T.dialog();
+  if (!d) return null;
+  const ok = T.all('button', d).filter(b => b.className.indexOf('primary') >= 0)[0];
+  const errs = T.all('.ss-field-err', d).filter(e => !e.hidden).map(e => e.textContent);
+  const prev = T.one('.ss-sched-preview', d);
+  return { okDisabled: ok.disabled, errors: errs, preview: prev.textContent, code: T.one('code.ss-code', d) ? T.all('code', d).map(c => c.textContent).join('|') : '',
+    mode: T.seg('Time'), offset: (T.one('input[aria-label="Offset"]', d) || {}).value, text: d.textContent };
+};
+T.entries = () => T.config && window.swkitScenes && T._entries ? T._entries() : null;
+// openEntry opens the schedule dialog of the state's entry i.
+T.openEntry = async function (i) {
+  T.all('.ss-sched-main')[i].click();
+  await T.settle();
+  return T.dialog();
+};
+`
+
+// Review finding 2(a): the offset field is validated on input and on
+// commit, and one result drives the error, the preview and Save: typing an
+// invalid "20s" after choosing 30 min disables Save, and committing never
+// saves the previous value.
+func TestSceneStudioScheduleDialogOffsetValidated(t *testing.T) {
+	var out struct {
+		Typed, Fixed, Unsent map[string]any
+		AddedBad, Saved      []map[string]any
+		Rows                 int
+	}
+	runScenesScenario(t, `
+await T.open();
+const rows0 = T.all('.ss-sched-main').length;
+T.button('Add a time').click(); await T.settle();
+await T.pick('Time', 'Sunset');
+T.button('30 min', T.dialog()).click(); await T.settle();
+const off = T.one('input[aria-label="Offset"]', T.dialog());
+T.type(off, '20s'); await T.sleep(300);
+const typed = T.dlgState();
+T.button('Add', T.dialog()).click(); await T.settle();
+// Visible value set without an input event, then committed.
+T.type(off, '45m'); off.value = '20s';
+const okBtn = T.all('button', T.dialog()).filter(b => b.className.indexOf('primary') >= 0)[0];
+okBtn.dispatchEvent(new Event('click', { bubbles: true })); await T.settle();
+const unsent = T.dlgState();
+const rowsAfterBad = T.all('.ss-sched-main').length;
+T.type(off, '1800s'); await T.sleep(300);
+const fixed = T.dlgState();
+T.button('Add', T.dialog()).click(); await T.settle();
+T.button('Save & apply').click(); await T.sleep(50);
+const posts = T.posts('/api/config/edit');
+return { typed: typed, unsent: unsent, fixed: fixed, rows: rowsAfterBad - rows0,
+  saved: posts.length ? posts[0].config.Scenes[0].States[1].Schedules : [] };
+`, &out)
+	if out.Typed["okDisabled"] != true || len(out.Typed["errors"].([]any)) == 0 || out.Typed["preview"] != "" {
+		t.Errorf("after typing 20s: %v, want Save disabled, an error and no preview", out.Typed)
+	}
+	if out.Unsent["okDisabled"] != true || out.Rows != 0 {
+		t.Errorf("committing an invalid visible offset: dialog %v, %d entries added, want none", out.Unsent, out.Rows)
+	}
+	if out.Fixed["okDisabled"] != false || len(out.Fixed["errors"].([]any)) != 0 || !strings.Contains(out.Fixed["preview"].(string), "16:12") {
+		t.Errorf("after typing 1800s: %v, want Save enabled, no error, a preview", out.Fixed)
+	}
+	if len(out.Saved) != 3 || out.Saved[2]["At"] != "sunset-30m" {
+		t.Errorf("saved schedules %v, want a third entry sunset-30m", out.Saved)
+	}
+}
+
+// Review finding 2(b): an entry written in another accepted form opens with
+// its trigger ("sunset+.5h": sunset, after, 30m), is kept verbatim when
+// saved unchanged, and stays solar when only its guard changes. An At the
+// editor cannot decode is shown as written and Save stays disabled until it
+// is replaced; it is never turned into 18:00.
+func TestSceneStudioScheduleDialogKeepsHandWrittenEntries(t *testing.T) {
+	var out struct {
+		Opened              map[string]any
+		Unchanged           bool
+		Guarded             []map[string]any
+		Raw, RawGuard, Repl map[string]any
+		RawKept             []map[string]any
+	}
+	runScenesScenario(t, `
+await T.open();
+const st = () => T.posts('/api/config/edit');
+let dlg = await T.openEntry(0);
+const opened = T.dlgState(); opened.dir = T.seg('Offset');
+T.button('Save', dlg).click(); await T.settle();
+const unchanged = window.swkitScenes.hasUnsavedChanges();
+
+// Change only the guard.
+dlg = await T.openEntry(0);
+T.change(T.one('input[type="checkbox"]', dlg), undefined); T.one('input[type="checkbox"]', dlg).checked = true;
+T.change(T.one('input[type="checkbox"]', dlg));
+T.button('Save', dlg).click(); await T.settle();
+T.button('Save & apply').click(); await T.sleep(50);
+const guarded = st().length ? st()[st().length - 1].config.Scenes[0].States[1].Schedules : null;
+
+// An At this editor cannot decode.
+T.config.Scenes[0].States[1].Schedules = [{ At: 'sunset+1d', Days: ['Mon'] }];
+window.swkitScenes.discardSilently(); T.root.textContent = '';
+await T.open();
+dlg = await T.openEntry(0);
+const raw = T.dlgState();
+T.one('input[type="checkbox"]', dlg).checked = true; T.change(T.one('input[type="checkbox"]', dlg));
+const rawGuard = T.dlgState();
+T.button('Save', dlg).click(); await T.settle();
+const rawKept = T.dialog() ? null : 'closed';
+T.button('Cancel', dlg).click(); await T.settle();
+dlg = await T.openEntry(0);
+await T.pick('Time', 'Clock');
+const repl = T.dlgState();
+return { opened: opened, unchanged: unchanged, guarded: guarded, raw: raw, rawGuard: rawGuard, repl: repl,
+  rawKept: [{ closedOnSave: rawKept }] };
+`, &out)
+	if out.Opened["mode"] != "Sunset" || out.Opened["dir"] != "After" || out.Opened["offset"] != "30m" || out.Opened["okDisabled"] != false {
+		t.Errorf("sunset+.5h opened as %v, want Sunset, After, 30m, Save enabled", out.Opened)
+	}
+	if out.Unchanged {
+		t.Errorf("saving the entry unchanged made the editor dirty, want the loaded entry kept verbatim")
+	}
+	if len(out.Guarded) != 2 || out.Guarded[0]["At"] != "sunset+30m" || out.Guarded[0]["OnlyFromOff"] != true {
+		t.Errorf("guard changed: %v, want sunset+30m with OnlyFromOff", out.Guarded)
+	}
+	if d, _ := out.Guarded[0]["Days"].([]any); len(d) != 2 {
+		t.Errorf("guard changed: days %v lost", out.Guarded[0]["Days"])
+	}
+	if out.Raw["okDisabled"] != true || !strings.Contains(out.Raw["code"].(string), "sunset+1d") || out.Raw["mode"] != nil {
+		t.Errorf("undecodable At: %v, want it shown as written, no mode chosen, Save disabled", out.Raw)
+	}
+	if out.RawGuard["okDisabled"] != true || out.RawKept[0]["closedOnSave"] != nil {
+		t.Errorf("undecodable At after a guard change: %v (%v), want Save still disabled", out.RawGuard, out.RawKept)
+	}
+	if out.Repl["mode"] != "Clock" || out.Repl["okDisabled"] != false {
+		t.Errorf("after choosing Clock: %v, want an explicit replacement allowed", out.Repl)
+	}
+}
+
+// Review finding 3: a browser clock ahead of the controller's must not make
+// the Scene Studio refetch a forecast in a loop. Expiry is judged from the
+// controller's "now" in the answer plus elapsed (monotonic) time, and no
+// forecast is refetched sooner than 30 s after its answer.
+func TestSceneStudioForecastRefreshBounded(t *testing.T) {
+	var out struct{ AtOpen, After29s, After35s, After45s, After61s int }
+	runScenesScenario(t, `
+T.skewWall(10 * 60 * 1000); // this browser is 10 min ahead
+const srvNow = () => Date.now() - T.clock.skew;
+let dueIn = 40 * 1000;
+let issued = 0;
+T.preview = function (q) {
+  const now = srvNow();
+  return { status: 200, body: { occurrences: [new Date(now + dueIn).toISOString()], zone: 'CET', now: new Date(now).toISOString() } };
+};
+const sunsetGets = () => T.gets('/api/schedule/preview?at=sunset').length;
+await T.open();
+for (let i = 0; i < 20; i++) { T.render(); await T.settle(); }
+const atOpen = sunsetGets();
+const poll = async (ms) => { T.advance(ms); for (let i = 0; i < 5; i++) { T.render(); await T.settle(); } };
+await poll(29000); const after29s = sunsetGets();
+await poll(6000);  const after35s = sunsetGets();
+await poll(10000); const after45s = sunsetGets();
+dueIn = 10 * 60 * 1000;
+await poll(1000); const after46 = sunsetGets();
+await poll(15000); const after61s = sunsetGets();
+return { atOpen: atOpen, after29s: after29s, after35s: after35s, after45s: after45s, after61s: after61s - after46 };
+`, &out)
+	if out.AtOpen != 1 || out.After29s != 1 {
+		t.Errorf("fetches at open %d, after 29 s %d: want 1 and 1 (no refresh loop, minimum interval)", out.AtOpen, out.After29s)
+	}
+	if out.After35s != 1 {
+		t.Errorf("fetches after 35 s %d, want 1 (the occurrence is 40 s away on the controller's clock)", out.After35s)
+	}
+	if out.After45s != 2 {
+		t.Errorf("fetches after 45 s %d, want 2 (the occurrence passed on the controller's clock)", out.After45s)
+	}
+	if out.After61s != 0 {
+		t.Errorf("%d refetches within 30 s of the last answer, want 0", out.After61s)
+	}
+}
+
+// Review finding 3: forecasts from the active location are cached per
+// loaded location, so after a location-only save the old answer is not
+// shown again for the cache's lifetime.
+func TestSceneStudioForecastCacheFollowsActiveLocation(t *testing.T) {
+	var out struct {
+		Before, Draft, After int
+		Dirty                bool
+		Saved                map[string]any
+	}
+	runScenesScenario(t, `
+const active = () => T.gets('/api/schedule/preview?at=sunset').filter(r => r.url.indexOf('lat=') < 0).length;
+const draft = () => T.gets('/api/schedule/preview?at=sunset').filter(r => r.url.indexOf('lat=') >= 0).length;
+await T.open();
+const before = active();
+T.button('Location:').click(); await T.settle();
+const dlg = T.dialog();
+T.byLabel('Latitude', dlg).value = '40.4168';
+T.byLabel('Longitude', dlg).value = '-3.7038';
+T.button('Use this location', dlg).click(); await T.settle();
+const dirty = window.swkitScenes.hasUnsavedChanges();
+const drafts = draft();
+T.button('Save & apply').click();
+await T.sleep(1100); await T.settle();
+T.render(); await T.settle();
+return { before: before, draft: drafts, dirty: dirty, after: active() - before, saved: T.config.Location };
+`, &out)
+	if !out.Dirty || out.Draft == 0 {
+		t.Errorf("location-only change: dirty %v, %d draft previews; want a dirty editor and a draft preview", out.Dirty, out.Draft)
+	}
+	if out.Saved["Latitude"] != 40.4168 || out.Saved["Longitude"] != -3.7038 {
+		t.Errorf("saved Location %v", out.Saved)
+	}
+	if out.Before != 1 || out.After != 1 {
+		t.Errorf("active-location previews: %d before the save, %d new after it; want 1 and 1", out.Before, out.After)
+	}
+}
+
+// AC13 (Scene Studio, as far as the stub DOM allows): add, edit and delete
+// an entry; a dirty scene round-trips its schedules and an untouched scene
+// goes back verbatim; duplicating a state or a scene copies no schedules
+// and says so; deleting a state with schedules asks for confirmation and
+// lists them.
+func TestSceneStudioAC13_ScheduleEditing(t *testing.T) {
+	var out struct {
+		Toasts  []string
+		Confirm []string
+		Kept    bool
+		Payload map[string]any
+	}
+	runScenesScenario(t, `
+T.config.Scenes.push({ Name: 'Garden', Devices: ['Porch lamp'], States: [
+  { Name: 'Off', Actions: ['off:Porch lamp'], Schedules: [{ At: 'dusk+1h', Date: '12-24', OnlyFromOff: true }] },
+  { Name: 'On', Actions: ['on:Porch lamp'] }] });
+await T.open();
+// Add 21:00.
+T.button('Add a time').click(); await T.settle();
+T.change(T.byLabel('Time of day', T.dialog()), '21:00'); await T.settle();
+T.button('Add', T.dialog()).click(); await T.settle();
+// Edit 06:00 -> 07:15.
+let dlg = await T.openEntry(1);
+T.change(T.byLabel('Time of day', dlg), '07:15'); await T.settle();
+T.button('Save', dlg).click(); await T.settle();
+// Delete the sun entry.
+T.all('button').filter(b => (b.getAttribute('aria-label') || '').indexOf('Delete scheduled time') === 0)[0].click(); await T.settle();
+// Deleting a state with schedules asks first and names them.
+T.confirmAnswer = false;
+T.byLabel('Delete state').click(); await T.settle();
+const kept = T.all('.ss-sched-main').length === 2;
+// Duplicates copy no schedules and say so.
+T.byLabel('Duplicate state').click(); await T.settle();
+T.button('Duplicate').click(); await T.settle();
+const toasts = T.all('.ss-toast').map(e => e.textContent);
+T.button('Save & apply').click(); await T.sleep(50);
+const posts = T.posts('/api/config/edit');
+return { toasts: toasts, confirm: T.confirms, kept: kept, payload: posts.length ? posts[0].config : null };
+`, &out)
+	if len(out.Confirm) != 1 || !strings.Contains(out.Confirm[0], "07:15, every day") || !strings.Contains(out.Confirm[0], "21:00") || !out.Kept {
+		t.Errorf("delete state: confirm %q, kept %v; want one confirmation naming both times, state kept", out.Confirm, out.Kept)
+	}
+	if len(out.Toasts) != 2 || !strings.Contains(out.Toasts[0], "not copied") || !strings.Contains(out.Toasts[1], "not copied") {
+		t.Errorf("toasts %q, want two saying schedules are not copied", out.Toasts)
+	}
+	if out.Payload == nil {
+		t.Fatal("nothing saved")
+	}
+	b, _ := json.Marshal(out.Payload["Scenes"])
+	var scenes []struct {
+		Name   string
+		States []struct {
+			Name      string
+			Schedules []map[string]any
+		}
+	}
+	json.Unmarshal(b, &scenes)
+	if len(scenes) != 3 {
+		t.Fatalf("scenes %s", b)
+	}
+	porch := scenes[0]
+	if len(porch.States) != 3 || len(porch.States[1].Schedules) != 2 ||
+		porch.States[1].Schedules[0]["At"] != "07:15" || porch.States[1].Schedules[1]["At"] != "21:00" {
+		t.Errorf("Porch saved as %s, want On with 07:15 and 21:00", b)
+	}
+	if porch.States[0].Schedules != nil || porch.States[2].Schedules != nil {
+		t.Errorf("Porch: schedules on Off or the duplicated state: %s", b)
+	}
+	garden := scenes[1]
+	if garden.Name != "Garden" || len(garden.States[0].Schedules) != 1 || garden.States[0].Schedules[0]["At"] != "dusk+1h" ||
+		garden.States[0].Schedules[0]["Date"] != "12-24" || garden.States[0].Schedules[0]["OnlyFromOff"] != true {
+		t.Errorf("untouched Garden saved as %s, want it verbatim", b)
+	}
+	for _, st := range scenes[2].States {
+		if st.Schedules != nil {
+			t.Errorf("duplicated scene %q carries schedules: %s", scenes[2].Name, b)
+		}
+	}
+	if loc, _ := out.Payload["Location"].(map[string]any); loc["Latitude"] != 52.2297 {
+		t.Errorf("Location not kept: %v", out.Payload["Location"])
+	}
+}
