@@ -41,3 +41,21 @@ type IoOutputController interface {
 type IoAnalogOutputController interface {
 	SetIoAnalogOutput(driverName string, outputIndex int, value int) error
 }
+
+// SchedulePreview is a forecast for one schedule entry (CHG-002): up to
+// three future fire instants in the controller's zone, the zone's
+// abbreviation, and a note when there are none ("expired", "no event on that
+// date", "none in the next 366 days", "none in the next 8 years").
+type SchedulePreview struct {
+	Occurrences []time.Time
+	Zone        string
+	Note        string
+}
+
+// SchedulePreviewer is the optional provider capability behind GET
+// /api/schedule/preview. draft, when non-nil, is a location being edited
+// (both coordinates); nil uses the active runtime location. An error is an
+// invalid entry or location, with the shared validator's message.
+type SchedulePreviewer interface {
+	PreviewSchedule(entry ScheduleEntry, draft *Location) (SchedulePreview, error)
+}

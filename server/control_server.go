@@ -226,6 +226,24 @@ type controlDeviceResponse struct {
 	// timer is running. Relative, like LastEventAgeMs, so the client counts
 	// down from it without trusting its own clock.
 	AutoOffInMs int64 `json:"auto_off_in_ms,omitempty"`
+	// Scenes only, all three omitted when the scene has no next scheduled
+	// attempt (CHG-002): the time until it (at least 1; relative, like
+	// AutoOffInMs), the same instant as RFC 3339 with the controller's UTC
+	// offset (clients print its HH:MM as text, so a browser in another
+	// zone shows the controller's wall time), and the name of the state it
+	// selects.
+	ScheduleNextInMs  int64  `json:"schedule_next_in_ms,omitempty"`
+	ScheduleNextLocal string `json:"schedule_next_local,omitempty"`
+	ScheduleNextState string `json:"schedule_next_state,omitempty"`
+}
+
+// scheduleNextFields returns the three schedule_next_* values for a device
+// (zero values, so omitted, when it has no next scheduled attempt).
+func scheduleNextFields(d app.DeviceState, now time.Time) (inMs int64, local, state string) {
+	if d.Type != app.DeviceTypeScene || d.SceneNextScheduleAt.IsZero() {
+		return 0, "", ""
+	}
+	return d.ScheduleNextRemaining(now).Milliseconds(), d.SceneNextScheduleAt.Format(time.RFC3339), d.ScheduleNextStateName()
 }
 
 // handleDeviceList returns the list of devices with their current state
@@ -275,6 +293,7 @@ func (cs *ControlServer) handleDeviceList(w http.ResponseWriter, r *http.Request
 			if d.SceneStateIndex >= 0 && d.SceneStateIndex < len(d.SceneStateNames) {
 				resp.SceneState = d.SceneStateNames[d.SceneStateIndex]
 			}
+			resp.ScheduleNextInMs, resp.ScheduleNextLocal, resp.ScheduleNextState = scheduleNextFields(d, now)
 		}
 		result = append(result, resp)
 	}

@@ -33,8 +33,14 @@ func localAt(hh, mm, ss int) time.Time {
 // mirrors the daemon (EnableScheduler with the handover).
 func wiringGeneration(t *testing.T, clk *schedClock, logs *logCapture, enabled bool, h ScheduleHandover) *SwKit {
 	t.Helper()
+	return setupScheduleGeneration(t, wiringScheduleConfig, clk, logs, enabled, h)
+}
+
+// setupScheduleGeneration is wiringGeneration for any config.
+func setupScheduleGeneration(t *testing.T, config string, clk *schedClock, logs *logCapture, enabled bool, h ScheduleHandover) *SwKit {
+	t.Helper()
 	sw := &SwKit{}
-	if err := json.Unmarshal([]byte(wiringScheduleConfig), sw); err != nil {
+	if err := json.Unmarshal([]byte(config), sw); err != nil {
 		t.Fatal(err)
 	}
 	sw.clockHooks = &swkitClockHooks{

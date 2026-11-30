@@ -27,6 +27,10 @@ type SwKitProvider struct {
 	sw      *SwKit
 	namesMu sync.RWMutex
 	names   map[string]string
+
+	// hookResolved, when set (tests only), runs in GetState and
+	// PreviewSchedule right after the SwKit was resolved and p.mu released.
+	hookResolved func()
 }
 
 // NewStateProvider creates a new state provider for the given SwKit instance
@@ -188,11 +192,18 @@ func (p *SwKitProvider) GetState() app.AppState {
 	p.mu.RLock()
 	sw := p.sw
 	p.mu.RUnlock()
+	if p.hookResolved != nil {
+		p.hookResolved()
+	}
 
 	state := app.AppState{
 		Name:           sw.Name,
 		Timestamp:      time.Now(),
 		AutoOffRunning: sw.autoOff.Enabled(),
+		// The scheduler is this generation's: a read during a reload sees
+		// one generation throughout.
+		ScheduleStatus:       sw.SchedulerStatus(),
+		ScheduleForecastOnly: !sw.schedulerEnabled,
 	}
 
 	// Collect driver states in stable alphabetical order
@@ -253,6 +264,7 @@ func (p *SwKitProvider) GetState() app.AppState {
 
 	for _, scene := range sw.scenes {
 		ds := p.buildSceneState(scene)
+		fillSceneSchedule(&ds, sw, scene)
 		state.Devices = append(state.Devices, ds)
 	}
 
@@ -612,6 +624,76 @@ func (p *SwKitProvider) buildSceneState(scene *Scene) app.DeviceState {
 		SceneStateNames: scene.StateNames(),
 		SceneNextIndex:  next,
 	}
+}
+
+// fillSceneSchedule adds the scene's next scheduled attempt (the daemon) or
+// its forecast (a program that does not run schedules) to ds. Next takes
+// only the scheduler's mutex and does no device I/O.
+func fillSceneSchedule(ds *app.DeviceState, sw *SwKit, sc *Scene) {
+	s := sw.scheduler
+	if s == nil {
+		return
+	}
+	var next sceneNextAttempt
+	if sw.schedulerEnabled {
+		next = s.Next(sc)
+	} else {
+		next = s.Forecast(sc, s.now().Round(0))
+	}
+	if next.At.IsZero() {
+		return
+	}
+	ds.SceneNextScheduleAt = next.At.In(s.res.loc)
+	ds.SceneNextScheduleIndex = next.StateIndex
+}
+
+// PreviewSchedule forecasts one schedule entry for the Scene Studio
+// (app.SchedulePreviewer): up to three instants after now, in the
+// controller's zone. With draft (an editor's unsaved location) the forecast
+// uses it; otherwise the active runtime location, the immutable copy the
+// running generation was set up with (not the config the provider may have
+// saved since). The SwKit is resolved once, so a preview during a reload
+// sees one generation. Errors are the shared validators' messages.
+func (p *SwKitProvider) PreviewSchedule(entry app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
+	p.mu.RLock()
+	sw := p.sw
+	p.mu.RUnlock()
+	if p.hookResolved != nil {
+		p.hookResolved()
+	}
+
+	res := newScheduleResolver(nil, nil)
+	now := time.Now
+	if s := sw.scheduler; s != nil {
+		res, now = s.Resolver(), s.now
+	}
+	if draft != nil {
+		if errs := app.ValidateLocation(draft); len(errs) > 0 {
+			return app.SchedulePreview{}, errors.Join(errs...)
+		}
+		res = newScheduleResolver(res.loc, draft)
+	}
+	rule, err := app.ParseScheduleEntry(app.NormalizeScheduleEntry(entry))
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	var site *app.Location
+	if res.hasSite {
+		lat, lon := res.lat, res.lon
+		site = &app.Location{Latitude: &lat, Longitude: &lon}
+	}
+	if err := app.ScheduleLocationError(rule, site); err != nil {
+		return app.SchedulePreview{}, err
+	}
+
+	t := now().Round(0)
+	occ, note := res.forecast(rule, t, 3)
+	out := app.SchedulePreview{Occurrences: make([]time.Time, 0, len(occ)), Note: note}
+	for _, o := range occ {
+		out.Occurrences = append(out.Occurrences, o.In(res.loc))
+	}
+	out.Zone, _ = t.In(res.loc).Zone()
+	return out, nil
 }
 
 func isOutputHealthy(output drivers.DigitalOutput) bool {
