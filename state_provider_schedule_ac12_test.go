@@ -76,37 +76,49 @@ func TestScheduleAC12_GetStateQueuedBehindBlockedWorker(t *testing.T) {
 
 // AC12 through the provider: a one-time sun entry whose offset moves it
 // across midnight, in either direction, expires by its fire instant, not by
-// its date.
+// its date. The scheduler's resolver is pinned to Europe/Warsaw (where the
+// site is), so both directions run whatever the host's zone (review 2,
+// finding 8: with TZ=Pacific/Honolulu the forward case did not cross
+// midnight and the test skipped).
 func TestScheduleAC12_PreviewShiftedOneTimeExpiry(t *testing.T) {
+	waw := mustZone(t, "Europe/Warsaw")
 	clk := &schedClock{}
-	clk.set(time.Date(2026, 11, 1, 12, 0, 0, 0, time.Local))
+	clk.set(time.Date(2026, 11, 1, 12, 0, 0, 0, waw))
 	cfg := generationConfig("A", `"Location": {"Latitude": 52.2297, "Longitude": 21.0122},`, "08:00")
 	sw := setupScheduleGeneration(t, cfg, clk, &logCapture{}, true, ScheduleHandover{})
+	// Not started: nothing reads the resolver yet.
+	sw.scheduler.res = newScheduleResolver(waw, sw.Location.Clone())
 	p := NewStateProvider(sw)
+	anchor := time.Date(2026, 11, 30, 0, 0, 0, 0, waw)
 	for _, tc := range []struct {
 		at      string
 		forward bool // fires on the date after the anchor, else before
 	}{{"sunset+12h", true}, {"sunrise-12h", false}} {
-		entry := app.ScheduleEntry{At: tc.at, Date: "2026-11-30"}
-		clk.set(time.Date(2026, 11, 1, 12, 0, 0, 0, time.Local))
-		got, err := p.PreviewSchedule(context.Background(), entry, nil)
-		if err != nil || len(got.Occurrences) != 1 {
-			t.Fatalf("%s: %v %v", tc.at, got, err)
-		}
-		fire := got.Occurrences[0]
-		y, m, d := fire.Date()
-		if crossed := time.Date(y, m, d, 0, 0, 0, 0, time.Local); tc.forward && !crossed.After(time.Date(2026, 11, 30, 0, 0, 0, 0, time.Local)) ||
-			!tc.forward && !crossed.Before(time.Date(2026, 11, 30, 0, 0, 0, 0, time.Local)) {
-			t.Skipf("test premise: %s on 30 Nov does not cross midnight in zone %s (fires %v)", tc.at, time.Local, fire)
-		}
-		clk.set(fire.Add(-time.Minute))
-		if got, _ := p.PreviewSchedule(context.Background(), entry, nil); len(got.Occurrences) != 1 || !got.Occurrences[0].Equal(fire) || got.Note != "" {
-			t.Errorf("%s a minute before %v: %v %q, want it still upcoming", tc.at, fire, got.Occurrences, got.Note)
-		}
-		clk.set(fire.Add(time.Minute))
-		if got, _ := p.PreviewSchedule(context.Background(), entry, nil); len(got.Occurrences) != 0 || got.Note != "expired" {
-			t.Errorf("%s a minute after %v: %v %q, want expired", tc.at, fire, got.Occurrences, got.Note)
-		}
+		t.Run(tc.at, func(t *testing.T) {
+			entry := app.ScheduleEntry{At: tc.at, Date: "2026-11-30"}
+			clk.set(time.Date(2026, 11, 1, 12, 0, 0, 0, waw))
+			got, err := p.PreviewSchedule(context.Background(), entry, nil)
+			if err != nil || len(got.Occurrences) != 1 {
+				t.Fatalf("%v %v", got, err)
+			}
+			fire := got.Occurrences[0]
+			if fire.Location().String() != "Europe/Warsaw" {
+				t.Fatalf("occurrence %v is not in the pinned zone", fire)
+			}
+			y, m, d := fire.Date()
+			crossed := time.Date(y, m, d, 0, 0, 0, 0, waw)
+			if tc.forward && !crossed.After(anchor) || !tc.forward && !crossed.Before(anchor) {
+				t.Fatalf("test premise: %s on 30 Nov fires %v, which does not cross midnight in Europe/Warsaw", tc.at, fire)
+			}
+			clk.set(fire.Add(-time.Minute))
+			if got, _ := p.PreviewSchedule(context.Background(), entry, nil); len(got.Occurrences) != 1 || !got.Occurrences[0].Equal(fire) || got.Note != "" {
+				t.Errorf("a minute before %v: %v %q, want it still upcoming", fire, got.Occurrences, got.Note)
+			}
+			clk.set(fire.Add(time.Minute))
+			if got, _ := p.PreviewSchedule(context.Background(), entry, nil); len(got.Occurrences) != 0 || got.Note != "expired" {
+				t.Errorf("a minute after %v: %v %q, want expired", fire, got.Occurrences, got.Note)
+			}
+		})
 	}
 }
 
