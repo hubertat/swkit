@@ -69,10 +69,39 @@ func TestSetupAcceptsAutoOffSeconds(t *testing.T) {
 	}
 	defer sw.Close()
 
-	// Behaviour without auto-off is unchanged: the light switches as before.
-	sw.lights[0].SetValue(true)
-	if on, _ := sw.lights[0].GetState(); !on {
-		t.Error("light should be on")
+	// Without the field behaviour is unchanged: the same device types with
+	// no period, on an instance with auto-off enabled as in the daemon,
+	// switch as before, build no entry and never get a deadline.
+	plain := &SwKit{
+		Name:           "t",
+		FakeDriver:     &drivers.MockIoDriver{},
+		Lights:         []LightConfig{{Name: "L1", DigitalOutName: "mock_driver|d_out|1"}},
+		Outlets:        []OutletConfig{{Name: "O1", DigitalOutName: "mock_driver|d_out|2"}},
+		DimmableLights: []DimmableLightConfig{{Name: "D1", AnalogOutName: "mock_driver|a_out|3"}},
+	}
+	plain.EnableAutoOff()
+	if err := plain.Setup(context.Background(), log.New(nil)); err != nil {
+		t.Fatalf("Setup without AutoOffSeconds: %v", err)
+	}
+	defer plain.Close()
+	if n := len(plain.autoOff.entries); n != 0 {
+		t.Fatalf("%d auto-off entries without any period", n)
+	}
+	for _, dev := range []interface {
+		Controllable
+		GetState() (bool, error)
+	}{plain.lights[0], plain.outlets[0], plain.dimmableLights[0]} {
+		dev.SetValue(true)
+		if on, err := dev.GetState(); err != nil || !on {
+			t.Errorf("%s: on = %v, %v after SetValue(true)", dev.Name(), on, err)
+		}
+		if _, ok := plain.AutoOffDeadline(dev.Name()); ok {
+			t.Errorf("%s got a deadline without a period", dev.Name())
+		}
+		dev.Toggle()
+		if on, err := dev.GetState(); err != nil || on {
+			t.Errorf("%s: on = %v, %v after Toggle", dev.Name(), on, err)
+		}
 	}
 
 	out, err := json.Marshal(LightConfig{Name: "L"})

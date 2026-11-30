@@ -15,6 +15,7 @@ import (
 
 	"github.com/charmbracelet/log"
 	"github.com/hubertat/swkit"
+	"github.com/hubertat/swkit/drivers"
 )
 
 const reloadTestConfig = `{
@@ -451,5 +452,81 @@ func TestAutoOffAC14_PerformReloadEnablesReplacement(t *testing.T) {
 	}
 	if st := provider.GetState(); !st.AutoOffRunning || st.Devices[0].AutoOffSeconds != 30 {
 		t.Fatalf("provider state after the swap = running %v, period %d", st.AutoOffRunning, st.Devices[0].AutoOffSeconds)
+	}
+}
+
+// lagOutput makes the mock driver's output "1" of sk report each write only
+// after lag (a driver that reports writes late, as Wago does until its next
+// poll).
+func lagOutput(t *testing.T, sk *swkit.SwKit, lag time.Duration) {
+	t.Helper()
+	out, err := sk.FakeDriver.GetDigitalOutput("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.(*drivers.MockOutput).SetReadLag(lag)
+}
+
+// AC14 end to end: with a lagging driver, a command through the provider at
+// startup and the first command after a real performReload (held at its
+// provider swap, then released) get their deadlines from the command,
+// although the driver still reports the device off.
+func TestAutoOffAC14_LaggingDriverThroughPerformReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeConfig(t, path, "60")
+	logger := log.New(nil)
+	ctx := context.Background()
+	current, err := loadSwKit(path, ctx, logger)
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	lagOutput(t, current, time.Hour)
+	provider := swkit.NewStateProvider(current)
+	configProvider := swkit.NewConfigProvider(current, path)
+	svcs := startServices(ctx, current, time.Millisecond, 1, "test", logger)
+
+	checkDeadline := func(sk *swkit.SwKit, start time.Time, period time.Duration) {
+		t.Helper()
+		at, ok := sk.AutoOffDeadline("Hall")
+		if !ok {
+			t.Fatal("no deadline from the command")
+		}
+		if d := at.Sub(start); d < period-time.Second || d > period+time.Second {
+			t.Fatalf("deadline in %v, want %v", d, period)
+		}
+		if st := provider.GetState(); st.Devices[0].IsOn {
+			t.Fatal("the driver reports the write already; the test needs a lagging readback")
+		}
+	}
+	start := time.Now()
+	if res := provider.SetDevice(0, true); res.Error != nil || !res.NewState {
+		t.Fatalf("set at startup = %+v", res)
+	}
+	checkDeadline(current, start, 60*time.Second)
+
+	orig := beforeProviderSwap
+	t.Cleanup(func() { beforeProviderSwap = orig })
+	beforeProviderSwap = func(newSk *swkit.SwKit) { lagOutput(t, newSk, time.Hour) }
+	writeConfig(t, path, "30")
+	newSk, newSvcs := performReload(path, current, provider, configProvider, svcs, ctx, time.Millisecond, 1, "test", logger)
+	if newSk == current {
+		t.Fatal("reload failed")
+	}
+	defer func() {
+		newSvcs.serviceCancel()
+		<-newSvcs.tickerDone
+		_ = newSk.Close()
+	}()
+	start = time.Now()
+	if res := provider.SetDevice(0, true); res.Error != nil || !res.NewState {
+		t.Fatalf("set after the swap = %+v", res)
+	}
+	checkDeadline(newSk, start, 30*time.Second)
+	// Toggle decides from the trusted command, not the lagging reading: off.
+	if res := provider.ToggleDevice(0); res.Error != nil {
+		t.Fatal(res.Error)
+	}
+	if _, ok := newSk.AutoOffDeadline("Hall"); ok {
+		t.Fatal("toggle after the on did not switch off (it acted on the lagging reading)")
 	}
 }

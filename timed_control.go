@@ -3,6 +3,7 @@ package swkit
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -31,8 +32,8 @@ import (
 // device call. Lock order: see auto_off.go.
 type timedController struct {
 	mu      sync.Mutex
-	pending map[Controllable]*pendingRevert // unmanaged devices
-	devMu   map[Controllable]*sync.Mutex    // per-device ordering (unmanaged)
+	pending map[any]*pendingRevert // unmanaged devices, by timedKey
+	devMu   map[any]*sync.Mutex    // per-device ordering (unmanaged), by timedKey
 	closed  bool
 	token   uint64 // unmanaged revert tokens
 	logger  *log.Logger
@@ -70,8 +71,8 @@ type pendingRevert struct {
 
 func newTimedController(logger *log.Logger) *timedController {
 	return &timedController{
-		pending: make(map[Controllable]*pendingRevert),
-		devMu:   make(map[Controllable]*sync.Mutex),
+		pending: make(map[any]*pendingRevert),
+		devMu:   make(map[any]*sync.Mutex),
 		logger:  logger,
 		afterFunc: func(d time.Duration, f func()) func() {
 			t := time.AfterFunc(d, f)
@@ -149,16 +150,65 @@ func (tc *timedController) fireManagedRevert(e *autoOffEntry, token uint64) {
 	}
 }
 
+// timedNameKey is the bookkeeping key of a device whose dynamic type cannot
+// be a map key (see timedKey).
+type timedNameKey struct{ name string }
+
+// timedKey is the key of dev's unmanaged bookkeeping: the device itself (its
+// object identity for the built-in pointer devices, so two devices with the
+// same name stay apart), or, for a Controllable whose dynamic type is not
+// comparable (an external value type holding a slice or map, which cannot
+// be hashed), its name, as timed control keyed every device before CHG-001.
+func timedKey(dev Controllable) any {
+	if t := reflect.TypeOf(dev); t != nil && !t.Comparable() {
+		return timedNameKey{dev.Name()}
+	}
+	return dev
+}
+
 // deviceLock returns dev's ordering mutex.
 func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
+	key := timedKey(dev)
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	m, ok := tc.devMu[dev]
+	m, ok := tc.devMu[key]
 	if !ok {
 		m = &sync.Mutex{}
-		tc.devMu[dev] = m
+		tc.devMu[key] = m
 	}
 	return m
+}
+
+// timedAdmittedSetter is a device whose command can wait or read before it
+// reaches the driver setter (an analog-only DimmableLight: cmdMu, then the
+// level). Timed control on a device without an auto-off entry passes it an
+// admission check that the device runs immediately before the setter; an
+// error from admit is returned with no setter call.
+type timedAdmittedSetter interface {
+	setValueTimed(state bool, admit func() error) error
+}
+
+// admitOpen is the admission check of an unmanaged timed write: refused
+// with errTimedClosed once Close ran. It takes tc.mu only briefly.
+func (tc *timedController) admitOpen() error {
+	if tc.isClosed() {
+		return errTimedClosed
+	}
+	return nil
+}
+
+// dispatch writes state to an unmanaged device for timed control, with the
+// admission check pushed down to the device when it can wait or read before
+// its setter.
+func (tc *timedController) dispatch(dev Controllable, state bool) error {
+	if s, ok := dev.(timedAdmittedSetter); ok {
+		return s.setValueTimed(state, tc.admitOpen)
+	}
+	if err := tc.admitOpen(); err != nil {
+		return err
+	}
+	dev.SetValue(state)
+	return nil
 }
 
 // isClosed reports the closed flag.
@@ -183,13 +233,14 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	dm.Lock()
 	defer dm.Unlock()
 
+	key := timedKey(dev)
 	revertTo := !state
 	tc.mu.Lock()
 	if tc.closed {
 		tc.mu.Unlock()
 		return errTimedClosed
 	}
-	existing, replacing := tc.pending[dev]
+	existing, replacing := tc.pending[key]
 	if replacing {
 		revertTo = existing.revertTo // preserve the original prior state
 	}
@@ -203,11 +254,9 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 			}
 		}
 	}
-	if tc.isClosed() {
-		return errTimedClosed
+	if err := tc.dispatch(dev, state); err != nil {
+		return err
 	}
-
-	dev.SetValue(state)
 
 	if hook := tc.testHookBeforeRegister; hook != nil {
 		hook()
@@ -219,13 +268,13 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 		tc.logger.Debug("timed control: closed, no revert registered", "device", name)
 		return nil
 	}
-	if p, ok := tc.pending[dev]; ok {
+	if p, ok := tc.pending[key]; ok {
 		p.cancel()
 	}
 	tc.token++
 	token := tc.token
 	cancel := tc.afterFunc(d, func() { tc.fireDeviceRevert(dev, token) })
-	tc.pending[dev] = &pendingRevert{cancel: cancel, revertTo: revertTo, token: token, dev: dev}
+	tc.pending[key] = &pendingRevert{cancel: cancel, revertTo: revertTo, token: token, dev: dev}
 	tc.mu.Unlock()
 
 	tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
@@ -237,26 +286,25 @@ func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
 	dm.Lock()
 	defer dm.Unlock()
 
+	key := timedKey(dev)
 	tc.mu.Lock()
-	p, ok := tc.pending[dev]
+	p, ok := tc.pending[key]
 	if !ok || p.token != token {
 		tc.mu.Unlock()
 		return
 	}
-	delete(tc.pending, dev)
+	delete(tc.pending, key)
 	tc.mu.Unlock()
 
 	if hook := tc.testHookBeforeRevertDispatch; hook != nil {
 		hook()
 	}
 	// A revert that consumed its token and has not dispatched yet respects
-	// closure as well.
-	if tc.isClosed() {
-		tc.logger.Debug("timed control: closed, revert not dispatched", "device", dev.Name())
-		return
-	}
+	// closure as well, up to the device's setter (dispatch).
 	tc.logger.Debug("timed control reverting", "device", dev.Name(), "revertTo", p.revertTo)
-	dev.SetValue(p.revertTo)
+	if err := tc.dispatch(dev, p.revertTo); err != nil {
+		tc.logger.Debug("timed control: closed, revert not dispatched", "device", dev.Name())
+	}
 }
 
 // Close cancels all pending reverts without firing them; nothing is
@@ -264,9 +312,9 @@ func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
 func (tc *timedController) Close() {
 	tc.mu.Lock()
 	tc.closed = true
-	for dev, p := range tc.pending {
+	for key, p := range tc.pending {
 		p.cancel()
-		delete(tc.pending, dev)
+		delete(tc.pending, key)
 	}
 	ac := tc.autoOff
 	tc.mu.Unlock()

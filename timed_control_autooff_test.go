@@ -2,6 +2,7 @@ package swkit
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -543,4 +544,95 @@ func TestAutoOffAC8_StaleRevertTokenWritesNothing(t *testing.T) {
 			t.Fatalf("writes = %q, want %q", got, want)
 		}
 	})
+}
+
+// CHG-001 full review finding 4: timed control on an analog-only dimmer
+// without an auto-off entry. The device reads its level (under cmdMu) before
+// it writes; a request held in that read while the timed controller closes
+// makes no setter call when the read returns, for a replacement request
+// (which inherits the revert target, so it makes no prior-state read of its
+// own) and for a revert.
+func TestAutoOffFullReview4_UnmanagedAnalogTimedHeldInRead(t *testing.T) {
+	for _, revert := range []bool{false, true} {
+		name := "replacement request"
+		if revert {
+			name = "revert"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newAORig(t)
+			r.setup(&SwKit{DimmableLights: []DimmableLightConfig{
+				{Name: "A", AnalogOutName: "fake|a_out|1"},
+			}}, true)
+			dl := r.device("A").(*DimmableLight)
+			out := r.fd.Analog("1")
+			tc := r.sw.timed
+			if err := tc.SetValueFor(dl, true, 10*sec); err != nil {
+				t.Fatal(err)
+			}
+			writes := out.Calls()
+
+			gate := out.BlockNextRead()
+			defer gate.Release()
+			res := make(chan error, 1)
+			if revert {
+				go func() { r.clk.Advance(10 * sec); res <- nil }()
+			} else {
+				go func() { res <- tc.SetValueFor(dl, false, 10*sec) }()
+			}
+			recv(t, "level read", gate.Entered())
+			tc.Close()
+			gate.Release()
+			err := recv(t, "request", res)
+			if !revert && !errors.Is(err, errTimedClosed) {
+				t.Errorf("SetValueFor = %v, want errTimedClosed", err)
+			}
+			if n := out.Calls() - writes; n != 0 {
+				t.Fatalf("%d setter calls after Close (history %q)", n, r.ahist("1"))
+			}
+			tc.mu.Lock()
+			n := len(tc.pending)
+			tc.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("%d reverts registered after Close", n)
+			}
+		})
+	}
+}
+
+// sliceControllable is an external, value-type Controllable backed by a
+// slice: valid for the interface, but not hashable as a map key.
+type sliceControllable struct {
+	name string
+	log  *[]bool
+	tags []string
+}
+
+func (s sliceControllable) SetValue(v bool) { *s.log = append(*s.log, v) }
+func (s sliceControllable) Toggle()         {}
+func (s sliceControllable) Name() string    { return s.name }
+
+// CHG-001 full review finding 8: the public SetDeviceValueFor accepts an
+// uncomparable custom Controllable again (keyed by name, as before CHG-001):
+// no panic, the write and the revert happen, and a replacement keeps the
+// original revert target.
+func TestAutoOffFullReview8_UncomparableControllable(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			r := newAORig(t)
+			r.setup(&SwKit{Lights: []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}}}, enabled)
+			var writes []bool
+			dev := sliceControllable{name: "ext", log: &writes, tags: []string{"x"}}
+			if err := r.sw.SetDeviceValueFor(dev, true, 5*sec); err != nil {
+				t.Fatal(err)
+			}
+			r.clk.Advance(2 * sec)
+			if err := r.sw.SetDeviceValueFor(dev, true, 5*sec); err != nil {
+				t.Fatal(err)
+			}
+			r.clk.Advance(5 * sec)
+			if got, want := fmt.Sprint(writes), "[true true false]"; got != want {
+				t.Fatalf("writes = %s, want %s", got, want)
+			}
+		})
+	}
 }

@@ -483,6 +483,29 @@ type fakeIoDriver struct {
 	closed   bool
 	// now, when set, is the clock of every output created afterwards.
 	now func() time.Time
+	// aliases maps an io name to the canonical one it resolves to (as Wago
+	// resolves "01" and "1", or module:index and the global index, to one
+	// output); see Alias.
+	aliases map[string]string
+}
+
+// Alias makes io name alias resolve to the output of canonical (same object,
+// same String()), as a real driver resolving two spellings of one output.
+func (d *fakeIoDriver) Alias(alias, canonical string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.aliases == nil {
+		d.aliases = map[string]string{}
+	}
+	d.aliases[alias] = canonical
+}
+
+// canonicalLocked resolves an alias; callers hold d.mu.
+func (d *fakeIoDriver) canonicalLocked(id string) string {
+	if c, ok := d.aliases[id]; ok {
+		return c
+	}
+	return id
 }
 
 var _ drivers.IoDriver = (*fakeIoDriver)(nil)
@@ -552,6 +575,7 @@ func (d *fakeIoDriver) GetPushEventEmitter(id string) (drivers.PushEventEmitter,
 func (d *fakeIoDriver) Digital(id string) *fakeDigitalOutput {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	id = d.canonicalLocked(id)
 	o, ok := d.digital[id]
 	if !ok {
 		o = newFakeDigitalOutput(drivers.GetIoIdString(d.name, drivers.IoTypeDigitalOutput, id), false)
@@ -567,6 +591,7 @@ func (d *fakeIoDriver) Digital(id string) *fakeDigitalOutput {
 func (d *fakeIoDriver) Analog(id string) *fakeAnalogOutput {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	id = d.canonicalLocked(id)
 	o, ok := d.analog[id]
 	if !ok {
 		o = newFakeAnalogOutput(drivers.GetIoIdString(d.name, drivers.IoTypeAnalogOutput, id), 0, 100, 0)

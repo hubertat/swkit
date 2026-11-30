@@ -498,7 +498,9 @@ func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceSta
 		// command only once a later poll reports it, so reporting the
 		// device's pending (written, unconfirmed) level would confirm writes
 		// the hardware never applied.
-		if raw, err := dl.briOut.GetState(); err == nil {
+		// A managed analog-only light's raw read still confirms the entry's
+		// pending level and remembers the level to restore (rawAnalogLevel).
+		if raw, err := dl.rawAnalogLevel(); err == nil {
 			min, max := dl.briOut.GetMinMax()
 			brightness = convertIntRange(raw, min, max, 0, 100)
 			if dl.onOut == nil {

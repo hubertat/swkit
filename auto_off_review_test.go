@@ -284,6 +284,75 @@ func TestAutoOffReview3_ConfirmedLevelDoesNotSuppressOn(t *testing.T) {
 	}
 }
 
+// CHG-001 full review finding 3: the state provider's raw read of a managed
+// analog-only light confirms the entry's pending level (it reported the
+// level to API clients as confirmed), so an on after a wall switch-off
+// within 3 s is written with the remembered level. The observer is stopped,
+// so only the provider read can confirm.
+func TestAutoOffFullReview3_ProviderReadConfirmsPending(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{DimmableLights: []DimmableLightConfig{
+		{Name: "A", AnalogOutName: "fake|a_out|1", AutoOffSeconds: 10},
+	}}, true)
+	dl := r.device("A").(*DimmableLight)
+	out := r.fd.Analog("1")
+	stopObserver(t, r, out.Reads)
+	p := NewStateProvider(r.sw)
+
+	dl.SetBrightness(60)
+	ds := p.GetState().Devices[0]
+	if !ds.IsOn || ds.Brightness != 60 {
+		t.Fatalf("provider state = on %v brightness %d, want on at 60", ds.IsOn, ds.Brightness)
+	}
+	out.SetHardware(0) // wall switch off
+	r.clk.Advance(sec)
+	dl.SetValue(true)
+	if got, want := r.ahist("1"), "60@0s 60@1s"; got != want {
+		t.Fatalf("history = %q, want %q (the on must be written)", got, want)
+	}
+	r.wantDeadline("A", 11*sec)
+
+	// A level set at the dimmer itself and seen only by a provider poll is
+	// remembered as the level to restore.
+	r.clk.Advance(5 * sec)
+	out.SetHardware(80)
+	if ds := p.GetState().Devices[0]; ds.Brightness != 80 {
+		t.Fatalf("provider brightness = %d, want 80", ds.Brightness)
+	}
+	out.SetHardware(0)
+	r.clk.Advance(sec)
+	dl.SetValue(true)
+	if got, want := r.ahist("1"), "60@0s 60@1s 80@7s"; got != want {
+		t.Fatalf("history = %q, want %q (restore the level the poll saw)", got, want)
+	}
+}
+
+// The provider still reports the raw level: with genuine driver lag the
+// written level is not reported (not confirmed) to API clients, and the
+// pending level is kept, so an on within 3 s writes nothing.
+func TestAutoOffFullReview3_ProviderReadKeepsLagUnconfirmed(t *testing.T) {
+	r := newAORig(t)
+	r.fd.Analog("1").SetLag(time.Minute)
+	r.setup(&SwKit{DimmableLights: []DimmableLightConfig{
+		{Name: "A", AnalogOutName: "fake|a_out|1", AutoOffSeconds: 10},
+	}}, true)
+	dl := r.device("A").(*DimmableLight)
+	out := r.fd.Analog("1")
+	stopObserver(t, r, out.Reads)
+	p := NewStateProvider(r.sw)
+
+	dl.SetBrightness(60)
+	ds := p.GetState().Devices[0]
+	if ds.IsOn || ds.Brightness != 0 {
+		t.Fatalf("provider state = on %v brightness %d, want the raw off reading", ds.IsOn, ds.Brightness)
+	}
+	r.clk.Advance(sec)
+	dl.SetValue(true) // still pending: no-op on
+	if got, want := r.ahist("1"), "60@0s"; got != want {
+		t.Fatalf("history = %q, want %q", got, want)
+	}
+}
+
 // Separate pending records let another member's off leave a stale optimistic
 // level on this device: with the entry's pending level, a reading through
 // either member after B's off reports off.
@@ -637,6 +706,75 @@ func TestAutoOffReview8_MixedRoleSkipsStartupSetpoint(t *testing.T) {
 			t.Fatalf("mixed-role warning logged %d times:\n%s", n, r.log.String())
 		}
 	})
+}
+
+// CHG-001 full review finding 5: mixed roles are classified by the resolved
+// output, not the config spelling. The analog-only load is on "1", the
+// brightness-role dimmer names the same output as "01" (a driver alias, as
+// Wago resolves both to one output). With a later button that fails to
+// resolve, Setup fails after the devices were constructed: nothing was
+// written to the shared output, and the warning names the resolved output.
+// Aliased power outputs share one entry.
+func TestAutoOffFullReview5_MixedRoleByResolvedOutput(t *testing.T) {
+	t.Run("aliased analog output, failing setup", func(t *testing.T) {
+		r := newAORig(t)
+		r.fd.Alias("01", "1")
+		err := r.trySetup(&SwKit{
+			DimmableLights: []DimmableLightConfig{
+				{Name: "Strip", AnalogOutName: "fake|a_out|1", AutoOffSeconds: 30},
+				{Name: "Desk", DigitalOutName: "fake|d_out|2", AnalogOutName: "fake|a_out|01", DefaultSetpoint: 80},
+			},
+			Buttons: []ButtonConfig{{Name: "B", EventInputName: "fake|push_event|1", ControlDevices: []string{"single_press:on:Missing"}}},
+		}, true)
+		if err == nil {
+			t.Fatal("Setup succeeded")
+		}
+		if n := r.fd.Analog("1").Calls(); n != 0 {
+			t.Fatalf("startup setpoint written %d times to the shared output (history %q)", n, r.ahist("1"))
+		}
+		if !strings.Contains(r.log.String(), "fake|a_out|1 is brightness for Desk and power for Strip") ||
+			!strings.Contains(r.log.String(), "DefaultSetpoint is not written at startup") {
+			t.Fatalf("warning missing:\n%s", r.log.String())
+		}
+		if n := strings.Count(r.log.String(), "is brightness for Desk"); n != 1 {
+			t.Fatalf("mixed-role warning logged %d times", n)
+		}
+	})
+	t.Run("aliased power output: one shared entry", func(t *testing.T) {
+		r := newAORig(t)
+		r.fd.Alias("05", "5")
+		r.setup(&SwKit{
+			Lights:  []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|5", AutoOffSeconds: 30}},
+			Outlets: []OutletConfig{{Name: "O", DigitalOutName: "fake|d_out|05", AutoOffSeconds: 10}},
+		}, true)
+		r.device("O").SetValue(true)
+		r.wantDeadline("L", 10*sec)
+		r.wantDeadline("O", 10*sec)
+		if !strings.Contains(r.log.String(), "output fake|d_out|5 is shared by L, O") {
+			t.Fatalf("shared-output warning missing:\n%s", r.log.String())
+		}
+	})
+}
+
+// The Shelly power alias of an analog output carries that output's own
+// device id spelling; the driver matches ids case-insensitively, so the
+// digital output of the same Light component may report a differently cased
+// String(). The alias warning still names both.
+func TestAutoOffFullReview5_PowerAliasCaseInsensitive(t *testing.T) {
+	h := newAOHarness(t, true)
+	d := h.digital("Lamp switch", "shelly|d_out|Dimmer-1:light:0", false)
+	a := h.analog("Lamp dimmer", "shelly|a_out|dimmer-1:light:0", 0)
+	as := aspec(a, 30*sec)
+	as.PowerAlias = "shelly|d_out|dimmer-1:light:0"
+	var got []string
+	for _, w := range h.setEntries(dspec(d, 0), as) {
+		if strings.Contains(w, "same power channel") {
+			got = append(got, w)
+		}
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "Lamp switch") || !strings.Contains(got[0], "Lamp dimmer") {
+		t.Fatalf("warnings = %q, want one naming both devices", got)
+	}
 }
 
 // ---- finding 9: the exported button constructor subscribes ----

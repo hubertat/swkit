@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/charmbracelet/log"
 	"github.com/hubertat/swkit/logging"
@@ -22,6 +23,30 @@ type MockOutput struct {
 	id               string
 	writeTo          io.Writer
 	writeStateChange bool
+
+	// Optional readback lag (SetReadLag): for lag after a Set, GetState
+	// still reports the state from before it, like a driver that reports
+	// a write late (Wago until its next poll).
+	lag      time.Duration
+	reported bool // the state GetState reports during the lag
+	setAt    time.Time
+}
+
+// SetReadLag makes GetState report the previous state for lag after each
+// Set (0, the default, reports the new state at once). For tests and
+// simulations of drivers that report a write late.
+func (mo *MockOutput) SetReadLag(lag time.Duration) {
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
+	mo.lag = lag
+}
+
+// reportedLocked is the state GetState reports; callers hold mu.
+func (mo *MockOutput) reportedLocked() bool {
+	if mo.lag > 0 && time.Since(mo.setAt) < mo.lag {
+		return mo.reported
+	}
+	return mo.state
 }
 
 // NewMockOutput creates a MockOutput with the given id (for tests).
@@ -32,7 +57,7 @@ func NewMockOutput(id string) *MockOutput {
 func (mo *MockOutput) GetState() (bool, error) {
 	mo.mu.Lock()
 	defer mo.mu.Unlock()
-	return mo.state, nil
+	return mo.reportedLocked(), nil
 }
 
 func (mo *MockOutput) Set(state bool) error {
@@ -41,6 +66,8 @@ func (mo *MockOutput) Set(state bool) error {
 	if mo.writeStateChange && state != mo.state {
 		fmt.Fprintf(mo.writeTo, "[pin %s] state changed to %v\n", mo.id, mo.state)
 	}
+	mo.reported = mo.reportedLocked()
+	mo.setAt = time.Now()
 	mo.state = state
 	return nil
 }

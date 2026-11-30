@@ -512,11 +512,27 @@ func (dl *DimmableLight) SetValue(state bool) {
 
 // setValue: see Light.setValue.
 func (dl *DimmableLight) setValue(state bool) error {
+	return dl.setValueAdmitted(state, nil)
+}
+
+// setValueAdmitted is setValue with an admission check for timed control on
+// a device without an auto-off entry (timedAdmittedSetter). An analog-only
+// command reads the level under cmdMu before it writes, so a timed
+// controller closed during that wait or read must still be able to refuse
+// the write: admit runs after cmdMu is held and the level is read,
+// immediately before the setter, and its error is returned with no setter
+// call. admit is nil for ordinary commands.
+func (dl *DimmableLight) setValueAdmitted(state bool, admit func() error) error {
 	dl.logger.Debug("setting dimmable light value", "dimmableLight", dl.name, "state", state)
 	if handled, err := dl.autoOff.setPower(dl, state); handled {
 		return autoOffCommandResult(dl.logger, dl.name, err)
 	}
 	if dl.onOut != nil {
+		if admit != nil {
+			if err := admit(); err != nil {
+				return err
+			}
+		}
 		if err := dl.onOut.Set(state); err != nil {
 			dl.logger.Error("failed to set dimmable light on state", "dimmableLight", dl.name, "err", err)
 		}
@@ -525,8 +541,18 @@ func (dl *DimmableLight) setValue(state bool) error {
 	dl.cmdMu.Lock()
 	defer dl.cmdMu.Unlock()
 	current, err := dl.readLevel(true)
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
+	}
 	dl.setAnalogOnlyLocked(state, current, err)
 	return nil
+}
+
+// setValueTimed: see timedAdmittedSetter.
+func (dl *DimmableLight) setValueTimed(state bool, admit func() error) error {
+	return dl.setValueAdmitted(state, admit)
 }
 
 // setAnalogOnlyLocked switches an analog-only light given its current level
@@ -611,6 +637,20 @@ func (dl *DimmableLight) rawPowerState() (bool, error) {
 		return false, err
 	}
 	return dl.isOnLevel(native), nil
+}
+
+// rawAnalogLevel is the driver's raw native level for a reader that reports
+// it as is (the state provider). On an analog-only auto-off member the read
+// goes through the controller, so a reading matching the entry's pending
+// level confirms it and a positive level is remembered to restore
+// (readEntryRawLevel); the returned value is the raw reading either way.
+func (dl *DimmableLight) rawAnalogLevel() (int, error) {
+	if dl.onOut == nil {
+		if e := dl.autoOff.managed(dl); e != nil {
+			return dl.autoOff.readEntryRawLevel(e, dl)
+		}
+	}
+	return dl.briOut.GetState()
 }
 
 // rawLevel is the driver's raw native level, without the pending-level logic.

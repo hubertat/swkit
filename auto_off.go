@@ -243,6 +243,9 @@ type autoOffController struct {
 	// testHookAfterRead, when set, runs in observe after the driver read
 	// returned and before its result is applied.
 	testHookAfterRead func(e *autoOffEntry)
+	// testHookAfterWrite, when set, runs in powerWriteLocked after the
+	// driver setter returned and before its result is published.
+	testHookAfterWrite func(e *autoOffEntry)
 }
 
 func newAutoOffController(logger *log.Logger, enabled bool) *autoOffController {
@@ -332,13 +335,15 @@ func (c *autoOffController) setEntries(specs []autoOffMemberSpec) (warnings []st
 		}
 	}
 	// One power channel reachable through a digital and an analog output
-	// (Q11): different outputs are not recognised as one load.
+	// (Q11): different outputs are not recognised as one load. The alias is
+	// built from the analog output's own device id spelling, which a driver
+	// matches case-insensitively (Shelly), so it is compared the same way.
 	for _, a := range specs {
 		if !a.AnalogOnly || a.PowerAlias == "" {
 			continue
 		}
 		for _, d := range specs {
-			if d.AnalogOnly || d.PowerOutput != a.PowerAlias {
+			if d.AnalogOnly || !strings.EqualFold(d.PowerOutput, a.PowerAlias) {
 				continue
 			}
 			if managedOut[a.PowerOutput] == nil && managedOut[d.PowerOutput] == nil {
@@ -553,8 +558,14 @@ func (c *autoOffController) powerWriteLocked(e *autoOffEntry, kind autoOffWriteK
 	c.inflight++
 	c.mu.Unlock()
 
-	// 2. The driver write, outside the controller mutex.
+	// 2. The driver write, outside the controller mutex. Until step 3
+	// publishes the result, e.writing stays set, so a reading taken or
+	// applied after the setter returned and before the result is published
+	// is discarded (AC5).
 	err := write()
+	if hook := c.testHookAfterWrite; hook != nil {
+		hook(e)
+	}
 
 	// 3. Result, published together with the timer change.
 	c.mu.Lock()
@@ -676,6 +687,27 @@ func (c *autoOffController) readEntryLevel(e *autoOffEntry, lm autoOffLevelMembe
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.resolveLevelLocked(e, raw, !writing && !e.writing && e.writeSeq == seq), nil
+}
+
+// readEntryRawLevel is readEntryLevel for a caller that reports the driver's
+// raw level (the state provider: API clients confirm a command only once a
+// poll reports it). The reading still does the bookkeeping every read of a
+// managed analog output does, under the same freshness guard: a fresh
+// reading matching the pending level confirms it for every member, and a
+// fresh positive level is remembered as the level to restore. The raw value
+// is returned unchanged.
+func (c *autoOffController) readEntryRawLevel(e *autoOffEntry, lm autoOffLevelMember) (int, error) {
+	c.mu.Lock()
+	seq, writing := e.writeSeq, e.writing
+	c.mu.Unlock()
+	raw, err := lm.rawLevel()
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resolveLevelLocked(e, raw, !writing && !e.writing && e.writeSeq == seq)
+	return raw, nil
 }
 
 // resolveLevelLocked applies e's pending level to a raw reading. fresh means

@@ -364,20 +364,6 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 			TrustWindow: autoOffTrustWindowFor(drv),
 		}
 	}
-	// Mixed-role analog outputs (Q11), found from the config before any
-	// device is constructed: warned about here, and with auto-off enabled the
-	// brightness-role device does not write its DefaultSetpoint at startup
-	// (on a Shelly output the level then also switches the load on).
-	mixedRole := sw.mixedRoleAnalogOutputs()
-	for i, powerNames := range mixedRole {
-		dl := sw.DimmableLights[i]
-		msg := fmt.Sprintf("auto-off: analog output %s is brightness for %s and power for %s; not supported with auto-off, brightness writes through %s are seen only by reading",
-			dl.AnalogOutName, dl.Name, strings.Join(powerNames, ", "), dl.Name)
-		if sw.autoOffEnabled && dl.DefaultSetpoint > 0 {
-			msg += "; its DefaultSetpoint is not written at startup"
-		}
-		logger.Warn(msg)
-	}
 	sw.ioDrivers = make(map[string]drivers.IoDriver)
 	ioSlice := map[string][]string{}
 
@@ -436,6 +422,30 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 		if err != nil {
 			return errors.Join(err, fmt.Errorf("failed to setup %s driver", driver.String()))
 		}
+	}
+
+	// Dimmable light outputs are resolved in a first pass that constructs
+	// nothing (so writes nothing), and mixed-role analog outputs (Q11) are
+	// classified by the resolved output's identity (String()), not by the
+	// config spelling: a driver can resolve different spellings to one
+	// output (Wago: "1" and "01", or a global index and module:index).
+	// They are warned about here, before any device is constructed, and with
+	// auto-off enabled the brightness-role device does not write its
+	// DefaultSetpoint at startup (on a Shelly output the level then also
+	// switches the load on).
+	dimOuts, err := sw.resolveDimmableOutputs()
+	if err != nil {
+		return err
+	}
+	mixedRole := mixedRoleAnalogOutputs(sw.DimmableLights, dimOuts)
+	for i, powerNames := range mixedRole {
+		dl := sw.DimmableLights[i]
+		msg := fmt.Sprintf("auto-off: analog output %s is brightness for %s and power for %s; not supported with auto-off, brightness writes through %s are seen only by reading",
+			dimOuts[i].aOut.String(), dl.Name, strings.Join(powerNames, ", "), dl.Name)
+		if sw.autoOffEnabled && dl.DefaultSetpoint > 0 {
+			msg += "; its DefaultSetpoint is not written at startup"
+		}
+		logger.Warn(msg)
 	}
 
 	for _, light := range sw.Lights {
@@ -503,29 +513,8 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 	for dimIndex, dimLight := range sw.DimmableLights {
 		// The digital output is optional: without one the analog output
 		// also switches the light on/off (see DimmableLight).
-		var dOut drivers.DigitalOutput
-		var dDriver drivers.IoDriver
-		if dimLight.DigitalOutName != "" {
-			ioName, driver, err := sw.getDriverAndNameForIo(dimLight.DigitalOutName, drivers.IoTypeDigitalOutput)
-			if err != nil {
-				return errors.Join(err, fmt.Errorf("failed to get driver and name for io %s", dimLight.DigitalOutName))
-			}
-			dDriver = driver
-
-			dOut, err = driver.GetDigitalOutput(ioName)
-			if err != nil {
-				return errors.Join(err, fmt.Errorf("failed to get digital output for dimmable light %s", dimLight.Name))
-			}
-		}
-
-		ioName, driver, err := sw.getDriverAndNameForIo(dimLight.AnalogOutName, drivers.IoTypeAnalogOutput)
-		if err != nil {
-			return errors.Join(err, fmt.Errorf("failed to get driver and name for io %s", dimLight.AnalogOutName))
-		}
-		aOut, err := driver.GetAnalogOutput(ioName)
-		if err != nil {
-			return errors.Join(err, fmt.Errorf("failed to get analog output for dimmable light %s", dimLight.Name))
-		}
+		res := dimOuts[dimIndex]
+		dOut, dDriver, aOut, driver := res.dOut, res.dDriver, res.aOut, res.aDriver
 
 		_, mixed := mixedRole[dimIndex]
 		dl := newDimmableLight(dimLight, dOut, aOut, logger, mixed && sw.autoOffEnabled)
@@ -624,20 +613,60 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 	return nil
 }
 
-// mixedRoleAnalogOutputs finds, from the config alone, every dimmable light
-// with a digital power output whose analog (brightness) output is the power
-// output of an analog-only dimmable light with a period (Q11). It maps the
-// brightness-role light's index in DimmableLights to the names of those
-// analog-only lights. Io ids are compared case-insensitively, as the drivers
-// resolve them.
-func (sw *SwKit) mixedRoleAnalogOutputs() map[int][]string {
+// dimmableOutputs are a dimmable light's resolved outputs (dOut and dDriver
+// nil without a digital output).
+type dimmableOutputs struct {
+	dOut    drivers.DigitalOutput
+	dDriver drivers.IoDriver
+	aOut    drivers.AnalogOutput
+	aDriver drivers.IoDriver
+}
+
+// resolveDimmableOutputs resolves every dimmable light's outputs from the
+// set-up drivers, in DimmableLights order, without constructing a device.
+func (sw *SwKit) resolveDimmableOutputs() ([]dimmableOutputs, error) {
+	out := make([]dimmableOutputs, 0, len(sw.DimmableLights))
+	for _, dimLight := range sw.DimmableLights {
+		var res dimmableOutputs
+		if dimLight.DigitalOutName != "" {
+			ioName, driver, err := sw.getDriverAndNameForIo(dimLight.DigitalOutName, drivers.IoTypeDigitalOutput)
+			if err != nil {
+				return nil, errors.Join(err, fmt.Errorf("failed to get driver and name for io %s", dimLight.DigitalOutName))
+			}
+			res.dDriver = driver
+			res.dOut, err = driver.GetDigitalOutput(ioName)
+			if err != nil {
+				return nil, errors.Join(err, fmt.Errorf("failed to get digital output for dimmable light %s", dimLight.Name))
+			}
+		}
+		ioName, driver, err := sw.getDriverAndNameForIo(dimLight.AnalogOutName, drivers.IoTypeAnalogOutput)
+		if err != nil {
+			return nil, errors.Join(err, fmt.Errorf("failed to get driver and name for io %s", dimLight.AnalogOutName))
+		}
+		res.aDriver = driver
+		res.aOut, err = driver.GetAnalogOutput(ioName)
+		if err != nil {
+			return nil, errors.Join(err, fmt.Errorf("failed to get analog output for dimmable light %s", dimLight.Name))
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+// mixedRoleAnalogOutputs finds every dimmable light with a digital power
+// output whose analog (brightness) output is the power output of an
+// analog-only dimmable light with a period (Q11), comparing the resolved
+// outputs' String(), the identity auto-off groups outputs by. It maps the
+// brightness-role light's index in configs to the names of those
+// analog-only lights. outs are configs' resolved outputs, in order.
+func mixedRoleAnalogOutputs(configs []DimmableLightConfig, outs []dimmableOutputs) map[int][]string {
 	out := map[int][]string{}
-	for i, b := range sw.DimmableLights {
+	for i, b := range configs {
 		if b.DigitalOutName == "" {
 			continue
 		}
-		for _, p := range sw.DimmableLights {
-			if p.DigitalOutName == "" && p.AutoOffSeconds > 0 && strings.EqualFold(p.AnalogOutName, b.AnalogOutName) {
+		for j, p := range configs {
+			if p.DigitalOutName == "" && p.AutoOffSeconds > 0 && outs[j].aOut.String() == outs[i].aOut.String() {
 				out[i] = append(out[i], p.Name)
 			}
 		}

@@ -1580,3 +1580,72 @@ func TestAutoOffCloseStopsReaders(t *testing.T) {
 		t.Fatalf("%d reads after Close", n-reads)
 	}
 }
+
+// AC5: a reading cannot be applied between a write finishing and its result
+// being published. A command's setter has returned (rejected, so the result
+// changes nothing) and is held before publication while the device reads
+// off: the observer pass during that interval is discarded, and the running
+// deadline stands after the result is published.
+func TestAutoOffAC5_ReadingBetweenSetterAndResultDiscarded(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", true)
+	h.setEntries(dspec(m, 10*sec))
+	h.observe(m)             // deadline 10, no trust window
+	m.out.SetHardware(false) // switched off at the wall
+	m.out.SetWriteError(errors.New("rejected"))
+
+	held := make(chan struct{})
+	proceed := make(chan struct{})
+	h.c.testHookAfterWrite = func(*autoOffEntry) {
+		close(held)
+		<-proceed
+	}
+	cmd := make(chan error, 1)
+	go func() { _, err := h.c.setPower(m, true); cmd <- err }()
+	recv(t, "setter returned", held)
+	h.observe(m) // reads off during the interval
+	h.wantDeadline(m, 10*sec)
+	close(proceed)
+	if err := recv(t, "command", cmd); err == nil {
+		t.Fatal("command not rejected")
+	}
+	h.wantDeadline(m, 10*sec)
+	h.c.testHookAfterWrite = nil
+	h.observe(m) // the next pass applies the off reading
+	h.wantDeadline(m, -1)
+}
+
+// AC5, the same interval for a reading whose read started before the write
+// was admitted and returns after the setter returned, before publication:
+// discarded (writeSeq changed), so the deadline stands.
+func TestAutoOffAC5_ReadSpanningSetterReturnDiscarded(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", true)
+	h.setEntries(dspec(m, 10*sec))
+	h.observe(m) // deadline 10
+	m.out.SetHardware(false)
+	m.out.SetWriteError(errors.New("rejected"))
+
+	rg := m.out.BlockNextRead()
+	done := make(chan struct{})
+	go func() { h.observe(m); close(done) }()
+	recv(t, "read", rg.Entered()) // sampled "off"
+
+	held := make(chan struct{})
+	proceed := make(chan struct{})
+	h.c.testHookAfterWrite = func(*autoOffEntry) {
+		close(held)
+		<-proceed
+	}
+	cmd := make(chan error, 1)
+	go func() { _, err := h.c.setPower(m, true); cmd <- err }()
+	recv(t, "setter returned", held)
+	rg.Release()
+	recv(t, "observe", done) // applied (or not) inside the interval
+	h.wantDeadline(m, 10*sec)
+	close(proceed)
+	if err := recv(t, "command", cmd); err == nil {
+		t.Fatal("command not rejected")
+	}
+	h.wantDeadline(m, 10*sec)
+}
