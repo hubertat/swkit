@@ -995,7 +995,7 @@ function renderSheet(fresh) {
         parts.push(h('div', null,
             h('div', { class: 'sheet-label' }, 'Scene'),
             h('dl', { class: 'kv', style: 'margin-bottom:10px' },
-                h('dt', null, 'Active'), h('dd', null, dev.scene_state || '—'),
+                h('dt', null, 'Active'), h('dd', null, dev.scene_state || 'State ' + ((dev.scene_index || 0) + 1)), // app.SceneStateLabel
                 h('dt', null, 'Position'), h('dd', null, ((dev.scene_index || 0) + 1) + ' of ' + (dev.scene_count || '?')),
                 nextTap ? [h('dt', null, 'Next tap'), h('dd', null, nextTap)] : null,
                 h('dt', { 'data-sched-label': '', hidden: !sched }, 'Scheduled'), h('dd', { 'data-sched-value': '', hidden: !sched }, sched)),

@@ -227,4 +227,12 @@ func TestDashboardSceneScheduleUnnamedState(t *testing.T) {
 	if detail := m.renderDeviceDetail(); !strings.Contains(detail, "State 2 "+at) {
 		t.Errorf("detail without the unnamed state's next change:\n%s", detail)
 	}
+	// An unnamed first state is "State 1" (review 2, finding 7: the same
+	// rule as the control page and the Scene Studio).
+	d.SceneStateNames = []string{"", ""}
+	d.SceneNextScheduleIndex = 0
+	m.state = app.AppState{Timestamp: now, Devices: []app.DeviceState{d}}
+	if list := m.renderDeviceList(10); !strings.Contains(list, "→ State 1 "+at) {
+		t.Errorf("scene row without the unnamed first state's next change:\n%s", list)
+	}
 }

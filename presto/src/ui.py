@@ -1057,7 +1057,7 @@ class UI:
             count = d.get("scene_count") or 2
             idx = d.get("scene_index") or 0
             g.text("Active state", 20, y + 16, 16, DIM)
-            g.text(d.get("scene_state") or "—", 20, y + 50, 26, TEXT, 0, W - 40)
+            g.text(d.get("scene_state") or "State %d" % (idx + 1), 20, y + 50, 26, TEXT, 0, W - 40)
             y += 66
             dw = min(60, (W - 40 - (count - 1) * 8) // count)
             for i in range(count):

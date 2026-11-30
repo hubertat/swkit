@@ -1242,7 +1242,9 @@
     }
 
     function formatSceneFact(stateIndex, stateNames) {
-        if (stateIndex > 0 && stateNames && stateNames[stateIndex]) return stateNames[stateIndex];
+        // An unnamed state is "State <n>", n its 1-based position
+        // (app.SceneStateLabel).
+        if (stateIndex > 0) return (stateNames && stateNames[stateIndex]) || 'State ' + (stateIndex + 1);
         return 'off';
     }
 

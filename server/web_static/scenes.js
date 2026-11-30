@@ -666,7 +666,7 @@
     function addState(s) {
         const taken = new Set(s.states.map(st => st.name));
         const moments = s.devices.map(d => powerMoment(d, 'on'));
-        const st = { id: uid(), name: uniqueName('State ' + s.states.length, taken), moments: moments, raw: [], schedules: [] };
+        const st = { id: uid(), name: uniqueName('State ' + (s.states.length + 1), taken), moments: moments, raw: [], schedules: [] };
         s.states.push(st);
         S.sel.state = st.id;
         S.sel.device = null;
@@ -867,7 +867,7 @@
         if (d.state_error) return { now: 'unknown', text: 'Unknown', level: null };
         if (d.type === 'scene') {
             const idx = d.scene_state_index || 0;
-            const stName = (d.scene_state_names || [])[idx] || (idx ? 'State ' + idx : 'Off');
+            const stName = stateLabel((d.scene_state_names || [])[idx], idx);
             return { now: idx ? 'on' : 'off', text: stName, level: null };
         }
         const level = d.is_on && d.type === 'dimmable_light' && d.brightness ? d.brightness : null;
@@ -897,7 +897,7 @@
             if (!sc) return;
             const idx = activeStateIndex(sc);
             const st = idx === null || sceneDirty(sc) ? null : sc.states[idx];
-            el.textContent = st ? st.name : '';
+            el.textContent = st ? stateLabel(st.name, idx) : '';
             el.hidden = !st;
         });
         all('[data-live-state]').forEach(function (el) {
@@ -1114,7 +1114,7 @@
 
     function renderTimeout(sc) {
         const v = sc.toggleTimeout;
-        const offName = sc.states[0] ? sc.states[0].name : 'Off';
+        const offName = sc.states[0] ? stateLabel(sc.states[0].name, 0) : 'Off';
         const isCustom = customTimeoutFor === sc.id || TIMEOUT_PRESETS_S.indexOf(v) < 0;
         const set = function (sec) {
             customTimeoutFor = null;
@@ -1818,7 +1818,7 @@
 
     function openAddDevicesDialog(sc) {
         const targets = targetsFor(sc).filter(t => sc.devices.indexOf(t.name) < 0);
-        const off = sc.states[0] ? sc.states[0].name : 'Off';
+        const off = sc.states[0] ? stateLabel(sc.states[0].name, 0) : 'Off';
         openDialog('Add devices to “' + sc.name + '”', function (close) {
             const add = h('button', { class: 'ss-btn primary', disabled: true }, 'Add');
             const picker = devicePicker(targets, function () {
@@ -1867,6 +1867,12 @@
     const NOT_COPIED_MSG = 'Scheduled times are not copied: the copy would switch at the same times. Add its own under Schedule.';
 
     function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    // stateLabel is how a scene state is named on screen: its name, or for
+    // an unnamed state "State <n>" with n its 1-based position, the one rule
+    // every surface uses (app.SceneStateLabel: API, TUI, agent tools; the
+    // control page).
+    function stateLabel(name, index) { return name || 'State ' + (index + 1); }
 
     function serializeEntry(e) {
         const out = { At: e.At };
@@ -2264,8 +2270,8 @@
         box.appendChild(h('div', { class: 'ss-sec-head' },
             h('h3', null, 'Schedule'),
             h('span', { class: 'ss-muted' }, list.length
-                ? 'The scene switches to “' + (st.name || 'this state') + '” on its own at these times.'
-                : 'Switch the scene to “' + (st.name || 'this state') + '” on its own at set times.')));
+                ? 'The scene switches to “' + stateLabel(st.name, sc.states.indexOf(st)) + '” on its own at these times.'
+                : 'Switch the scene to “' + stateLabel(st.name, sc.states.indexOf(st)) + '” on its own at set times.')));
         box.appendChild(h('div', { class: 'ss-hint warn', 'data-live-sched-status': '1', hidden: true }));
         if (list.length) {
             const ul = h('ul', { class: 'ss-sched-list' });
@@ -2280,7 +2286,7 @@
                         icon(parseAt(e.At) && parseAt(e.At).kind !== 'clock' ? 'dimmable_light' : 'clock', 'sm'),
                         h('span', { class: 'ss-sched-text' },
                             h('span', { class: 'ss-sched-what' }, describeAt(e.At), h('span', { class: 'ss-sched-days' }, ' · ' + describeDays(e)),
-                                e.OnlyFromOff ? h('span', { class: 'ss-pill only' }, 'only from ' + (sc.states[0] ? sc.states[0].name : 'Off')) : null),
+                                e.OnlyFromOff ? h('span', { class: 'ss-pill only' }, 'only from ' + (sc.states[0] ? stateLabel(sc.states[0].name, 0) : 'Off')) : null),
                             fc)),
                     h('button', {
                         class: 'ss-icon-btn sm danger', 'aria-label': 'Delete scheduled time ' + describeEntry(e), title: 'Delete',
@@ -2421,8 +2427,8 @@
         const list = st.schedules || (st.schedules = []);
         const orig = idx >= 0 ? list[idx] : null;
         const d = draft || draftFromEntry(orig);
-        const offName = sc.states[0] ? sc.states[0].name : 'Off';
-        openDialog((orig ? 'Edit scheduled time' : 'Add a scheduled time') + ' for “' + (st.name || 'this state') + '”', function (close) {
+        const offName = sc.states[0] ? stateLabel(sc.states[0].name, 0) : 'Off';
+        openDialog((orig ? 'Edit scheduled time' : 'Add a scheduled time') + ' for “' + stateLabel(st.name, sc.states.indexOf(st)) + '”', function (close) {
             // Every control is built once and refresh() updates it in place:
             // a control replaced while it is being pressed (say, by the
             // offset field's change on blur) would lose that press.

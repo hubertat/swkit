@@ -406,7 +406,7 @@
                 // here since both mean "index 0".
                 const names = d.scene_state_names || [];
                 const idx = d.scene_state_index || 0;
-                const label = names[idx] || ('state ' + idx);
+                const label = names[idx] || ('State ' + (idx + 1)); // app.SceneStateLabel
                 statusBadge = badge(label, idx === 0 ? 'off' : 'on');
                 const next = scheduleNextText(d);
                 if (next) statusBadge += ' <span class="badge badge-sched" data-sched-next="1" title="Next scheduled change">\u2192 ' + escHtml(next) + '</span>';

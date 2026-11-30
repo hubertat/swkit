@@ -482,6 +482,57 @@ return { clicked: clicked, dir: dir, okDisabled: st.okDisabled, errShown: st.err
 	}
 }
 
+// Review 2, finding 7: an unnamed state is "State <n>", n its 1-based
+// position, everywhere (app.SceneStateLabel, the control page). Here the
+// Scene Studio: the scene card's and the device picker's live state, the
+// "only from" pill and the guard text name unnamed first and second states
+// "State 1" and "State 2", and a state added to a two-state scene is named
+// after its position ("State 3").
+func TestSceneStudioUnnamedStatesLabelled(t *testing.T) {
+	var out struct {
+		Card, TileAt1, TileAt0, Pill, Guard, Live string
+		Added                                     []string
+	}
+	runScenesScenario(t, `
+T.config.Scenes[0].States[0].Name = '';
+T.config.Scenes[0].States[1].Name = '';
+T.config.Scenes[0].States[1].Schedules = [{ At: '06:30', OnlyFromOff: true }];
+const live = idx => ({ devices: [{ name: 'Porch', type: 'scene', is_healthy: true, scene_state_names: ['', ''], scene_state_index: idx,
+  schedule_next_local: '2026-11-30T16:12:00+01:00', schedule_next_in_ms: 3600000, schedule_next_state: 'State 1' }] });
+T.render(live(1)); await T.settle();
+T.all('.ss-state').filter(b => !b.classList.contains('add'))[1].click(); await T.settle();
+T.render(live(1)); await T.settle();
+const card = T.one('[data-live-scene]').textContent;
+const pill = T.one('.ss-pill.only').textContent;
+const liveSched = T.one('[data-live-sched]').textContent;
+let dlg = await T.openEntry(0);
+const guard = dlg.textContent;
+T.button('Cancel', dlg).click(); await T.settle();
+T.button('New scene').click(); await T.settle();
+T.render(live(1)); await T.settle();
+const tile = () => T.one('[data-live-tile="Porch"]', T.dialog()).querySelector('.ss-ptile-now').textContent;
+const at1 = tile();
+T.render(live(undefined)); await T.settle();
+const at0 = tile();
+T.button('Cancel', T.dialog()).click(); await T.settle();
+T.byLabel('Add state').click(); await T.settle();
+return { card: card, pill: pill, guard: guard, live: liveSched, tileAt1: at1, tileAt0: at0,
+  added: T.all('.ss-state-name').map(e => e.textContent) };
+`, &out)
+	if out.Card != "State 2" || out.TileAt1 != "State 2" || out.TileAt0 != "State 1" {
+		t.Errorf("live state: scene card %q, picker tile %q at index 1 and %q at index 0; want State 2, State 2, State 1", out.Card, out.TileAt1, out.TileAt0)
+	}
+	if out.Pill != "only from State 1" || !strings.Contains(out.Guard, "unless “State 1” is the active state") {
+		t.Errorf("pill %q, guard text %q: want the unnamed first state as State 1", out.Pill, out.Guard)
+	}
+	if !strings.Contains(out.Live, "State 1 at 16:12") {
+		t.Errorf("next scheduled change %q, want the API's label State 1", out.Live)
+	}
+	if len(out.Added) != 3 || out.Added[2] != "State 3" {
+		t.Errorf("states after adding one: %q, want the new third state named State 3", out.Added)
+	}
+}
+
 // Review finding 3: a browser clock ahead of the controller's must not make
 // the Scene Studio refetch a forecast in a loop. Expiry is judged from the
 // controller's "now" in the answer plus elapsed (monotonic) time, and no
@@ -722,5 +773,44 @@ return { before: before, after: after, sameButton: same && stillSame, hiddenRow:
 	}
 	if !out.Rebuilt {
 		t.Error("a scene index change did not rebuild the controls")
+	}
+}
+
+// Review 2, finding 7, the control page: in a scene's detail sheet an
+// unnamed active state is "State <n>" like the scheduled one (the API's
+// app.SceneStateLabel) and the Next tap position, for unnamed first and
+// second states.
+func TestControlSheetUnnamedStatesLabelled(t *testing.T) {
+	var out struct{ Second, First map[string]string }
+	runDOMScenario(t, "control_static/control.js", `
+for (const id of ['sheet-title', 'sheet-type', 'sheet-status', 'sheet-body']) {
+  const el = document.createElement('div'); el.setAttribute('id', id); document.body.appendChild(el);
+}
+const body = document.getElementById('sheet-body');
+lastOkAt = Date.now();
+snapshotAt = Date.now();
+const facts = () => {
+  const o = {};
+  T.all('dt', body).forEach(dt => { const sib = dt.parentNode.childNodes; o[dt.textContent] = sib[sib.indexOf(dt) + 1].textContent; });
+  return o;
+};
+// Unnamed states: the API omits scene_state; the scheduled label comes
+// from app.SceneStateLabel.
+const dev = { index: 0, name: 'Porch', type: 'scene', controllable: true, is_healthy: true, is_on: true,
+  scene_index: 1, scene_count: 2, scene_next: 0,
+  schedule_next_local: '2026-12-01T16:12:00+01:00', schedule_next_in_ms: 3600 * 1000, schedule_next_state: 'State 1' };
+devices = new Map([[0, dev]]);
+sheetIndex = 0;
+renderSheet(true);
+const second = facts();
+dev.scene_index = 0; dev.scene_next = 1; dev.is_on = false; dev.schedule_next_state = 'State 2';
+renderSheet(true);
+return { second: second, first: facts() };
+`, &out)
+	if out.Second["Active"] != "State 2" || out.Second["Next tap"] != "State 1 of 2" || out.Second["Scheduled"] != "State 1 16:12" {
+		t.Errorf("second state active: %v, want Active State 2, Next tap State 1 of 2, Scheduled State 1 16:12", out.Second)
+	}
+	if out.First["Active"] != "State 1" || out.First["Next tap"] != "State 2 of 2" || out.First["Scheduled"] != "State 2 16:12" {
+		t.Errorf("first state active: %v, want Active State 1, Next tap State 2 of 2, Scheduled State 2 16:12", out.First)
 	}
 }
