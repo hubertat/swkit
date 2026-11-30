@@ -179,15 +179,6 @@ func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
 	return m
 }
 
-// timedAdmittedSetter is a device whose command can wait or read before it
-// reaches the driver setter (an analog-only DimmableLight: cmdMu, then the
-// level). Timed control on a device without an auto-off entry passes it an
-// admission check that the device runs immediately before the setter; an
-// error from admit is returned with no setter call.
-type timedAdmittedSetter interface {
-	setValueTimed(state bool, admit func() error) error
-}
-
 // admitOpen is the admission check of an unmanaged timed write: refused
 // with errTimedClosed once Close ran. It takes tc.mu only briefly.
 func (tc *timedController) admitOpen() error {
@@ -197,12 +188,15 @@ func (tc *timedController) admitOpen() error {
 	return nil
 }
 
-// dispatch writes state to an unmanaged device for timed control, with the
-// admission check pushed down to the device when it can wait or read before
-// its setter.
+// dispatch writes state to an unmanaged device for timed control. The
+// built-in DimmableLight can wait (cmdMu) or read before its setter, so for
+// it the admission check is pushed down to the write boundary
+// (setValueAdmitted). The switch is on the concrete type on purpose: a
+// library type that embeds *DimmableLight and overrides SetValue must get
+// its own SetValue, not the embedded dimmer's promoted internals.
 func (tc *timedController) dispatch(dev Controllable, state bool) error {
-	if s, ok := dev.(timedAdmittedSetter); ok {
-		return s.setValueTimed(state, tc.admitOpen)
+	if dl, ok := dev.(*DimmableLight); ok {
+		return dl.setValueAdmitted(state, tc.admitOpen)
 	}
 	if err := tc.admitOpen(); err != nil {
 		return err

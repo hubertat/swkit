@@ -516,7 +516,7 @@ func (dl *DimmableLight) setValue(state bool) error {
 }
 
 // setValueAdmitted is setValue with an admission check for timed control on
-// a device without an auto-off entry (timedAdmittedSetter). An analog-only
+// a device without an auto-off entry (timedController.dispatch). An analog-only
 // command reads the level under cmdMu before it writes, so a timed
 // controller closed during that wait or read must still be able to refuse
 // the write: admit runs after cmdMu is held and the level is read,
@@ -548,11 +548,6 @@ func (dl *DimmableLight) setValueAdmitted(state bool, admit func() error) error 
 	}
 	dl.setAnalogOnlyLocked(state, current, err)
 	return nil
-}
-
-// setValueTimed: see timedAdmittedSetter.
-func (dl *DimmableLight) setValueTimed(state bool, admit func() error) error {
-	return dl.setValueAdmitted(state, admit)
 }
 
 // setAnalogOnlyLocked switches an analog-only light given its current level

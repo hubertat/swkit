@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -64,6 +65,58 @@ func TestAutoOffConfirmReview2_OlderReadKeepsNewerRestoreLevel(t *testing.T) {
 			dl.SetValue(true)
 			if got, want := r.ahist("1"), "60@0s 80@1s"; got != want {
 				t.Fatalf("history = %q, want %q (restore the newest level, 80)", got, want)
+			}
+		})
+	}
+}
+
+// ---- finding 1: timed dispatch keeps a wrapper's SetValue override ----
+
+// vetoDimmer is a library type that embeds *DimmableLight and overrides
+// SetValue to mediate writes: it declines every "on" and passes "off" on.
+type vetoDimmer struct {
+	*DimmableLight
+	calls *[]bool
+}
+
+func (v vetoDimmer) SetValue(state bool) {
+	*v.calls = append(*v.calls, state)
+	if !state {
+		v.DimmableLight.SetValue(false)
+	}
+}
+
+// Timed control calls the wrapper's SetValue, once for the request and once
+// for the revert, and never the embedded dimmer's internal path: the
+// declined on writes nothing; the revert (to the prior off) goes through the
+// wrapper, which passes it on.
+func TestAutoOffConfirmReview1_TimedKeepsWrapperSetValue(t *testing.T) {
+	for _, autoOff := range []int{0, 10} {
+		t.Run(fmt.Sprintf("AutoOffSeconds=%d", autoOff), func(t *testing.T) {
+			r := newAORig(t)
+			r.setup(&SwKit{DimmableLights: []DimmableLightConfig{
+				{Name: "A", AnalogOutName: "fake|a_out|1", AutoOffSeconds: autoOff},
+			}}, true)
+			dl := r.device("A").(*DimmableLight)
+			out := r.fd.Analog("1")
+			var calls []bool
+			w := vetoDimmer{DimmableLight: dl, calls: &calls}
+
+			if err := r.sw.SetDeviceValueFor(w, true, 5*sec); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := fmt.Sprint(calls), "[true]"; got != want {
+				t.Fatalf("wrapper calls = %s, want %s", got, want)
+			}
+			if got := out.Hardware(); got != 0 {
+				t.Fatalf("output = %d, want 0 (the wrapper declined the on)", got)
+			}
+			r.clk.Advance(5 * sec)
+			if got, want := fmt.Sprint(calls), "[true false]"; got != want {
+				t.Fatalf("wrapper calls after the revert = %s, want %s", got, want)
+			}
+			if got := out.Hardware(); got != 0 {
+				t.Fatalf("output after the revert = %d, want 0", got)
 			}
 		})
 	}
