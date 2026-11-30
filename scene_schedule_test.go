@@ -23,12 +23,20 @@ import (
 type schedClock struct {
 	mu sync.Mutex
 	t  time.Time
+	n  int // samples taken
 }
 
 func (c *schedClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.n++
 	return c.t
+}
+
+func (c *schedClock) samples() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }
 
 func (c *schedClock) set(t time.Time) {
@@ -127,6 +135,7 @@ type schedHarness struct {
 	logs *logCapture
 	s    *sceneScheduler
 
+	ctx       context.Context
 	mu        sync.Mutex
 	done      int
 	gate      func(it *scheduleItem) bool // true: pause this take
@@ -135,10 +144,12 @@ type schedHarness struct {
 }
 
 type harnessOpt struct {
-	loc  *time.Location
-	site *app.Location
-	clk  *schedClock
-	logs *logCapture
+	loc       *time.Location
+	site      *app.Location
+	clk       *schedClock
+	logs      *logCapture
+	inherited *scheduleClockState
+	ctx       context.Context
 }
 
 func newSchedHarness(t *testing.T, start time.Time, opt harnessOpt, rules ...sceneScheduleRule) *schedHarness {
@@ -154,8 +165,9 @@ func newSchedHarness(t *testing.T, start time.Time, opt harnessOpt, rules ...sce
 	}
 	opt.clk.set(start)
 	h := &schedHarness{t: t, clk: opt.clk, logs: opt.logs, taken: make(chan *scheduleItem, 64), releaseCh: make(chan struct{})}
-	h.s = newSceneScheduler(rules, opt.loc, opt.site, opt.logs.logger())
+	h.s = newSceneScheduler(rules, opt.loc, opt.site, opt.logs.logger(), opt.inherited)
 	h.s.now = opt.clk.now
+	h.ctx = opt.ctx
 	h.s.hookTaken = func(it *scheduleItem) {
 		h.mu.Lock()
 		g := h.gate
@@ -182,11 +194,17 @@ func newSchedHarness(t *testing.T, start time.Time, opt harnessOpt, rules ...sce
 }
 
 // begin starts the scheduler without its loop goroutine; tests call tick.
-func (h *schedHarness) begin(inherited *scheduleClockState) {
-	if !h.s.begin(inherited) {
+func (h *schedHarness) begin() {
+	if !h.s.begin(h.ctx) {
 		h.t.Fatal("begin failed")
 	}
 	h.s.startWorkers()
+}
+
+// tick runs one loop wake at the clock's current reading.
+func (h *schedHarness) tick() time.Duration {
+	d, _, _ := h.s.tick()
+	return d
 }
 
 // pauseTakes makes the worker pause after taking items for which pause
@@ -214,7 +232,7 @@ func (h *schedHarness) release() { h.releaseCh <- struct{}{} }
 
 func (h *schedHarness) tickAt(s string) time.Duration {
 	h.clk.set(ts(s))
-	return h.s.tick()
+	return h.tick()
 }
 
 func (h *schedHarness) waitDone(n int) {
@@ -288,7 +306,7 @@ func TestSchedulerAC7a_OnTimeAttemptedOnce(t *testing.T) {
 	dev := newRecordingDevice("A")
 	sc := newSchedScene(t, "P", []Controllable{dev})
 	h := newSchedHarness(t, ts("07:59:50"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	if d := h.tickAt("07:59:50"); d != 10*time.Second {
 		t.Errorf("sleep = %v, want 10s (time to the occurrence)", d)
 	}
@@ -325,7 +343,7 @@ func TestSchedulerAC7b_GraceAtSelection(t *testing.T) {
 			dev := newRecordingDevice("A")
 			sc := newSchedScene(t, "P", []Controllable{dev})
 			h := newSchedHarness(t, ts("07:50"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-			h.begin(nil)
+			h.begin()
 			h.tickAt(c.second)
 			if c.attempts {
 				h.waitDone(1)
@@ -345,7 +363,7 @@ func TestSchedulerAC7c_NothingDueEarlierIsFired(t *testing.T) {
 	t.Run("process start", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("08:00:30"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:00:45")
 		h.tickAt("08:01")
 		if h.handed() != 0 {
@@ -357,15 +375,15 @@ func TestSchedulerAC7c_NothingDueEarlierIsFired(t *testing.T) {
 		clk := &schedClock{}
 		r := srule(t, sc, 1, 0, at("08:00"))
 		old := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk}, r)
-		old.begin(nil)
+		old.begin()
 		old.tickAt("07:59:59")
 		st := old.s.Stop()
 		if !st.Mark.Equal(ts("07:59:59")) || st.Waiting {
 			t.Fatalf("handed-over state %+v", st)
 		}
 		clk.set(ts("08:00:30"))
-		nu := newSchedHarness(t, ts("08:00:30"), harnessOpt{clk: clk}, r)
-		nu.begin(&st)
+		nu := newSchedHarness(t, ts("08:00:30"), harnessOpt{clk: clk, inherited: &st}, r)
+		nu.begin()
 		nu.tickAt("08:00:45")
 		nu.tickAt("08:02")
 		if old.handed()+nu.handed() != 0 {
@@ -375,7 +393,7 @@ func TestSchedulerAC7c_NothingDueEarlierIsFired(t *testing.T) {
 	t.Run("clock becomes plausible", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("2025-06-01 08:00"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		if s := h.s.Status(); s != ScheduleStatusWaitingForClock {
 			t.Fatalf("status %q", s)
 		}
@@ -397,9 +415,25 @@ func TestSchedulerAC7d_YearJumpScansOnlyGraceWindow(t *testing.T) {
 	h := newSchedHarness(t, ts("10:00"), harnessOpt{},
 		srule(t, sc, 1, 0, at("08:00")),
 		srule(t, sc, 2, 0, at("10:00")))
-	h.begin(nil)
+	h.begin()
+	var resolved []civilDate
+	h.s.res.trace = func(d civilDate) { resolved = append(resolved, d) }
 	h.tickAt("2027-11-30 10:03")
+	h.s.res.trace = nil
 	h.waitDone(1)
+	// Only dates near the new time are resolved: the scan's window (with
+	// the offset reach and a date on each side), today's absent check and
+	// the sleep. A scan from the old mark would resolve a year of dates.
+	lo, hi := civilDate{2027, 11, 28}, civilDate{2027, 12, 2}
+	for _, d := range resolved {
+		if d.before(lo) || hi.before(d) {
+			t.Errorf("resolved anchor date %s outside the window around the new time", d)
+			break
+		}
+	}
+	if len(resolved) == 0 || len(resolved) > 30 {
+		t.Errorf("resolved %d anchor dates, want a handful", len(resolved))
+	}
 	if h.handed() != 1 {
 		t.Errorf("handed %d, want 1 (only the 5-minute window)", h.handed())
 	}
@@ -441,7 +475,7 @@ func rewindRules(t *testing.T, sc *Scene) []sceneScheduleRule {
 // and 23:00 attempted and 23:30 dropped as too late at admission.
 func rewindPrefix(t *testing.T, h *schedHarness) {
 	t.Helper()
-	h.begin(nil)
+	h.begin()
 	h.tickAt("22:00")
 	h.waitDone(1)
 	h.tickAt("23:00")
@@ -476,8 +510,8 @@ func TestSchedulerAC7f_RewindAfterUnchangedReload(t *testing.T) {
 		old := newSchedHarness(t, ts("21:00"), harnessOpt{clk: clk}, rules...)
 		rewindPrefix(t, old)
 		st := old.s.Stop()
-		nu := newSchedHarness(t, ts("2026-12-01 00:10"), harnessOpt{clk: clk}, rules...)
-		nu.begin(&st)
+		nu := newSchedHarness(t, ts("2026-12-01 00:10"), harnessOpt{clk: clk, inherited: &st}, rules...)
+		nu.begin()
 		rewindScenario(t, nu, 0)
 		nu.waitDone(1)
 		nu.expect(1, lnSelected, "due=2026-12-01T00:12:00Z")
@@ -489,8 +523,8 @@ func TestSchedulerAC7f_RewindAfterUnchangedReload(t *testing.T) {
 		old := newSchedHarness(t, ts("21:00"), harnessOpt{clk: clk}, rules...)
 		rewindPrefix(t, old)
 		st := old.s.Stop()
-		nu := newSchedHarness(t, ts("2026-11-30 04:10"), harnessOpt{clk: clk}, rules...)
-		nu.begin(&st) // its first sample is a rewind: the mark is kept
+		nu := newSchedHarness(t, ts("2026-11-30 04:10"), harnessOpt{clk: clk, inherited: &st}, rules...)
+		nu.begin() // its first sample is a rewind: the mark is kept
 		if cs := nu.clockState(); !cs.Mark.Equal(ts("2026-12-01 00:10")) {
 			t.Fatalf("mark %v after a rewound start, want the inherited mark", cs.Mark)
 		}
@@ -502,7 +536,7 @@ func TestSchedulerAC7g_LongRewindResetsMark(t *testing.T) {
 	t.Run("two days back", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("2026-12-01 08:00"), harnessOpt{}, srule(t, sc, 1, 0, at("08:05")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("2026-11-29 08:00")
 		h.expect(1, lnRewind25, "level=warn")
 		if cs := h.clockState(); !cs.Mark.Equal(ts("2026-11-29 08:00")) {
@@ -515,10 +549,52 @@ func TestSchedulerAC7g_LongRewindResetsMark(t *testing.T) {
 		h.waitDone(1)
 		h.expect(1, lnSelected, "due=2026-11-29T08:05:00Z")
 	})
+	t.Run("strict 25 h boundary", func(t *testing.T) {
+		for _, c := range []struct {
+			back  time.Duration
+			reset bool
+		}{
+			{scheduleRewindReset, false},
+			{scheduleRewindReset + time.Second, true},
+		} {
+			sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+			h := newSchedHarness(t, ts("2026-12-01 08:00"), harnessOpt{}, srule(t, sc, 1, 0, at("08:05")))
+			h.begin()
+			h.clk.set(ts("2026-12-01 08:00").Add(-c.back))
+			h.tick()
+			cs := h.clockState()
+			if c.reset {
+				h.expect(1, lnRewind25, "level=warn")
+				h.expect(0, lnRewind)
+				if !cs.Mark.Equal(h.clk.now()) {
+					t.Errorf("back %v: mark %v, want reset to now", c.back, cs.Mark)
+				}
+			} else {
+				h.expect(0, lnRewind25)
+				h.expect(1, lnRewind, "level=info")
+				if !cs.Mark.Equal(ts("2026-12-01 08:00")) {
+					t.Errorf("back %v: mark %v, want kept", c.back, cs.Mark)
+				}
+			}
+		}
+	})
+	t.Run("short rewind logged once until a strictly later sample", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, ts("08:00"), harnessOpt{}, srule(t, sc, 1, 0, at("09:00")))
+		h.begin()
+		h.tickAt("08:02")
+		for _, s := range []string{"08:01", "08:02", "08:01", "08:01:30", "08:02"} {
+			h.tickAt(s)
+		}
+		h.expect(1, lnRewind) // the equal samples did not re-arm the guard
+		h.tickAt("08:03")
+		h.tickAt("08:01")
+		h.expect(2, lnRewind) // a strictly later sample did
+	})
 	t.Run("equal samples change nothing", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("07:58"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.pauseTakes(pauseAll)
 		h.tickAt("08:02")
 		h.awaitTaken()
@@ -550,7 +626,7 @@ func TestSchedulerAC7h_DueOrderAndTies(t *testing.T) {
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{},
 			srule(t, sc, 2, 0, at("08:00")),
 			srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:00")
 		h.waitDone(2)
 		if _, calls := dev.state(); fmt.Sprint(calls) != "[brightness:10 brightness:20]" {
@@ -560,12 +636,51 @@ func TestSchedulerAC7h_DueOrderAndTies(t *testing.T) {
 			t.Errorf("CurrentState %d, want 2", sc.CurrentState())
 		}
 	})
+	t.Run("same state ties run in entry order", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		// Entries of one state listed in reverse: the tie is broken by entry
+		// index, for dispatch and for Next.
+		h := newSchedHarness(t, ts("07:59"), harnessOpt{},
+			srule(t, sc, 1, 1, app.ScheduleEntry{At: "08:00", Days: []string{"Mon"}}),
+			srule(t, sc, 1, 0, at("08:00")))
+		h.begin()
+		if n := h.s.Next(sc); n.StateIndex != 1 || n.Entry != 0 {
+			t.Errorf("Next = %+v, want state 1 entry 0", n)
+		}
+		h.tickAt("08:00")
+		h.waitDone(2)
+		lines := h.logs.matching(lnSelected)
+		if len(lines) != 2 || !strings.Contains(lines[0], `entry="#1 08:00"`) || !strings.Contains(lines[1], `entry="#2 08:00 Mon"`) {
+			t.Errorf("want entry #1 then #2; log:\n%s", h.logs)
+		}
+	})
+	t.Run("Next breaks a tie as dispatch does", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, ts("07:59"), harnessOpt{},
+			srule(t, sc, 2, 0, at("08:00")),
+			srule(t, sc, 1, 0, at("08:00")))
+		h.begin()
+		if n := h.s.Next(sc); !n.At.Equal(ts("08:00")) || n.StateIndex != 1 {
+			t.Errorf("Next = %+v, want 08:00 state 1 (dispatched first)", n)
+		}
+		if f := h.s.Forecast(sc, ts("07:59")); f.StateIndex != 1 {
+			t.Errorf("Forecast = %+v, want state 1", f)
+		}
+		h.pauseTakes(pauseAll)
+		h.tickAt("08:00")
+		if it := h.awaitTaken(); h.s.rules[it.rule].state != 1 {
+			t.Errorf("dispatched state %d first, want 1", h.s.rules[it.rule].state)
+		}
+		h.pauseTakes(nil)
+		h.release()
+		h.waitDone(2)
+	})
 	t.Run("late unconditional then OnlyFromOff", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("07:50"), harnessOpt{},
 			srule(t, sc, 2, 0, app.ScheduleEntry{At: "08:00", OnlyFromOff: true}),
 			srule(t, sc, 1, 0, at("07:58")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:02")
 		h.waitDone(2)
 		lines := h.logs.matching("due=2026-11-30T")
@@ -581,7 +696,7 @@ func TestSchedulerAC7h_DueOrderAndTies(t *testing.T) {
 		h := newSchedHarness(t, ts("07:50"), harnessOpt{},
 			srule(t, sc, 2, 0, app.ScheduleEntry{At: "07:58", OnlyFromOff: true}),
 			srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:02")
 		h.waitDone(2)
 		h.expect(2, lnSelected)
@@ -607,7 +722,7 @@ func TestSchedulerAC7i_DuplicatesAndSameNamedStates(t *testing.T) {
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{},
 		srule(t, sc, 1, 0, at("08:00")),
 		srule(t, sc, 2, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	h.tickAt("08:00")
 	h.waitDone(2)
 	h.expect(2, lnSelected, "state=On")
@@ -621,14 +736,14 @@ func TestSchedulerAC7j_AbsentEventLoggedOncePerDate(t *testing.T) {
 		waw := mustZone(t, "Europe/Warsaw")
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, time.Date(2026, 3, 29, 0, 30, 0, 0, waw), harnessOpt{loc: waw}, srule(t, sc, 1, 0, at("02:30")))
-		h.begin(nil)
+		h.begin()
 		for _, hh := range []int{1, 3, 4, 23} {
 			h.clk.set(time.Date(2026, 3, 29, hh, 0, 0, 0, waw))
-			h.s.tick()
+			h.tick()
 		}
 		h.expect(1, lnAbsent, "scene=P", "state=On", `entry="#1 02:30"`, "date=2026-03-29", `reason="dst gap"`)
 		h.clk.set(time.Date(2026, 3, 30, 0, 1, 0, 0, waw))
-		h.s.tick()
+		h.tick()
 		h.expect(1, lnAbsent)
 	})
 	t.Run("no sunset", func(t *testing.T) {
@@ -636,12 +751,57 @@ func TestSchedulerAC7j_AbsentEventLoggedOncePerDate(t *testing.T) {
 		tromso := &app.Location{Latitude: ptr(69.6496), Longitude: ptr(18.956)}
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, time.Date(2026, 6, 21, 10, 0, 0, 0, osl), harnessOpt{loc: osl, site: tromso}, srule(t, sc, 1, 0, at("sunset")))
-		h.begin(nil)
+		h.begin()
 		for _, hh := range []int{12, 18, 23} {
 			h.clk.set(time.Date(2026, 6, 21, hh, 0, 0, 0, osl))
-			h.s.tick()
+			h.tick()
 		}
-		h.expect(1, lnAbsent, "date=2026-06-21", `reason="no sunset on that date"`)
+		h.expect(1, lnAbsent, "level=info", "scene=P", "state=On", `entry="#1 sunset"`, "date=2026-06-21", `reason="no sunset on that date"`)
+		h.expect(1, lnAbsent)
+		// The next date, then the clock back to the first one (a short
+		// rewind) and forward again: each date is logged once.
+		for _, c := range [][2]int{{22, 1}, {22, 12}, {21, 20}, {21, 23}, {22, 13}, {23, 1}} {
+			h.clk.set(time.Date(2026, 6, c[0], c[1], 0, 0, 0, osl))
+			h.tick()
+		}
+		for _, d := range []string{"2026-06-21", "2026-06-22", "2026-06-23"} {
+			h.expect(1, lnAbsent, "date="+d)
+		}
+		h.expect(3, lnAbsent)
+	})
+	t.Run("date seen again after a long rewind is not logged twice", func(t *testing.T) {
+		osl := mustZone(t, "Europe/Oslo")
+		tromso := &app.Location{Latitude: ptr(69.6496), Longitude: ptr(18.956)}
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, time.Date(2026, 6, 21, 10, 0, 0, 0, osl), harnessOpt{loc: osl, site: tromso}, srule(t, sc, 1, 0, at("sunset")))
+		h.begin()
+		for _, c := range []time.Time{
+			time.Date(2026, 6, 22, 10, 0, 0, 0, osl),
+			time.Date(2026, 6, 21, 8, 59, 0, 0, osl), // back 25 h 1 min: mark reset
+			time.Date(2026, 6, 21, 8, 59, 15, 0, osl),
+		} {
+			h.clk.set(c)
+			h.tick()
+		}
+		h.expect(1, lnRewind25)
+		h.expect(1, lnAbsent, "date=2026-06-21")
+		h.expect(1, lnAbsent, "date=2026-06-22")
+	})
+	t.Run("date first seen during a short rewind is logged", func(t *testing.T) {
+		osl := mustZone(t, "Europe/Oslo")
+		tromso := &app.Location{Latitude: ptr(69.6496), Longitude: ptr(18.956)}
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, time.Date(2026, 6, 22, 0, 10, 0, 0, osl), harnessOpt{loc: osl, site: tromso},
+			srule(t, sc, 1, 0, app.ScheduleEntry{At: "sunset", Date: "2026-06-21"}))
+		h.begin()
+		h.expect(0, lnAbsent) // 22 June: the rule does not select it
+		for _, hh := range []int{0, 6, 12, 23} {
+			h.clk.set(time.Date(2026, 6, 21, hh, 0, 0, 0, osl)) // back 24 h 10 min and less
+			h.tick()
+		}
+		h.expect(1, lnRewind)
+		h.expect(1, lnAbsent, "date=2026-06-21", `entry="#1 sunset on 2026-06-21"`)
+		h.expect(1, lnAbsent)
 	})
 }
 
@@ -663,7 +823,7 @@ func TestSchedulerAC7k_EpochDropsQueuedAndTakenWork(t *testing.T) {
 			h := newSchedHarness(t, ts("07:58:30"), harnessOpt{},
 				srule(t, sc, 1, 0, at("07:59")),
 				srule(t, sc, 2, 0, at("08:00")))
-			h.begin(nil)
+			h.begin()
 			dev.mu.Lock()
 			dev.blockOn = "on"
 			dev.mu.Unlock()
@@ -684,7 +844,7 @@ func TestSchedulerAC7k_EpochDropsQueuedAndTakenWork(t *testing.T) {
 		t.Run(mode.name+"/taken not selected", func(t *testing.T) {
 			sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 			h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-			h.begin(nil)
+			h.begin()
 			h.pauseTakes(pauseAll)
 			h.tickAt("08:00")
 			h.awaitTaken()
@@ -705,7 +865,7 @@ func TestSchedulerAC7k_EpochDropsQueuedAndTakenWork(t *testing.T) {
 func TestSchedulerAC7l_WorkerSeesRewindBeforeLoop(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("07:58"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:02")
 	h.awaitTaken()
@@ -727,7 +887,7 @@ func TestSchedulerAC7m_WorkerRecordedRewindAndNormalAdvance(t *testing.T) {
 		h := newSchedHarness(t, ts("07:58"), harnessOpt{},
 			srule(t, sc, 1, 0, at("08:00")),
 			srule(t, sc, 2, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.pauseTakes(pauseAll)
 		h.tickAt("08:02")
 		h.awaitTaken()
@@ -743,7 +903,7 @@ func TestSchedulerAC7m_WorkerRecordedRewindAndNormalAdvance(t *testing.T) {
 	t.Run("mark advances while worker is between dequeue and admission", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.pauseTakes(pauseAll)
 		h.tickAt("08:00")
 		h.awaitTaken()
@@ -760,7 +920,7 @@ func TestSchedulerAC7n_WorkerSeesImplausibleClockThenRecovery(t *testing.T) {
 		srule(t, sc, 1, 0, at("08:00")),
 		srule(t, sc, 2, 0, at("08:03")),
 		srule(t, sc, 1, 1, at("08:06")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:02")
 	h.awaitTaken()
@@ -791,7 +951,7 @@ func TestSchedulerAC7o_ReloadInheritsWaiting(t *testing.T) {
 		clk := &schedClock{}
 		rules := []sceneScheduleRule{srule(t, sc, 1, 0, at("08:00")), srule(t, sc, 2, 0, at("07:58"))}
 		old := newSchedHarness(t, ts("08:01"), harnessOpt{clk: clk}, rules...)
-		old.begin(nil)
+		old.begin()
 		old.tickAt("08:02")
 		old.tickAt("2025-06-01 08:02")
 		clk.set(ts("07:59"))
@@ -799,8 +959,8 @@ func TestSchedulerAC7o_ReloadInheritsWaiting(t *testing.T) {
 		if !st.Waiting || !st.Mark.Equal(ts("08:02")) {
 			t.Fatalf("handed-over state %+v", st)
 		}
-		nu := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk}, rules...)
-		nu.begin(&st)
+		nu := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk, inherited: &st}, rules...)
+		nu.begin()
 		if s := nu.s.Status(); s != "" {
 			t.Errorf("status %q, want empty", s)
 		}
@@ -814,11 +974,11 @@ func TestSchedulerAC7o_ReloadInheritsWaiting(t *testing.T) {
 		clk := &schedClock{}
 		r := srule(t, sc, 1, 0, at("08:00"))
 		old := newSchedHarness(t, ts("08:01"), harnessOpt{clk: clk}, r)
-		old.begin(nil)
+		old.begin()
 		old.tickAt("2025-06-01 08:02")
 		st := old.s.Stop()
-		nu := newSchedHarness(t, ts("2025-06-01 08:03"), harnessOpt{clk: clk}, r)
-		nu.begin(&st)
+		nu := newSchedHarness(t, ts("2025-06-01 08:03"), harnessOpt{clk: clk, inherited: &st}, r)
+		nu.begin()
 		if s := nu.s.Status(); s != ScheduleStatusWaitingForClock {
 			t.Errorf("status %q, want waiting", s)
 		}
@@ -832,15 +992,19 @@ func TestSchedulerAC7p_StopDropsTakenItem(t *testing.T) {
 	dev := newRecordingDevice("A")
 	sc := newSchedScene(t, "P", []Controllable{dev})
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:00")
 	h.awaitTaken()
 	st := h.s.Stop() // Scene.Close is held back
 	h.expect(1, lnDropped, reason(dropStillInHand), "level=warn")
 	h.clk.set(ts("2025-06-01 08:00")) // a late sample would change the clock state
+	samples := h.clk.samples()
 	h.release()
 	h.waitDone(1)
+	if n := h.clk.samples() - samples; n != 0 {
+		t.Errorf("the worker took %d clock samples after Stop, want none", n)
+	}
 	if cs := h.clockState(); cs != st {
 		t.Errorf("clock state changed after Stop: %+v -> %+v", st, cs)
 	}
@@ -857,7 +1021,7 @@ func TestSchedulerAC7p_StopDropsTakenItem(t *testing.T) {
 func TestSchedulerAC7q_OneTimeEntryLateWithinGrace(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("07:50"), harnessOpt{}, srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", Date: "2026-11-30"}))
-	h.begin(nil)
+	h.begin()
 	h.tickAt("08:02")
 	h.waitDone(1)
 	h.expect(1, lnSelected, `entry="#1 08:00 on 2026-11-30"`)
@@ -865,29 +1029,34 @@ func TestSchedulerAC7q_OneTimeEntryLateWithinGrace(t *testing.T) {
 
 func TestSchedulerAC7r_StopWaitsForAdmittedCommit(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
-	admitted := make(chan struct{})
-	proceed := make(chan struct{})
-	sc.hookAdmitted = func() {
-		close(admitted)
-		<-proceed
-	}
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
-	h.tickAt("08:00")
-	<-admitted
-	stopped := make(chan scheduleClockState)
-	go func() { stopped <- h.s.Stop() }()
-	select {
-	case <-stopped:
-		t.Fatal("Stop returned between admission and commit")
-	case <-time.After(50 * time.Millisecond):
+	stopEntered := make(chan struct{})
+	h.s.hookStopLocked = func() {
+		// Runs once Stop holds the scheduler mutex, which admit released only
+		// after the commit: the selection is visible here.
+		if sc.current != 1 {
+			t.Errorf("Stop acquired the scheduler mutex before the commit (current %d)", sc.current)
+		}
 	}
-	close(proceed)
-	<-stopped
+	sc.hookAdmitted = func() {
+		// Between admission and commit the scheduler mutex is held.
+		if h.s.mu.TryLock() {
+			h.s.mu.Unlock()
+			t.Error("the scheduler mutex is not held between admission and commit")
+		}
+		go func() {
+			close(stopEntered)
+			h.s.Stop()
+		}()
+		<-stopEntered
+	}
+	h.begin()
+	h.tickAt("08:00")
+	h.waitDone(1)
+	waitUntil(t, "stopped", func() bool { return h.s.Status() == ScheduleStatusNotRunning })
 	if sc.CurrentState() != 1 {
 		t.Error("the admitted activation was not committed")
 	}
-	h.waitDone(1)
 	h.expect(1, lnSelected)
 	h.expect(0, lnDropped)
 }
@@ -895,18 +1064,81 @@ func TestSchedulerAC7r_StopWaitsForAdmittedCommit(t *testing.T) {
 // ---------------------------------------------------------------- AC8
 
 func TestSchedulerAC8_ManualToggleBeforeLateOnlyFromOff(t *testing.T) {
-	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+	dev := newRecordingDevice("A")
+	sc := newSchedScene(t, "P", []Controllable{dev},
+		SceneStateConfig{Name: "Off", Actions: []string{"off:A"}},
+		SceneStateConfig{Name: "On", Actions: []string{"on:A", "after:1m:off:A"}},
+		SceneStateConfig{Name: "Two", Actions: []string{"brightness:20:A", "after:2m:off:A"}})
+	ft := &fakeSceneTimers{}
+	ft.install(sc)
 	h := newSchedHarness(t, ts("07:58"), harnessOpt{}, srule(t, sc, 2, 0, app.ScheduleEntry{At: "08:00", OnlyFromOff: true}))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:02")
 	h.awaitTaken()
 	sc.Toggle() // manual, between the due time and the late activation
+	before := snapScene(sc)
 	h.release()
 	h.waitDone(1)
 	h.expect(1, lnSkipped, "level=info")
+	h.expect(0, lnSelected)
 	if sc.CurrentState() != 1 {
 		t.Errorf("CurrentState %d, want 1 (the manual toggle)", sc.CurrentState())
+	}
+	if after := snapScene(sc); after != before {
+		t.Errorf("the skip changed the scene: %+v -> %+v", before, after)
+	}
+	if _, calls := dev.state(); fmt.Sprint(calls) != "[on]" {
+		t.Errorf("device calls %v, want only the manual [on]", calls)
+	}
+	if len(ft.timers) != 1 || ft.timers[0].d != time.Minute || ft.timers[0].cancelled {
+		t.Errorf("timers %d, want only the manual state's 1m step, still pending", len(ft.timers))
+	}
+}
+
+// AC8: an occurrence in a worker's hand whose admission sample is plausible
+// but before its due instant is dropped with no side effects; one in hand
+// when Stop is called is dropped by Stop and the worker samples nothing.
+func TestSchedulerAC8_InHandBeforeDueInstant(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(map[bool]string{false: "worker samples before due", true: "stopped in hand"}[stop], func(t *testing.T) {
+			dev := newRecordingDevice("A")
+			sc := newSchedScene(t, "P", []Controllable{dev},
+				SceneStateConfig{Name: "Off", Actions: []string{"off:A"}},
+				SceneStateConfig{Name: "On", Actions: []string{"on:A", "after:1m:off:A"}})
+			ft := &fakeSceneTimers{}
+			ft.install(sc)
+			h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
+			h.begin()
+			h.pauseTakes(pauseAll)
+			h.tickAt("08:00")
+			h.awaitTaken()
+			before := snapScene(sc)
+			h.clk.set(ts("07:59:30")) // plausible, before the due instant
+			want := dropClockBack
+			if stop {
+				h.s.Stop()
+				want = dropStillInHand
+			}
+			samples := h.clk.samples()
+			h.release()
+			h.waitDone(1)
+			h.expect(1, lnDropped, reason(want), "level=warn", "due=2026-11-30T08:00:00Z")
+			h.expect(1, lnDropped)
+			h.expect(0, lnSelected)
+			if after := snapScene(sc); after != before {
+				t.Errorf("state, timers or ticket changed: %+v -> %+v", before, after)
+			}
+			if len(ft.timers) != 0 {
+				t.Errorf("%d delayed steps scheduled", len(ft.timers))
+			}
+			if _, calls := dev.state(); len(calls) != 0 {
+				t.Errorf("device calls %v", calls)
+			}
+			if n := h.clk.samples() - samples; (stop && n != 0) || (!stop && n != 1) {
+				t.Errorf("worker took %d samples", n)
+			}
+		})
 	}
 }
 
@@ -914,7 +1146,7 @@ func TestSchedulerAC8_SelectedBehindBlockedManualWorkAppliesLate(t *testing.T) {
 	dev := newRecordingDevice("A")
 	sc := newSchedScene(t, "P", []Controllable{dev})
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 2, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	dev.mu.Lock()
 	dev.blockOn = "on"
 	dev.mu.Unlock()
@@ -939,7 +1171,7 @@ func TestSchedulerAC8_EligibilityTooLateAtSelection(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	before := snapScene(sc)
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:00")
 	h.awaitTaken()
@@ -955,15 +1187,25 @@ func TestSchedulerAC8_EligibilityTooLateAtSelection(t *testing.T) {
 // ---------------------------------------------------------------- AC9
 
 func TestSchedulerAC9a_TeardownWithBlockedDevice(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Stop", true: "context cancelled"}[cancelled], func(t *testing.T) {
+			testTeardownWithBlockedDevice(t, cancelled)
+		})
+	}
+}
+
+func testTeardownWithBlockedDevice(t *testing.T, cancelled bool) {
 	a := newRecordingDevice("A")
 	b := newRecordingDevice("B")
 	sc := newSchedScene(t, "P", []Controllable{a, b},
 		SceneStateConfig{Name: "Off", Actions: []string{"off:A", "off:B"}},
 		SceneStateConfig{Name: "On", Actions: []string{"on:A", "on:B"}})
-	h := newSchedHarness(t, ts("07:58"), harnessOpt{},
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newSchedHarness(t, ts("07:58"), harnessOpt{ctx: ctx},
 		srule(t, sc, 1, 0, at("07:59")),
 		srule(t, sc, 0, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	a.mu.Lock()
 	a.blockOn = "on"
 	a.mu.Unlock()
@@ -975,7 +1217,12 @@ func TestSchedulerAC9a_TeardownWithBlockedDevice(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		h.s.Stop()
+		if cancelled {
+			cancel()
+			<-h.s.Done() // the context's stop has entered the stopped phase
+		} else {
+			h.s.Stop()
+		}
 		sc.Close()
 		close(done)
 	}()
@@ -984,11 +1231,22 @@ func TestSchedulerAC9a_TeardownWithBlockedDevice(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop/Close waited for the blocked device call")
 	}
+	if cancelled {
+		// No caller waits for a cancellation's stop; its line follows.
+		waitUntil(t, "the stop's drop line", func() bool { return h.logs.count(lnDropped) == 1 })
+	}
 	// AC17: Stop logged the queued occurrence once, without waiting.
 	h.expect(1, lnDropped, "due=2026-11-30T08:00:00Z", reason(dropStillQueued))
 
 	close(a.release)
-	h.waitDone(1)
+	// Join the worker: it has exited, so nothing more can be processed.
+	joined := make(chan struct{})
+	go func() { h.s.workers.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker did not exit after the blocked call returned")
+	}
 	if _, calls := a.state(); fmt.Sprint(calls) != "[on]" {
 		t.Errorf("A calls %v, want [on]", calls)
 	}
@@ -1010,7 +1268,7 @@ func TestSchedulerAC9b_NestedChildWaitingForTicketAtClose(t *testing.T) {
 		SceneStateConfig{Name: "Off", Actions: []string{"off:Child"}},
 		SceneStateConfig{Name: "On", Actions: []string{"on:Child"}})
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, parent, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	x.mu.Lock()
 	x.blockOn = "on"
 	x.mu.Unlock()
@@ -1044,7 +1302,7 @@ func TestSchedulerAC9d_QueueCap(t *testing.T) {
 		rules = append(rules, srule(t, sc, 1, i, at("08:00")))
 	}
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, rules...)
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:00")
 	h.s.mu.Lock()
@@ -1054,9 +1312,14 @@ func TestSchedulerAC9d_QueueCap(t *testing.T) {
 		t.Errorf("queue length %d exceeds the cap %d", n, scheduleQueueCap)
 	}
 	h.expect(4, lnDropped, reason(dropOverflow), "level=warn")
-	// The oldest (first four in due/config order) were dropped.
-	h.expect(1, lnDropped, reason(dropOverflow), `entry="#1 08:00"`)
-	h.expect(0, lnDropped, reason(dropOverflow), `entry="#5 08:00"`)
+	// The oldest (first four in due/config order) were dropped, each once.
+	for i := 1; i <= scheduleQueueCap+4; i++ {
+		want := 0
+		if i <= 4 {
+			want = 1
+		}
+		h.expect(want, lnDropped, reason(dropOverflow), fmt.Sprintf(`entry="#%d 08:00"`, i), "scene=P", "state=On", "due=2026-11-30T08:00:00Z")
+	}
 }
 
 // ---------------------------------------------------------------- AC10
@@ -1069,7 +1332,7 @@ func TestSchedulerAC10_BlockedSceneDoesNotDelayOthers(t *testing.T) {
 	h := newSchedHarness(t, ts("07:58"), harnessOpt{},
 		srule(t, x, 1, 0, at("07:59")),
 		srule(t, y, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	a.mu.Lock()
 	a.blockOn = "on"
 	a.mu.Unlock()
@@ -1096,13 +1359,18 @@ func TestSchedulerAC10_SharedOutputLastWriteWins(t *testing.T) {
 		srule(t, x, 1, 0, at("08:00")),
 		srule(t, y, 1, 0, at("08:00")),
 		srule(t, x, 0, 0, at("08:01")))
-	h.begin(nil)
+	h.begin()
 	h.tickAt("08:00")
 	h.waitDone(2)
 	_, calls := l.state()
 	bri, _ := l.GetBrightness()
 	if len(calls) != 2 || calls[1] != fmt.Sprintf("brightness:%d", bri) {
 		t.Errorf("calls %v brightness %d: the last write must win", calls, bri)
+	}
+	for _, w := range []string{"brightness:10", "brightness:20"} {
+		if n := strings.Count(fmt.Sprint(calls), w); n != 1 {
+			t.Errorf("calls %v: %s written %d times, want once", calls, w, n)
+		}
 	}
 	h.tickAt("08:01") // the loop keeps dispatching
 	h.waitDone(3)
@@ -1117,7 +1385,7 @@ func TestSchedulerAC11_ImplausibleClock(t *testing.T) {
 	t.Run("at start", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("2025-12-31 23:00"), harnessOpt{}, srule(t, sc, 1, 0, at("23:30")))
-		h.begin(nil)
+		h.begin()
 		if s := h.s.Status(); s != ScheduleStatusWaitingForClock {
 			t.Errorf("status %q", s)
 		}
@@ -1134,14 +1402,14 @@ func TestSchedulerAC11_ImplausibleClock(t *testing.T) {
 	t.Run("steps below the threshold while running", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("2025-11-30 07:59")
 		h.tickAt("2025-11-30 08:00")
 		if s := h.s.Status(); s != ScheduleStatusWaitingForClock {
 			t.Errorf("status %q", s)
 		}
-		if n := h.s.Next(sc); !n.At.IsZero() {
-			t.Errorf("Next = %+v, want none", n)
+		if n := h.s.Next(sc); !n.At.IsZero() || n.Status != ScheduleStatusWaitingForClock {
+			t.Errorf("Next = %+v, want none, waiting for clock", n)
 		}
 		if h.handed() != 0 {
 			t.Error("an occurrence was handed over with an implausible clock")
@@ -1157,14 +1425,14 @@ func TestSchedulerAC12_NextAfterRewindIsAfterMark(t *testing.T) {
 	h := newSchedHarness(t, ts("09:59"), harnessOpt{},
 		srule(t, sc, 1, 0, at("08:00")),
 		srule(t, sc, 2, 0, at("10:30")))
-	h.begin(nil)
+	h.begin()
 	h.tickAt("10:00")
 	h.clk.set(ts("07:00")) // read before the loop samples
 	n := h.s.Next(sc)
 	if !n.At.Equal(ts("10:30")) || n.StateIndex != 2 || n.Status != ScheduleStatusClockWentBack {
 		t.Errorf("Next = %+v, want 10:30 state 2 with the rewind status", n)
 	}
-	h.s.tick()
+	h.tick()
 	if n2 := h.s.Next(sc); !n2.At.Equal(ts("10:30")) {
 		t.Errorf("Next after the loop's sample = %+v", n2)
 	}
@@ -1174,16 +1442,33 @@ func TestSchedulerAC12_NextReportsFarOneTimeAndOnlyFromOff(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("10:00"), harnessOpt{},
 		srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", Date: "2028-06-01"}))
-	h.begin(nil)
+	h.begin()
 	if n := h.s.Next(sc); !n.At.Equal(ts("2028-06-01 08:00")) {
 		t.Errorf("one-time date beyond 366 days: Next = %+v", n)
 	}
 	sc2 := newSchedScene(t, "Q", []Controllable{newRecordingDevice("B")})
+	sc2.Activate(1) // not at state 0: the entry is still the next attempt
 	h2 := newSchedHarness(t, ts("10:00"), harnessOpt{},
-		srule(t, sc2, 1, 0, app.ScheduleEntry{At: "11:00", OnlyFromOff: true}))
-	h2.begin(nil)
-	if n := h2.s.Next(sc2); !n.At.Equal(ts("11:00")) || n.Status != "" {
+		srule(t, sc2, 2, 0, app.ScheduleEntry{At: "11:00", OnlyFromOff: true}),
+		srule(t, sc2, 1, 0, at("12:00")))
+	h2.begin()
+	if n := h2.s.Next(sc2); !n.At.Equal(ts("11:00")) || n.StateIndex != 2 || n.Status != "" {
 		t.Errorf("OnlyFromOff entry: Next = %+v", n)
+	}
+	// Taken by a paused worker: still reported, while eligible.
+	h2.pauseTakes(pauseAll)
+	h2.tickAt("11:00")
+	h2.awaitTaken()
+	h2.clk.set(ts("11:03"))
+	if n := h2.s.Next(sc2); !n.At.Equal(ts("11:00")) || n.StateIndex != 2 {
+		t.Errorf("in hand: Next = %+v, want 11:00 state 2", n)
+	}
+	h2.pauseTakes(nil)
+	h2.release()
+	h2.waitDone(1)
+	h2.expect(1, lnSkipped)
+	if n := h2.s.Next(sc2); !n.At.Equal(ts("12:00")) {
+		t.Errorf("after the skip: Next = %+v, want 12:00", n)
 	}
 	if n := h2.s.Next(sc); !n.At.IsZero() {
 		t.Errorf("a scene without rules: Next = %+v", n)
@@ -1193,7 +1478,7 @@ func TestSchedulerAC12_NextReportsFarOneTimeAndOnlyFromOff(t *testing.T) {
 func TestSchedulerAC12_DueNotYetHandedOverIsReported(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("07:50"), harnessOpt{}, srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", Date: "2026-11-30"}))
-	h.begin(nil)
+	h.begin()
 	h.clk.set(ts("08:02")) // the loop has not woken since 07:50
 	if n := h.s.Next(sc); !n.At.Equal(ts("08:00")) || n.Status != "" {
 		t.Errorf("Next = %+v, want 08:00", n)
@@ -1216,7 +1501,7 @@ func TestSchedulerAC12_QueuedBehindBlockedWhileEligible(t *testing.T) {
 			srule(t, sc, 1, 0, at("07:59")),
 			srule(t, sc, 2, 0, at("08:00")),
 			srule(t, sc, 2, 1, at("09:00")))
-		h.begin(nil)
+		h.begin()
 		dev.mu.Lock()
 		dev.blockOn = "on"
 		dev.mu.Unlock()
@@ -1258,7 +1543,7 @@ func TestSchedulerAC12_QueuedBehindBlockedWhileEligible(t *testing.T) {
 func TestSchedulerAC12_WaitingRecordedByWorker(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("07:58"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")), srule(t, sc, 1, 1, at("09:00")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
 	h.tickAt("08:02")
 	h.awaitTaken()
@@ -1277,18 +1562,25 @@ func TestSchedulerAC12_WaitingRecordedByWorker(t *testing.T) {
 func TestSchedulerAC12_ReadOverlappingScan(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-	h.begin(nil)
+	h.begin()
 	h.pauseTakes(pauseAll)
-	h.s.mu.Lock()
+	h.clk.set(ts("08:01:59")) // the read starts before the loop's 08:02 sample
+	h.s.mu.Lock()             // the loop holds the mutex for its scan
+	atLock := make(chan struct{})
+	h.s.hookNextLock = func() { close(atLock) }
 	got := make(chan sceneNextAttempt)
 	go func() { got <- h.s.Next(sc) }()
-	time.Sleep(10 * time.Millisecond) // let the read queue on the mutex
+	<-atLock // the read has started and is about to wait for the mutex
+	before := h.clk.samples()
 	h.clk.set(ts("08:02"))
-	h.s.tickLocked() // the loop queues 08:00 and advances the mark
-	h.s.mu.Unlock()
+	h.s.tickLocked(h.s.now().Round(0)) // queues 08:00 and advances the mark
+	h.s.unlockAndWrite()
 	n := <-got
 	if !n.At.Equal(ts("08:00")) || n.Status != "" {
-		t.Errorf("Next = %+v, want 08:00 and no rewind", n)
+		t.Errorf("Next = %+v, want 08:00 and no rewind (the read sampled before locking?)", n)
+	}
+	if h.clk.samples() != before+2 {
+		t.Errorf("%d samples, want the scan's and the read's", h.clk.samples()-before)
 	}
 	h.awaitTaken()
 }
@@ -1296,13 +1588,13 @@ func TestSchedulerAC12_ReadOverlappingScan(t *testing.T) {
 func TestSchedulerAC12_LongRewindReadBeforeAndAfterLoop(t *testing.T) {
 	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 	h := newSchedHarness(t, ts("08:01"), harnessOpt{}, srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", Date: "2026-11-28"}))
-	h.begin(nil)
+	h.begin()
 	h.tickAt("08:02")
 	h.clk.set(ts("2026-11-28 07:59"))
 	if n := h.s.Next(sc); !n.At.IsZero() || n.Status != ScheduleStatusClockWentBack {
 		t.Errorf("before the loop: Next = %+v, want none with the rewind status", n)
 	}
-	h.s.tick()
+	h.tick()
 	if n := h.s.Next(sc); !n.At.Equal(ts("2026-11-28 08:00")) || n.Status != "" {
 		t.Errorf("after the loop: Next = %+v, want 28 Nov 08:00", n)
 	}
@@ -1315,7 +1607,7 @@ func TestSchedulerAC12_NotRunningAndWaitingStatus(t *testing.T) {
 	if n := h.s.Next(sc); !n.At.IsZero() || n.Status != ScheduleStatusNotRunning {
 		t.Errorf("before start: %+v", n)
 	}
-	h.begin(nil)
+	h.begin()
 	if n := h.s.Next(sc); !n.At.Equal(ts("08:00")) || n.Status != "" {
 		t.Errorf("running: %+v", n)
 	}
@@ -1328,13 +1620,13 @@ func TestSchedulerAC12_NotRunningAndWaitingStatus(t *testing.T) {
 	}
 	// Implausible first sample, fresh and inherited.
 	h2 := newSchedHarness(t, ts("2025-01-01 07:00"), harnessOpt{}, r)
-	h2.begin(nil)
+	h2.begin()
 	if n := h2.s.Next(sc); n.Status != ScheduleStatusWaitingForClock || !n.At.IsZero() {
 		t.Errorf("implausible start: %+v", n)
 	}
 	st.Waiting = true
-	h3 := newSchedHarness(t, ts("2025-01-01 07:00"), harnessOpt{}, r)
-	h3.begin(&st)
+	h3 := newSchedHarness(t, ts("2025-01-01 07:00"), harnessOpt{inherited: &st}, r)
+	h3.begin()
 	if n := h3.s.Next(sc); n.Status != ScheduleStatusWaitingForClock || !n.At.IsZero() {
 		t.Errorf("inherited waiting: %+v", n)
 	}
@@ -1349,7 +1641,7 @@ func TestSchedulerAC12_ForecastIgnoresMarkAndPhase(t *testing.T) {
 	s := newSceneScheduler([]sceneScheduleRule{
 		srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", OnlyFromOff: true}),
 		srule(t, sc, 2, 0, at("07:00")),
-	}, time.UTC, nil, log.New(nil))
+	}, time.UTC, nil, log.New(nil), nil)
 	f := s.Forecast(sc, ts("07:30"))
 	if !f.At.Equal(ts("08:00")) || f.StateIndex != 1 || f.Entry != 0 {
 		t.Errorf("Forecast = %+v", f)
@@ -1376,7 +1668,7 @@ func TestSchedulerAC17_LogLinesLevelsAndFields(t *testing.T) {
 			SceneStateConfig{Name: "Off", Actions: []string{"off:D"}},
 			SceneStateConfig{Name: "Up", Actions: []string{"brightness_up:10:D"}})
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", Days: []string{"Mon"}}))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:00")
 		h.waitDone(1)
 		f := fields("Up", "#1 08:00 Mon", "2026-11-30T08:00:00Z")
@@ -1391,7 +1683,7 @@ func TestSchedulerAC17_LogLinesLevelsAndFields(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		sc.Activate(1)
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 2, 0, app.ScheduleEntry{At: "08:00", OnlyFromOff: true}))
-		h.begin(nil)
+		h.begin()
 		h.tickAt("08:00")
 		h.waitDone(1)
 		h.expect(1, append([]string{lnSkipped, "level=info"}, fields("Two", "#1 08:00", "2026-11-30T08:00:00Z")...)...)
@@ -1407,7 +1699,7 @@ func TestSchedulerAC17_LogLinesLevelsAndFields(t *testing.T) {
 		t.Run("dropped "+c.reason, func(t *testing.T) {
 			sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 			h := newSchedHarness(t, ts("07:58"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-			h.begin(nil)
+			h.begin()
 			h.pauseTakes(pauseAll)
 			h.tickAt("08:02")
 			h.awaitTaken()
@@ -1424,7 +1716,7 @@ func TestSchedulerAC17_LogLinesLevelsAndFields(t *testing.T) {
 		h := newSchedHarness(t, ts("07:58"), harnessOpt{},
 			srule(t, sc, 1, 0, at("08:00")),
 			srule(t, sc, 2, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.pauseTakes(pauseAll)
 		h.tickAt("08:00")
 		h.awaitTaken() // state 1 in hand; state 2 queued
@@ -1438,14 +1730,15 @@ func TestSchedulerAC17_LogLinesLevelsAndFields(t *testing.T) {
 	t.Run("dropped scene closed", func(t *testing.T) {
 		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
 		h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
-		h.begin(nil)
+		h.begin()
 		h.pauseTakes(pauseAll)
 		h.tickAt("08:00")
 		h.awaitTaken()
 		sc.Close()
 		h.release()
 		h.waitDone(1)
-		h.expect(1, lnDropped, "level=warn", reason(dropSceneClosed))
+		h.expect(1, append([]string{lnDropped, "level=warn", reason(dropSceneClosed)}, fields("On", "#1 08:00", "2026-11-30T08:00:00Z")...)...)
+		h.expect(1, lnDropped)
 	})
 }
 
@@ -1460,7 +1753,7 @@ func TestSchedulerLoopTimerAndContext(t *testing.T) {
 	logs := &logCapture{}
 	clk := &schedClock{}
 	clk.set(ts("07:59:50"))
-	s := newSceneScheduler([]sceneScheduleRule{srule(t, sc, 1, 0, at("08:00"))}, time.UTC, nil, logs.logger())
+	s := newSceneScheduler([]sceneScheduleRule{srule(t, sc, 1, 0, at("08:00"))}, time.UTC, nil, logs.logger(), nil)
 	s.now = clk.now
 	type timer struct {
 		d time.Duration
@@ -1473,7 +1766,7 @@ func TestSchedulerLoopTimerAndContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s.Start(ctx, nil)
+	s.Start(ctx)
 	if st := s.Status(); st != "" {
 		t.Errorf("status after Start %q", st)
 	}
@@ -1499,12 +1792,385 @@ func TestSchedulerLoopTimerAndContext(t *testing.T) {
 	}
 
 	// No rules: no goroutine, Done closes at Stop.
-	empty := newSceneScheduler(nil, time.UTC, nil, log.New(nil))
+	empty := newSceneScheduler(nil, time.UTC, nil, log.New(nil), nil)
 	empty.now = clk.now
-	empty.Start(context.Background(), nil)
+	empty.Start(context.Background())
 	if empty.Status() != "" {
 		t.Errorf("empty scheduler status %q", empty.Status())
 	}
 	empty.Stop()
 	<-empty.Done()
+}
+
+// ---------------------------------------------------------------- review
+
+// Finding 1: the inherited clock state is installed at construction, so a
+// generation stopped before it started hands it on unchanged.
+func TestSchedulerReloadStoppedBeforeStart(t *testing.T) {
+	t.Run("mark", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		clk := &schedClock{}
+		r := srule(t, sc, 1, 0, at("08:00"))
+		a := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk}, r)
+		a.begin()
+		a.tickAt("08:00")
+		a.waitDone(1)
+		a.tickAt("08:02")
+		stA := a.s.Stop()
+		if !stA.Mark.Equal(ts("08:02")) {
+			t.Fatalf("A's mark %v", stA.Mark)
+		}
+		clk.set(ts("07:59")) // the clock goes back
+		b := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk, inherited: &stA}, r)
+		stB := b.s.Stop() // reloaded again before B started
+		if stB != stA {
+			t.Fatalf("B, stopped before Start, returned %+v, want the inherited %+v", stB, stA)
+		}
+		b.s.Start(context.Background()) // a late Start is a no-op
+		c := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk, inherited: &stB}, r)
+		c.begin()
+		for _, s := range []string{"08:00", "08:01", "08:02"} {
+			c.tickAt(s)
+		}
+		if c.handed() != 0 || b.handed() != 0 {
+			t.Errorf("08:00 handed over again after the chained reload (B %d, C %d)", b.handed(), c.handed())
+		}
+		if got := a.logs.count(lnSelected) + b.logs.count(lnSelected) + c.logs.count(lnSelected); got != 1 {
+			t.Errorf("%d selections across the generations, want 1", got)
+		}
+	})
+	t.Run("waiting", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		clk := &schedClock{}
+		rules := []sceneScheduleRule{srule(t, sc, 1, 0, at("08:00")), srule(t, sc, 2, 0, at("07:58"))}
+		a := newSchedHarness(t, ts("08:01"), harnessOpt{clk: clk}, rules...)
+		a.begin()
+		a.tickAt("08:02")
+		a.tickAt("2025-06-01 08:02")
+		stA := a.s.Stop()
+		if !stA.Waiting {
+			t.Fatalf("A's state %+v", stA)
+		}
+		b := newSchedHarness(t, ts("2025-06-01 08:02"), harnessOpt{clk: clk, inherited: &stA}, rules...)
+		if stB := b.s.Stop(); stB != stA {
+			t.Fatalf("B returned %+v, want %+v", stB, stA)
+		}
+		// Still implausible: C keeps waiting.
+		c := newSchedHarness(t, ts("2025-06-01 08:03"), harnessOpt{clk: clk, inherited: &stA}, rules...)
+		c.begin()
+		if s := c.s.Status(); s != ScheduleStatusWaitingForClock {
+			t.Errorf("C status %q, want waiting", s)
+		}
+		stC := c.s.Stop()
+		// Recovered below the old mark: D starts from now (waiting wins).
+		d := newSchedHarness(t, ts("07:59"), harnessOpt{clk: clk, inherited: &stC}, rules...)
+		d.begin()
+		d.tickAt("08:00")
+		d.waitDone(1)
+		d.expect(1, lnSelected, "due=2026-11-30T08:00:00Z")
+		d.expect(0, lnSelected, "07:58")
+	})
+	t.Run("nothing inherited, never started", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		r := srule(t, sc, 1, 0, at("08:00"))
+		a := newSchedHarness(t, ts("07:00"), harnessOpt{}, r)
+		st := a.s.Stop()
+		if st != (scheduleClockState{}) {
+			t.Fatalf("never started: %+v, want the zero state", st)
+		}
+		// The zero state is "no baseline": the next one starts from now.
+		b := newSchedHarness(t, ts("08:00:30"), harnessOpt{inherited: &st}, r)
+		b.begin()
+		if cs := b.clockState(); !cs.Mark.Equal(ts("08:00:30")) || cs.Waiting {
+			t.Errorf("after the zero state: %+v, want mark now", cs)
+		}
+		b.tickAt("08:01")
+		if b.handed() != 0 {
+			t.Error("an occurrence before the start was handed over")
+		}
+	})
+}
+
+// Finding 2: a cancelled context is a Stop, checked before the first sample,
+// before every scan and at admission.
+func TestSchedulerCancelledContext(t *testing.T) {
+	noAfterCtx := func(h *schedHarness) {
+		// Only the inline checks: the AfterFunc never fires.
+		h.s.afterCtx = func(context.Context, func()) func() bool { return func() bool { return true } }
+	}
+	t.Run("already cancelled at Start", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		logs := &logCapture{}
+		clk := &schedClock{}
+		clk.set(ts("07:59"))
+		s := newSceneScheduler([]sceneScheduleRule{srule(t, sc, 1, 0, at("08:00"))}, time.UTC, nil, logs.logger(), nil)
+		s.now = clk.now
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s.Start(ctx)
+		if n := clk.samples(); n != 0 {
+			t.Errorf("%d clock samples after a cancelled Start", n)
+		}
+		if st := s.Status(); st != ScheduleStatusNotRunning {
+			t.Errorf("status %q", st)
+		}
+		select {
+		case <-s.Done():
+		default:
+			t.Error("Done not closed")
+		}
+		if logs.count(`msg="scene scheduler stopped"`) != 1 {
+			t.Errorf("no stop line:\n%s", logs)
+		}
+	})
+	t.Run("cancelled before a scan", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		ctx, cancel := context.WithCancel(context.Background())
+		h := newSchedHarness(t, ts("07:59"), harnessOpt{ctx: ctx}, srule(t, sc, 1, 0, at("08:00")))
+		noAfterCtx(h)
+		h.begin()
+		cancel()
+		samples := h.clk.samples()
+		h.clk.set(ts("08:00"))
+		if _, _, ok := h.s.tick(); ok {
+			t.Error("tick ran after the cancellation")
+		}
+		if h.clk.samples() != samples || h.handed() != 0 {
+			t.Errorf("samples %d, handed %d after the cancellation", h.clk.samples()-samples, h.handed())
+		}
+		if st := h.s.Status(); st != ScheduleStatusNotRunning {
+			t.Errorf("status %q", st)
+		}
+		h.expect(1, `msg="scene scheduler stopped"`)
+	})
+	t.Run("admission refuses once cancelled", func(t *testing.T) {
+		dev := newRecordingDevice("A")
+		sc := newSchedScene(t, "P", []Controllable{dev})
+		ctx, cancel := context.WithCancel(context.Background())
+		h := newSchedHarness(t, ts("07:59"), harnessOpt{ctx: ctx},
+			srule(t, sc, 1, 0, at("08:00")),
+			srule(t, sc, 2, 0, at("08:00")))
+		noAfterCtx(h)
+		h.begin()
+		h.pauseTakes(pauseAll)
+		h.tickAt("08:00")
+		h.awaitTaken()
+		cancel()
+		samples := h.clk.samples()
+		h.release()
+		h.waitDone(1)
+		h.expect(1, lnDropped, reason(dropStillInHand), "state=On")
+		h.expect(1, lnDropped, reason(dropStillQueued), "state=Two")
+		h.expect(2, lnDropped)
+		h.expect(0, lnSelected)
+		if h.clk.samples() != samples || sc.CurrentState() != 0 {
+			t.Errorf("admission sampled (%d) or selected (%d) after the cancellation", h.clk.samples()-samples, sc.CurrentState())
+		}
+		if _, calls := dev.state(); len(calls) != 0 {
+			t.Errorf("device calls %v", calls)
+		}
+		if st := h.s.Status(); st != ScheduleStatusNotRunning {
+			t.Errorf("status %q", st)
+		}
+		h.s.Stop()
+		h.expect(2, lnDropped) // a later Stop logs nothing more
+		h.expect(1, `msg="scene scheduler stopped"`)
+	})
+	t.Run("loop: cancellation with a wake ready", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		logs := &logCapture{}
+		clk := &schedClock{}
+		clk.set(ts("07:59"))
+		s := newSceneScheduler([]sceneScheduleRule{srule(t, sc, 1, 0, at("08:00"))}, time.UTC, nil, logs.logger(), nil)
+		s.now = clk.now
+		s.afterCtx = func(context.Context, func()) func() bool { return func() bool { return true } }
+		timers := make(chan func(), 4)
+		s.afterFunc = func(d time.Duration, f func()) func() {
+			timers <- f
+			return func() {}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		s.Start(ctx)
+		f := <-timers
+		cancel()
+		clk.set(ts("08:00"))
+		f() // the wake is ready together with the cancellation
+		select {
+		case <-s.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the loop did not stop")
+		}
+		if logs.count(lnSelected) != 0 || s.handed != 0 {
+			t.Errorf("an occurrence was handed over after the cancellation:\n%s", logs)
+		}
+	})
+	t.Run("no rules", func(t *testing.T) {
+		s := newSceneScheduler(nil, time.UTC, nil, log.New(nil), nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		s.Start(ctx)
+		if st := s.Status(); st != "" {
+			t.Errorf("status %q", st)
+		}
+		cancel()
+		select {
+		case <-s.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("a scheduler without rules did not stop on cancellation")
+		}
+		waitUntil(t, "stopped", func() bool { return s.Status() == ScheduleStatusNotRunning })
+	})
+}
+
+// Finding 3: an outcome a worker decided before its FIFO wait is logged
+// before Stop returns, exactly once, even when the worker is paused between
+// the decision and its line.
+func TestSchedulerStopWaitsForDecidedOutcome(t *testing.T) {
+	cases := []struct {
+		kind  string
+		line  []string
+		setup func(h *schedHarness, sc *Scene)
+	}{
+		{outcomeSelected, []string{lnSelected}, func(*schedHarness, *Scene) {}},
+		{outcomeSkipped, []string{lnSkipped}, func(_ *schedHarness, sc *Scene) { sc.Activate(2) }},
+		{outcomeDropped, []string{lnDropped, reason(dropTooLate)}, func(h *schedHarness, _ *Scene) { h.clk.set(ts("08:06")) }},
+		{outcomeClosed, []string{lnDropped, reason(dropSceneClosed)}, func(_ *schedHarness, sc *Scene) { sc.Close() }},
+	}
+	for _, c := range cases {
+		t.Run(c.kind, func(t *testing.T) {
+			dev := newRecordingDevice("A")
+			sc := newSchedScene(t, "P", []Controllable{dev})
+			h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, app.ScheduleEntry{At: "08:00", OnlyFromOff: true}))
+			decided := make(chan string, 1)
+			proceed := make(chan struct{})
+			h.s.hookBeforeLog = func(_ *scheduleItem, kind string) {
+				decided <- kind
+				<-proceed
+			}
+			stopWaiting := make(chan struct{})
+			h.s.hookStopWait = func() { close(stopWaiting) }
+			h.begin()
+			h.pauseTakes(pauseAll)
+			h.tickAt("08:00")
+			h.awaitTaken()
+			c.setup(h, sc)
+			h.pauseTakes(nil)
+			h.release()
+			if kind := <-decided; kind != c.kind {
+				t.Fatalf("decided %q, want %q", kind, c.kind)
+			}
+			h.expect(0, c.line...) // paused before its line
+			stopped := make(chan struct{})
+			var linesAtReturn int
+			go func() {
+				h.s.Stop()
+				linesAtReturn = h.logs.count(c.line...)
+				close(stopped)
+			}()
+			select {
+			case <-stopWaiting: // Stop is waiting for the decided line
+			case <-stopped:
+				t.Fatalf("Stop returned while a decided outcome was not yet logged (%d lines)", linesAtReturn)
+			}
+			close(proceed)
+			<-stopped
+			if linesAtReturn != 1 {
+				t.Errorf("%d %s lines when Stop returned, want 1", linesAtReturn, c.kind)
+			}
+			h.waitDone(1)
+			h.expect(1, c.line...)
+			drops := 0
+			if c.line[0] == lnDropped {
+				drops = 1
+			}
+			h.expect(drops, lnDropped) // the worker's line only; Stop added none
+			h.expect(0, lnDropped, reason(dropStillInHand))
+		})
+	}
+}
+
+// Finding 9: the sleep after a reset is computed from the new mark; during a
+// short rewind it targets the first occurrence after the old mark; the loop
+// subtracts its processing time when arming.
+func TestSchedulerTimerAroundRewinds(t *testing.T) {
+	t.Run("after a reset", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, ts("08:00:30"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
+		h.begin()
+		h.tickAt("08:01")
+		if d := h.tickAt("2026-11-28 07:59:59"); d != time.Second {
+			t.Errorf("sleep after the reset %v, want 1s (08:00 after the new mark)", d)
+		}
+		h.expect(1, lnRewind25)
+	})
+	t.Run("short rewind, occurrence after the old mark is near", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, ts("07:59:00"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
+		h.begin()
+		h.tickAt("07:59:55")
+		if d := h.tickAt("07:59:50"); d != 10*time.Second {
+			t.Errorf("sleep during a short rewind %v, want 10s", d)
+		}
+	})
+	t.Run("short rewind, occurrence before the old mark is skipped", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, ts("07:59:00"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")), srule(t, sc, 1, 1, at("08:01")))
+		h.begin()
+		h.tickAt("08:00:05")
+		h.waitDone(1)
+		if d := h.tickAt("07:59:58"); d != scheduleMaxSleep {
+			t.Errorf("sleep %v, want %v: 08:00 is at or before the mark and 08:01 is beyond the cap", d, scheduleMaxSleep)
+		}
+		if d := h.tickAt("08:00:50"); d != 10*time.Second {
+			t.Errorf("sleep %v, want 10s to 08:01 (after the mark)", d)
+		}
+	})
+	t.Run("processing time is subtracted", func(t *testing.T) {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		s := newSceneScheduler([]sceneScheduleRule{srule(t, sc, 1, 0, at("08:00"))}, time.UTC, nil, log.New(nil), nil)
+		var mu sync.Mutex
+		calls := 0
+		s.now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls <= 2 { // the start's and the first wake's samples
+				return ts("07:59:50")
+			}
+			return ts("07:59:53") // read when arming: 3 s went by
+		}
+		armed := make(chan time.Duration, 4)
+		s.afterFunc = func(d time.Duration, f func()) func() {
+			armed <- d
+			return func() {}
+		}
+		s.Start(context.Background())
+		defer s.Stop()
+		if d := <-armed; d != 7*time.Second {
+			t.Errorf("armed %v, want 7s (10s minus 3s of processing)", d)
+		}
+	})
+}
+
+// Finding 13: the plausibility threshold is the absolute instant
+// 2026-01-01T00:00:00Z, whatever the controller's zone.
+func TestSchedulerPlausibleFromIsAbsolute(t *testing.T) {
+	waw := mustZone(t, "Europe/Warsaw")
+	for _, c := range []struct {
+		local     time.Time
+		plausible bool
+	}{
+		{time.Date(2026, 1, 1, 0, 30, 0, 0, waw), false}, // 2025-12-31 23:30 UTC
+		{time.Date(2026, 1, 1, 1, 0, 0, 0, waw), true},   // 2026-01-01 00:00 UTC
+	} {
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, c.local, harnessOpt{loc: waw}, srule(t, sc, 1, 0, at("08:00")))
+		h.begin()
+		want := ScheduleStatusWaitingForClock
+		if c.plausible {
+			want = ""
+		}
+		if st := h.s.Status(); st != want {
+			t.Errorf("%s: status %q, want %q", c.local, st, want)
+		}
+	}
 }

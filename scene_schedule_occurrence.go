@@ -301,6 +301,9 @@ type scheduleResolver struct {
 	lat, lon float64
 	hasSite  bool
 	cache    *sunCache // nil: no memoisation
+	// trace, when set (tests only), is called with every anchor date
+	// occurrence resolves.
+	trace func(d civilDate)
 }
 
 // newScheduleResolver returns a resolver for zone loc (time.Local in
@@ -362,6 +365,9 @@ func selects(rule app.ScheduleRule, d civilDate) bool {
 // there is no instant, ok is false and reason says why (reasonDSTGap,
 // reasonNoEvent, …). The instant is in the resolver's zone.
 func (r scheduleResolver) occurrence(rule app.ScheduleRule, d civilDate) (at time.Time, ok bool, reason string) {
+	if r.trace != nil {
+		r.trace(d)
+	}
 	if !d.valid() || !selects(rule, d) {
 		return time.Time{}, false, ""
 	}
