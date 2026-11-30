@@ -905,6 +905,11 @@ func setSceneValue(sc *Scene, state bool) error {
 	target := 0
 	if state {
 		if len(sc.states) < 2 {
+			// A closed scene is refused here too (review finding 8): the
+			// no-op must not acknowledge a state for it.
+			if sc.isClosed() {
+				return ErrSceneClosed
+			}
 			sc.logger.Debug("scene SetValue(true) ignored: no non-off state", "scene", sc.name)
 			return nil
 		}
