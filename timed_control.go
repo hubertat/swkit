@@ -1,6 +1,8 @@
 package swkit
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -12,24 +14,53 @@ import (
 // It is owned by SwKit (one per instance) rather than per-device, so the
 // timer/cleanup logic is not duplicated across device types and composes with
 // future orchestration (e.g. Scenes).
+//
+// Two paths (CHG-001):
+//
+//   - A member device of an enabled auto-off controller (managed): every
+//     operation runs inside the entry's slot and its revert is kept on the
+//     entry (keyed by the entry, not the device), so an auto-off expiry can
+//     remove it and members of one output share it. See setValueForManaged.
+//   - Every other device, and every device when auto-off is not enabled:
+//     bookkeeping keyed by the device object, as before. A per-device mutex
+//     orders two timed requests for one device from prior-state capture
+//     through the write to revert registration; it is not held across other
+//     devices' driver calls.
+//
+// mu only guards the maps and the closed flag; it is never held across a
+// device call. Lock order: see auto_off.go.
 type timedController struct {
 	mu      sync.Mutex
-	pending map[string]*pendingRevert
+	pending map[Controllable]*pendingRevert // unmanaged devices
+	devMu   map[Controllable]*sync.Mutex    // per-device ordering (unmanaged)
+	closed  bool
+	token   uint64 // unmanaged revert tokens
 	logger  *log.Logger
+
+	// autoOff is the instance's auto-off controller (nil = none). Set by
+	// Setup before any device can be reached.
+	autoOff *autoOffController
 
 	// afterFunc schedules f to run after d and returns a cancel func. Defaults
 	// to time.AfterFunc; overridden in tests for deterministic firing.
 	afterFunc func(d time.Duration, f func()) (cancel func())
+
+	// testHookBeforeRegister, when set, runs after the write result is
+	// published and before the revert is registered.
+	testHookBeforeRegister func()
 }
 
 type pendingRevert struct {
 	cancel   func()
 	revertTo bool
+	token    uint64
+	dev      Controllable // the device that created it (managed: the member to write through)
 }
 
 func newTimedController(logger *log.Logger) *timedController {
 	return &timedController{
-		pending: make(map[string]*pendingRevert),
+		pending: make(map[Controllable]*pendingRevert),
+		devMu:   make(map[Controllable]*sync.Mutex),
 		logger:  logger,
 		afterFunc: func(d time.Duration, f func()) func() {
 			t := time.AfterFunc(d, f)
@@ -39,48 +70,159 @@ func newTimedController(logger *log.Logger) *timedController {
 }
 
 // SetValueFor sets dev to state immediately and schedules a revert after d.
-// The revert target is the device's prior state (if it implements Stateful),
-// otherwise the logical opposite of state. Re-triggering before expiry resets
-// the timer while preserving the originally captured revert target, so a chain
-// of overrides still restores the true prior state.
-func (tc *timedController) SetValueFor(dev Controllable, state bool, d time.Duration) {
-	name := dev.Name()
+// Re-triggering before expiry resets the timer while preserving the
+// originally captured revert target, so a chain of overrides still restores
+// the true prior state.
+//
+// For an unmanaged device the revert target is the device's prior state (if
+// it implements Stateful and can be read), otherwise the logical opposite of
+// state. For a managed device it is the entry's effective power state; when
+// that is unknown SetValueFor returns an error without writing. A managed
+// write that is refused (controller closed) or rejected by the driver
+// returns its error and registers no revert, leaving any earlier one as it
+// was.
+func (tc *timedController) SetValueFor(dev Controllable, state bool, d time.Duration) error {
+	if e, m := tc.autoOff.managedDevice(dev); e != nil {
+		return tc.setValueForManaged(e, m, dev, state, d)
+	}
+	tc.setValueForDevice(dev, state, d)
+	return nil
+}
 
+func (tc *timedController) setValueForManaged(e *autoOffEntry, m autoOffMember, dev Controllable, state bool, d time.Duration) error {
+	c := tc.autoOff
+	name := dev.Name()
+	return c.withSlot(e, func() error {
+		var revertTo bool
+		if prev := c.pendingRevertOf(e); prev != nil {
+			revertTo = prev.revertTo // preserve the original prior state
+		} else {
+			on, err := c.effectiveStateLocked(e, m)
+			if err != nil {
+				return fmt.Errorf("timed control: prior state of %s unknown: %w", name, err)
+			}
+			revertTo = on
+		}
+		if err := c.commandLocked(e, m, state); err != nil {
+			return err
+		}
+		if hook := tc.testHookBeforeRegister; hook != nil {
+			hook()
+		}
+		if !c.registerRevert(tc, e, dev, revertTo, d) {
+			tc.logger.Debug("timed control: closed, no revert registered", "device", name)
+			return nil
+		}
+		tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
+		return nil
+	})
+}
+
+// fireManagedRevert is the timer callback of a managed revert: inside the
+// slot, it writes only if its token is still the registered one (an expiry
+// or a newer set_for removes or replaces it).
+func (tc *timedController) fireManagedRevert(e *autoOffEntry, token uint64) {
+	c := tc.autoOff
+	err := c.withSlot(e, func() error {
+		r := c.takeRevert(e, token)
+		if r == nil {
+			return nil
+		}
+		m, _ := r.dev.(autoOffMember)
+		tc.logger.Debug("timed control reverting", "device", r.dev.Name(), "revertTo", r.revertTo)
+		return c.commandLocked(e, m, r.revertTo)
+	})
+	if err != nil && !errors.Is(err, errAutoOffClosed) {
+		tc.logger.Warn("timed control revert failed", "output", e.output, "err", err)
+	}
+}
+
+// deviceLock returns dev's ordering mutex.
+func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+	m, ok := tc.devMu[dev]
+	if !ok {
+		m = &sync.Mutex{}
+		tc.devMu[dev] = m
+	}
+	return m
+}
+
+func (tc *timedController) setValueForDevice(dev Controllable, state bool, d time.Duration) {
+	name := dev.Name()
+	dm := tc.deviceLock(dev)
+	dm.Lock()
+	defer dm.Unlock()
 
 	revertTo := !state
-	if existing, ok := tc.pending[name]; ok {
-		existing.cancel()
+	tc.mu.Lock()
+	existing, replacing := tc.pending[dev]
+	if replacing {
 		revertTo = existing.revertTo // preserve the original prior state
-	} else if sf, ok := dev.(Stateful); ok {
-		if prior, err := sf.GetState(); err == nil {
-			revertTo = prior
-		} else {
-			tc.logger.Debug("timed control could not read prior state, using opposite", "device", name, "err", err)
+	}
+	tc.mu.Unlock()
+	if !replacing {
+		if sf, ok := dev.(Stateful); ok {
+			if prior, err := sf.GetState(); err == nil {
+				revertTo = prior
+			} else {
+				tc.logger.Debug("timed control could not read prior state, using opposite", "device", name, "err", err)
+			}
 		}
 	}
 
 	dev.SetValue(state)
 
-	cancel := tc.afterFunc(d, func() {
-		tc.mu.Lock()
-		delete(tc.pending, name)
-		tc.mu.Unlock()
-		tc.logger.Debug("timed control reverting", "device", name, "revertTo", revertTo)
-		dev.SetValue(revertTo)
-	})
-	tc.pending[name] = &pendingRevert{cancel: cancel, revertTo: revertTo}
+	if hook := tc.testHookBeforeRegister; hook != nil {
+		hook()
+	}
+
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.closed {
+		tc.logger.Debug("timed control: closed, no revert registered", "device", name)
+		return
+	}
+	if p, ok := tc.pending[dev]; ok {
+		p.cancel()
+	}
+	tc.token++
+	token := tc.token
+	cancel := tc.afterFunc(d, func() { tc.fireDeviceRevert(dev, token) })
+	tc.pending[dev] = &pendingRevert{cancel: cancel, revertTo: revertTo, token: token, dev: dev}
 
 	tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
 }
 
-// Close cancels all pending reverts without firing them.
+func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
+	dm := tc.deviceLock(dev)
+	dm.Lock()
+	defer dm.Unlock()
+
+	tc.mu.Lock()
+	p, ok := tc.pending[dev]
+	if !ok || p.token != token {
+		tc.mu.Unlock()
+		return
+	}
+	delete(tc.pending, dev)
+	tc.mu.Unlock()
+
+	tc.logger.Debug("timed control reverting", "device", dev.Name(), "revertTo", p.revertTo)
+	dev.SetValue(p.revertTo)
+}
+
+// Close cancels all pending reverts without firing them; nothing is
+// registered afterwards.
 func (tc *timedController) Close() {
 	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	for name, p := range tc.pending {
+	tc.closed = true
+	for dev, p := range tc.pending {
 		p.cancel()
-		delete(tc.pending, name)
+		delete(tc.pending, dev)
 	}
+	ac := tc.autoOff
+	tc.mu.Unlock()
+	ac.cancelReverts()
 }

@@ -534,9 +534,11 @@ func (sw *SwKit) StartTicker(ctx context.Context, interval time.Duration, forceE
 }
 
 // SetDeviceValueFor sets a controllable device to state for the given duration,
-// then reverts to its prior state. See timedController.SetValueFor.
-func (sw *SwKit) SetDeviceValueFor(dev Controllable, state bool, d time.Duration) {
-	sw.timed.SetValueFor(dev, state, d)
+// then reverts to its prior state. See timedController.SetValueFor: for a
+// device managed by auto-off it fails, writing nothing, when the prior state
+// is unknown, and it returns a refused or rejected write.
+func (sw *SwKit) SetDeviceValueFor(dev Controllable, state bool, d time.Duration) error {
+	return sw.timed.SetValueFor(dev, state, d)
 }
 
 func (sw *SwKit) Close() (err error) {

@@ -823,7 +823,13 @@ func (p *SwKitProvider) SetDeviceValueFor(index int, state bool, seconds int) ap
 		}
 	}
 
-	sw.SetDeviceValueFor(device, state, time.Duration(seconds)*time.Second)
+	if err := sw.SetDeviceValueFor(device, state, time.Duration(seconds)*time.Second); err != nil {
+		return app.ControlResult{
+			DeviceName: device.Name(),
+			Action:     fmt.Sprintf("%s for %ds", actionName(state), seconds),
+			Error:      err,
+		}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),

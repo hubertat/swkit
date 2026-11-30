@@ -75,14 +75,16 @@ type fakeChannel[T comparable] struct {
 	pollInterval time.Duration
 	pollValidity time.Duration
 
-	skipEqual bool
-	writeErr  error
-	readErr   error
+	skipEqual  bool
+	dropWrites bool
+	writeErr   error
+	readErr    error
 
 	nextWriteGate *fakeGate
 	nextReadGate  *fakeGate
 
 	calls  int
+	reads  int
 	writes []fakeWrite[T]
 }
 
@@ -137,6 +139,7 @@ func (c *fakeChannel[T]) readingLocked() (T, error) {
 
 func (c *fakeChannel[T]) read() (T, error) {
 	c.mu.Lock()
+	c.reads++
 	gate := c.nextReadGate
 	c.nextReadGate = nil
 	v, err := c.readingLocked()
@@ -168,6 +171,9 @@ func (c *fakeChannel[T]) write(v T) error {
 		if cur, err := c.readingLocked(); err == nil && cur == v {
 			return nil
 		}
+	}
+	if c.dropWrites {
+		return nil // accepted, never carried out (a lost MQTT message)
 	}
 	c.setHardwareLocked(v)
 	c.writes = append(c.writes, fakeWrite[T]{At: c.now(), Value: v})
@@ -215,6 +221,15 @@ func (c *fakeChannel[T]) SetSkipEqualToReading(skip bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.skipEqual = skip
+}
+
+// SetDropWrites makes Set report success without changing the hardware or
+// recording a write, like a command the driver accepted but the device never
+// received.
+func (c *fakeChannel[T]) SetDropWrites(drop bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dropWrites = drop
 }
 
 // SetWriteError makes every Set fail with err (nil clears it).
@@ -278,6 +293,13 @@ func (c *fakeChannel[T]) Calls() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.calls
+}
+
+// Reads counts every read (GetState) call, including failed ones.
+func (c *fakeChannel[T]) Reads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
 }
 
 func (c *fakeChannel[T]) String() string { return c.name }
