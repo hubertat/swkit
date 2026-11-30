@@ -627,6 +627,9 @@ func (d asyncEmitterDriver) GetPushEventEmitter(string) (drivers.PushEventEmitte
 	return d.em, nil
 }
 
+// The event is delivered while Setup is still returning: Setup is held at its
+// very end (after the buttons subscribed and observation started) until the
+// input's own goroutine has delivered the event and its action finished.
 func TestAutoOffAC14_ButtonEventWhileSetupReturns(t *testing.T) {
 	r := newAORig(t)
 	em := &emitOnSubscribeAsync{subscribeEmitter: subscribeEmitter{name: "async"}, delivered: make(chan struct{})}
@@ -635,8 +638,15 @@ func TestAutoOffAC14_ButtonEventWhileSetupReturns(t *testing.T) {
 		Lights:       []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}},
 		Buttons:      []ButtonConfig{{Name: "B", EventInputName: "btn|push_event|1", ControlDevices: []string{"single_press:on:L"}}},
 	}
+	heldUntilEvent := false
+	sw.testHookSetupReturn = func() {
+		recv(t, "button event before Setup returns", em.delivered)
+		heldUntilEvent = true
+	}
 	r.setup(sw, true)
-	recv(t, "button event", em.delivered)
+	if !heldUntilEvent {
+		t.Fatal("Setup returned before the event was delivered")
+	}
 	r.wantDeadline("L", 10*sec)
 	r.clk.Advance(10 * sec)
 	if got := r.dhist("1"); got != "on@0s off@10s" {
@@ -716,5 +726,249 @@ func TestAutoOffSetupContextStopsObserver(t *testing.T) {
 	cancel()
 	if err := sw.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ---- review finding 13: wiring tests tightened ----
+
+// AC4: a real scene step is a command: an "on" step arms the deadline, a
+// repeated activation renews it, a brightness step on an analog-only member
+// is a power write, and the off state clears both.
+func TestAutoOffAC4_RealSceneSteps(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{
+		Lights:         []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}},
+		DimmableLights: []DimmableLightConfig{{Name: "A", AnalogOutName: "fake|a_out|2", AutoOffSeconds: 20}},
+		Scenes: []SceneConfig{{
+			Name:    "S",
+			Devices: []string{"L", "A"},
+			States: []SceneStateConfig{
+				{Name: "Off", Actions: []string{"off:L", "off:A"}},
+				{Name: "On", Actions: []string{"on:L", "brightness:60:A"}},
+			},
+		}},
+	}, true)
+	sc := r.sw.scenes[0]
+	if err := sc.Activate(1); err != nil {
+		t.Fatal(err)
+	}
+	r.wantDeadline("L", 10*sec)
+	r.wantDeadline("A", 20*sec)
+	r.clk.Advance(4 * sec)
+	if err := sc.Activate(1); err != nil {
+		t.Fatal(err)
+	}
+	r.wantDeadline("L", 14*sec)
+	r.wantDeadline("A", 24*sec)
+	r.clk.Advance(sec)
+	if err := sc.Activate(0); err != nil {
+		t.Fatal(err)
+	}
+	r.wantDeadline("L", -1)
+	r.wantDeadline("A", -1)
+	r.clk.Advance(time.Minute)
+	if got := r.dhist("1"); got != "on@0s on@4s off@5s" {
+		t.Errorf("light history = %q", got)
+	}
+	if got := r.ahist("2"); got != "60@0s 60@4s 0@5s" {
+		t.Errorf("level history = %q", got)
+	}
+}
+
+// AC4: a brightness write blocked in a different driver from the power
+// output does not delay that output's expiry: the off is written at the
+// deadline while the brightness request is still blocked; the brightness
+// lands afterwards and renews nothing.
+func TestAutoOffAC4_BlockedBrightnessOnOtherDriverDoesNotDelayExpiry(t *testing.T) {
+	r := newAORig(t)
+	fd2 := newFakeIoDriver("fake2")
+	fd2.now = r.clk.Now
+	r.setup(&SwKit{
+		extraDrivers: []drivers.IoDriver{fd2},
+		DimmableLights: []DimmableLightConfig{
+			{Name: "D", DigitalOutName: "fake|d_out|1", AnalogOutName: "fake2|a_out|1", AutoOffSeconds: 10},
+		},
+	}, true)
+	dl := r.device("D").(*DimmableLight)
+	dl.SetValue(true)
+	r.clk.Advance(9 * sec)
+
+	gate := fd2.Analog("1").BlockNextWrite()
+	bri := make(chan struct{})
+	go func() { dl.SetBrightness(50); close(bri) }()
+	recv(t, "brightness write", gate.Entered())
+	r.clk.Advance(sec) // the deadline
+	if got := r.dhist("1"); got != "on@0s off@10s" {
+		t.Fatalf("power history at the deadline = %q (brightness still blocked)", got)
+	}
+	notReturned(t, "brightness request", bri)
+	r.clk.Advance(2 * sec)
+	gate.Release()
+	recv(t, "brightness request", bri)
+	r.wantDeadline("D", -1)
+	if got := history(r.clk, fd2.Analog("1").Writes(), func(v int) string { return fmt.Sprint(v) }); got != "50@12s" {
+		t.Errorf("brightness history = %q", got)
+	}
+}
+
+// AC9: old and new instance share the outputs. On the old one an expiry off
+// (output 1) and an ordinary on (output 2) are inside the driver, and further
+// commands are queued behind each. Close crosses its bound and returns; the
+// new instance is set up; then exactly those two writes land, the queued
+// commands write nothing, the late results set no deadline on the old
+// instance, and the new instance gives the device it finds on a full period.
+func TestAutoOffAC9_SharedOutputsOldAndNewInstance(t *testing.T) {
+	r := newAORig(t)
+	cfg := func() *SwKit {
+		return &SwKit{
+			Lights:  []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}},
+			Outlets: []OutletConfig{{Name: "O", DigitalOutName: "fake|d_out|2", AutoOffSeconds: 60}},
+		}
+	}
+	old := r.setup(cfg(), true)
+	out1, out2 := r.fd.Digital("1"), r.fd.Digital("2")
+	oldL, oldO := old.lights[0], old.outlets[0]
+	oldL.SetValue(true)
+
+	g1 := out1.BlockNextWrite()
+	expired := make(chan struct{})
+	go func() { r.clk.Advance(10 * sec); close(expired) }()
+	recv(t, "expiry write", g1.Entered())
+	g2 := out2.BlockNextWrite()
+	onDone := make(chan error, 1)
+	go func() { onDone <- oldO.setValue(true) }()
+	recv(t, "on write", g2.Entered())
+
+	queuedL, queuedO, queuedT := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	go func() { queuedL <- oldL.setValue(true) }()
+	go func() { queuedO <- oldO.setValue(false) }()
+	go func() { queuedT <- oldO.toggle() }()
+
+	closed := make(chan struct{})
+	go func() { _ = old.Close(); close(closed) }()
+	waitFor(t, "old controller closed", func() bool { return old.autoOff.checkOpen() != nil })
+	notReturned(t, "Close inside the bound", closed)
+	r.clk.Advance(autoOffCloseWait) // the bound expires with both writes still inside
+	recv(t, "Close at its bound", closed)
+
+	reads := out1.Reads()
+	fresh := r.setup(cfg(), true) // shares the fake driver and its outputs
+	waitReads(t, "new instance's first pass", reads+1, out1.Reads)
+
+	g1.Release()
+	g2.Release()
+	recv(t, "expiry", expired)
+	if err := recv(t, "on", onDone); err != nil {
+		t.Fatalf("admitted on = %v", err)
+	}
+	for _, q := range []chan error{queuedL, queuedO, queuedT} {
+		if err := recv(t, "queued command", q); !errors.Is(err, errAutoOffClosed) {
+			t.Errorf("queued command = %v, want errAutoOffClosed", err)
+		}
+	}
+	if got := r.dhist("1"); got != "on@0s off@20s" {
+		t.Errorf("output 1 history = %q, want the expiry off landing late", got)
+	}
+	if got := r.dhist("2"); got != "on@20s" {
+		t.Errorf("output 2 history = %q, want only the admitted on", got)
+	}
+	if _, ok := old.autoOff.deadlineOf(oldO); ok {
+		t.Error("late on set a deadline on the closed instance")
+	}
+	// The new instance finds output 2 on: a full period from its next pass.
+	r.clk.Advance(autoOffObserveEvery)
+	waitFor(t, "new deadline", func() bool { _, ok := fresh.autoOff.deadlineOf(fresh.outlets[0]); return ok })
+	at, _ := fresh.autoOff.deadlineOf(fresh.outlets[0])
+	if d := at.Sub(r.clk.start); d < 80*sec || d > 81*sec {
+		t.Errorf("new instance deadline = %v, want a full 60 s from its pass at ~20.5 s", d)
+	}
+}
+
+// AC9: the provider's readback after a successful toggle is refused when the
+// instance closes in between: the toggle's write landed, the result is the
+// closed refusal, and no read is made after the closure.
+func TestAutoOffAC9_ProviderClosedBetweenCommandAndReadback(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{Lights: []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}}}, true)
+	out := r.fd.Digital("1")
+	stopObserver(t, r, out.Reads)
+	p := NewStateProvider(r.sw)
+
+	gate := out.BlockNextWrite()
+	res := make(chan error, 1)
+	go func() { res <- p.ToggleDevice(0).Error }()
+	recv(t, "toggle write", gate.Entered())
+	closed := make(chan struct{})
+	go func() { r.sw.autoOff.Close(); close(closed) }()
+	waitFor(t, "closed", func() bool { return r.sw.autoOff.checkOpen() != nil })
+	reads := out.Reads()
+	gate.Release()
+	if err := recv(t, "toggle", res); !errors.Is(err, errAutoOffClosed) {
+		t.Fatalf("toggle result = %v, want errAutoOffClosed from the readback", err)
+	}
+	recv(t, "Close", closed)
+	if !out.Hardware() {
+		t.Fatal("the toggle's write did not land")
+	}
+	if n := out.Reads() - reads; n != 0 {
+		t.Fatalf("%d reads after closure", n)
+	}
+}
+
+// AC11: two real devices with the same name on different outputs have
+// independent timers and reported state, by device identity.
+func TestAutoOffAC11_SameNamedDevicesByIdentity(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{Lights: []LightConfig{
+		{Name: "Hall", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10},
+		{Name: "Hall", DigitalOutName: "fake|d_out|2", AutoOffSeconds: 20},
+	}}, true)
+	first, second := r.sw.lights[0], r.sw.lights[1]
+	second.SetValue(true)
+	if _, ok := r.sw.autoOff.deadlineOf(first); ok {
+		t.Fatal("the first Hall got the second's deadline")
+	}
+	if at, ok := r.sw.autoOff.deadlineOf(second); !ok || at.Sub(r.clk.start) != 20*sec {
+		t.Fatalf("second Hall deadline = %v %v, want 20s", at, ok)
+	}
+	st := NewStateProvider(r.sw).GetState()
+	if d := st.Devices[0]; d.AutoOffSeconds != 10 || !d.AutoOffAt.IsZero() {
+		t.Errorf("first Hall state = %d s, %v", d.AutoOffSeconds, d.AutoOffAt)
+	}
+	if d := st.Devices[1]; d.AutoOffSeconds != 20 || d.AutoOffAt.Sub(r.clk.start) != 20*sec {
+		t.Errorf("second Hall state = %d s, %v", d.AutoOffSeconds, d.AutoOffAt)
+	}
+	r.clk.Advance(20 * sec)
+	if got := r.dhist("1"); got != "" {
+		t.Errorf("first Hall written: %q", got)
+	}
+	if got := r.dhist("2"); got != "on@0s off@20s" {
+		t.Errorf("second Hall history = %q", got)
+	}
+}
+
+// AC11: two configured aliases of one output through Setup share one
+// deadline with the shortest period, whichever is commanded, and Setup warns.
+func TestAutoOffAC11_BothAliasesConfiguredThroughSetup(t *testing.T) {
+	r := newAORig(t)
+	r.setup(&SwKit{
+		Lights:  []LightConfig{{Name: "Lamp", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 30}},
+		Outlets: []OutletConfig{{Name: "Socket", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 10}},
+	}, true)
+	if !strings.Contains(r.log.String(), "fake|d_out|1 is shared by Lamp, Socket; they share one timer with the shortest period (10s)") {
+		t.Fatalf("warning missing:\n%s", r.log.String())
+	}
+	lamp, socket := r.sw.lights[0], r.sw.outlets[0]
+	lamp.SetValue(true)
+	for _, m := range []autoOffMember{lamp, socket} {
+		if at, ok := r.sw.autoOff.deadlineOf(m); !ok || at.Sub(r.clk.start) != 10*sec {
+			t.Fatalf("%s deadline = %v %v, want the shared 10s", m.Name(), at, ok)
+		}
+	}
+	r.clk.Advance(5 * sec)
+	socket.SetValue(true) // through the other alias: renews the shared one
+	r.clk.Advance(10 * sec)
+	if got := r.dhist("1"); got != "on@0s on@5s off@15s" {
+		t.Fatalf("history = %q", got)
 	}
 }

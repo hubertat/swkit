@@ -334,9 +334,16 @@ func (c *fakeChannel[T]) IsHealthy() bool {
 
 // ---- the three output types ----
 
-// fakeDigitalOutput is a scriptable drivers.DigitalOutput.
+// fakeDigitalOutput is a scriptable drivers.DigitalOutput. By default it does
+// not support state callbacks; EnableStateCallback makes it accept one and
+// call it after every accepted Set, from the caller's goroutine, as the Wago
+// setter does.
 type fakeDigitalOutput struct {
 	*fakeChannel[bool]
+
+	cbMu      sync.Mutex
+	cbEnabled bool
+	cb        func(bool)
 }
 
 var _ drivers.DigitalOutput = (*fakeDigitalOutput)(nil)
@@ -344,13 +351,37 @@ var _ drivers.DigitalOutput = (*fakeDigitalOutput)(nil)
 // newFakeDigitalOutput returns a fake digital output; name is its String(),
 // the identity auto-off groups outputs by.
 func newFakeDigitalOutput(name string, initial bool) *fakeDigitalOutput {
-	return &fakeDigitalOutput{newFakeChannel(name, initial)}
+	return &fakeDigitalOutput{fakeChannel: newFakeChannel(name, initial)}
+}
+
+// EnableStateCallback makes SetOnStateUpdate succeed.
+func (f *fakeDigitalOutput) EnableStateCallback() {
+	f.cbMu.Lock()
+	defer f.cbMu.Unlock()
+	f.cbEnabled = true
 }
 
 func (f *fakeDigitalOutput) GetState() (bool, error) { return f.read() }
-func (f *fakeDigitalOutput) Set(v bool) error        { return f.write(v) }
-func (f *fakeDigitalOutput) SetOnStateUpdate(func(bool)) error {
-	return errors.New("SetOnStateUpdate not supported")
+func (f *fakeDigitalOutput) Set(v bool) error {
+	if err := f.write(v); err != nil {
+		return err
+	}
+	f.cbMu.Lock()
+	cb := f.cb
+	f.cbMu.Unlock()
+	if cb != nil {
+		cb(v)
+	}
+	return nil
+}
+func (f *fakeDigitalOutput) SetOnStateUpdate(cb func(bool)) error {
+	f.cbMu.Lock()
+	defer f.cbMu.Unlock()
+	if !f.cbEnabled {
+		return errors.New("SetOnStateUpdate not supported")
+	}
+	f.cb = cb
+	return nil
 }
 
 // fakeAnalogOutput is a scriptable drivers.AnalogOutput.

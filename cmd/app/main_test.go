@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,7 +102,12 @@ func runServicesBriefly(t *testing.T, sk *swkit.SwKit) {
 	<-svcs.tickerDone
 	if svcs.hkErrCh != nil {
 		select {
-		case <-svcs.hkErrCh:
+		case err := <-svcs.hkErrCh:
+			// A server stopped by its context ends with ErrServerClosed;
+			// anything else means it failed to start or serve.
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("HomeKit server: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("HomeKit server did not stop")
 		}
@@ -312,4 +319,137 @@ func TestAutoOffAC14_StartServicesWithPin(t *testing.T) {
 	runServicesBriefly(t, sk)
 	<-done
 	<-polled
+}
+
+// AC14: the daemon starts (setupSwKit, as loadSwKit does after parsing, then
+// startServices) with the hardware already on: the device gets a full period
+// from the first observation pass, with no command and no PIN.
+func TestAutoOffAC14_DaemonStartsWithHardwareOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(autoOffServicesConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := parseSwKit(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed the hardware before the daemon starts: the mock driver serves
+	// the first output registered under a name.
+	if err := sk.FakeDriver.SetupIO(context.Background(), nil, []string{"1"}); err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := sk.FakeDriver.GetDigitalOutput("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seeded.Set(true); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if _, err := setupSwKit(sk, context.Background(), log.New(nil)); err != nil {
+		t.Fatalf("setupSwKit: %v", err)
+	}
+	svcs := startServices(context.Background(), sk, time.Millisecond, 1, "test", log.New(nil))
+	defer func() {
+		svcs.serviceCancel()
+		<-svcs.tickerDone
+		_ = sk.Close()
+	}()
+	at := waitDeadline(t, sk, "Hall")
+	if d := at.Sub(before); d < 600*time.Second || d > 605*time.Second {
+		t.Fatalf("deadline %v after start, want a full 600 s period", d)
+	}
+	if _, ok := sk.AutoOffDeadline("Fan"); ok {
+		t.Fatal("the off outlet got a deadline")
+	}
+}
+
+// AC14: a successful performReload enables the replacement. The reload is
+// held at the provider swap: the new instance already runs timers (a command
+// to it arms a deadline) while the provider still points at the closed old
+// instance (its commands are refused); after the swap the provider reaches
+// the new instance, whose command arms the deadline of the new period.
+func TestAutoOffAC14_PerformReloadEnablesReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeConfig(t, path, "60")
+	logger := log.New(nil)
+	ctx := context.Background()
+	current, err := loadSwKit(path, ctx, logger)
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	provider := swkit.NewStateProvider(current)
+	configProvider := swkit.NewConfigProvider(current, path)
+	svcs := startServices(ctx, current, time.Millisecond, 1, "test", logger)
+
+	orig := beforeProviderSwap
+	t.Cleanup(func() { beforeProviderSwap = orig })
+	atSwap := make(chan *swkit.SwKit)
+	release := make(chan struct{})
+	beforeProviderSwap = func(newSk *swkit.SwKit) {
+		atSwap <- newSk
+		<-release
+	}
+
+	writeConfig(t, path, "30")
+	type result struct {
+		sk   *swkit.SwKit
+		svcs *appServices
+	}
+	done := make(chan result, 1)
+	go func() {
+		sk, s := performReload(path, current, provider, configProvider, svcs, ctx, time.Millisecond, 1, "test", logger)
+		done <- result{sk, s}
+	}()
+	var newSk *swkit.SwKit
+	select {
+	case newSk = <-atSwap:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not reach the provider swap")
+	}
+	// Held at the swap: the provider still resolves the old, closed instance.
+	if res := provider.SetDevice(0, true); res.Error == nil {
+		t.Errorf("command through the provider before the swap = %+v, want the closed refusal", res)
+	}
+	if !swkit.NewStateProvider(newSk).GetState().AutoOffRunning {
+		t.Fatal("the replacement does not run auto-off timers")
+	}
+	if res := swkit.NewStateProvider(newSk).SetDevice(0, true); res.Error != nil {
+		t.Fatalf("command to the replacement: %v", res.Error)
+	}
+	if _, ok := newSk.AutoOffDeadline("Hall"); !ok {
+		t.Fatal("the replacement armed no deadline: auto-off not enabled before its Setup")
+	}
+	close(release)
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not finish")
+	}
+	defer func() {
+		got.svcs.serviceCancel()
+		<-got.svcs.tickerDone
+		_ = got.sk.Close()
+	}()
+	if got.sk != newSk {
+		t.Fatal("performReload returned another instance")
+	}
+	if res := provider.SetDevice(0, false); res.Error != nil {
+		t.Fatal(res.Error)
+	}
+	start := time.Now()
+	if res := provider.SetDevice(0, true); res.Error != nil {
+		t.Fatal(res.Error)
+	}
+	at, ok := newSk.AutoOffDeadline("Hall")
+	if !ok {
+		t.Fatal("no deadline after the swap")
+	}
+	if d := at.Sub(start); d < 29*time.Second || d > 31*time.Second {
+		t.Fatalf("deadline in %v, want the new 30 s period", d)
+	}
+	if st := provider.GetState(); !st.AutoOffRunning || st.Devices[0].AutoOffSeconds != 30 {
+		t.Fatalf("provider state after the swap = running %v, period %d", st.AutoOffRunning, st.Devices[0].AutoOffSeconds)
+	}
 }
