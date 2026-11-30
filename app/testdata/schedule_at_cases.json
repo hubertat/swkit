@@ -590,6 +590,34 @@
     "error": "invalid time \"sunset*30m\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
   },
   {
+    "in": "sunset+1constructor",
+    "error": "invalid offset \"1constructor\" in \"sunset+1constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1toString",
+    "error": "invalid offset \"1tostring\" in \"sunset+1toString\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1__proto__",
+    "error": "invalid offset \"1__proto__\" in \"sunset+1__proto__\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1hasOwnProperty",
+    "error": "invalid offset \"1hasownproperty\" in \"sunset+1hasOwnProperty\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1valueOf",
+    "error": "invalid offset \"1valueof\" in \"sunset+1valueOf\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1h1constructor",
+    "error": "invalid offset \"1h1constructor\" in \"sunset+1h1constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+.5constructor",
+    "error": "invalid offset \".5constructor\" in \"sunset+.5constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
     "in": "sunset+9223372036854775807ns",
     "error": "offset \"9223372036854775807ns\" in \"sunset+9223372036854775807ns\" exceeds the maximum of 12h"
   },

@@ -1894,10 +1894,12 @@
         const MAX_OFFSET_NS = 12n * 3600n * 1000000000n; // app.MaxScheduleOffset
         const MINUTE_NS = 60000000000n;
         const LIMIT = 1n << 63n;
-        const UNITS = {
-            'ns': 1n, 'us': 1000n, 'µs': 1000n, 'μs': 1000n,
-            'ms': 1000000n, 's': 1000000000n, 'm': 60000000000n, 'h': 3600000000000n,
-        };
+        // A Map, not an object literal: a unit such as "constructor" or
+        // "__proto__" must not resolve to an inherited property.
+        const UNITS = new Map([
+            ['ns', 1n], ['us', 1000n], ['µs', 1000n], ['μs', 1000n],
+            ['ms', 1000000n], ['s', 1000000000n], ['m', 60000000000n], ['h', 3600000000000n],
+        ]);
         // strings.ToLower maps each rune on its own (simple case mapping);
         // String#toLowerCase applies the full mapping, which differs for
         // U+0130 (one rune "i" in Go, two in JavaScript) and the final sigma.
@@ -1941,7 +1943,7 @@
                 let k = 0;
                 while (k < str.length && str[k] !== '.' && !(str[k] >= '0' && str[k] <= '9')) k++;
                 if (k === 0) return null;
-                const unit = UNITS[str.slice(0, k)];
+                const unit = UNITS.get(str.slice(0, k));
                 str = str.slice(k);
                 if (unit === undefined) return null;
                 if (v > LIMIT / unit) return null;

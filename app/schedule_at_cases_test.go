@@ -39,6 +39,9 @@ var scheduleAtCaseInputs = []string{
 	"sunset+", "sunset-", "sunset+-30m", "sunset-+30m", "sunset++30m", "sunset--30m", "sunset+30",
 	"sunset+.h", "sunset+.", "sunset+h", "sunset+30x", "sunset+30mm", "sunset+1e3m", "sunset+30 m",
 	"sunset+3.6e12ns", "sunset+\u0663\u0660m", "sunset+30m-", "sunset+1h.", "sunset*30m",
+	// unknown units named like inherited JavaScript properties (review 2, finding 4)
+	"sunset+1constructor", "sunset+1toString", "sunset+1__proto__", "sunset+1hasOwnProperty",
+	"sunset+1valueOf", "sunset+1h1constructor", "sunset+.5constructor",
 	// overflow
 	"sunset+9223372036854775807ns", "sunset+9223372036854775808ns", "sunset+9223372036854775809ns",
 	"sunset+99999999999999999999h", "sunset+2562048h", "sunset+2562047h", "sunset+153722867m",
