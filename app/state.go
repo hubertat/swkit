@@ -139,6 +139,10 @@ type DeviceState struct {
 	// SceneNextScheduleIndex (scenes only) is the state that attempt
 	// selects; meaningful only when SceneNextScheduleAt is set.
 	SceneNextScheduleIndex int
+	// SceneSchedules (scenes only) are the schedule entries the running
+	// config has for each state, indexed like SceneStateNames, in canonical
+	// form; nil when the scene has none.
+	SceneSchedules [][]ScheduleEntry
 }
 
 // ScheduleNextRemaining is the time until the scene's next scheduled

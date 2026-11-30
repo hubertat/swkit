@@ -634,6 +634,7 @@ func fillSceneSchedule(ds *app.DeviceState, sw *SwKit, sc *Scene) {
 	if s == nil {
 		return
 	}
+	ds.SceneSchedules = s.SceneSchedules(sc)
 	var next sceneNextAttempt
 	if sw.schedulerEnabled {
 		next = s.Next(sc)

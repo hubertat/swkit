@@ -1027,6 +1027,25 @@ func (s *sceneScheduler) Forecast(sc *Scene, after time.Time) sceneNextAttempt {
 // location), for the schedule preview: resolver.forecast(rule, now, 3).
 func (s *sceneScheduler) Resolver() scheduleResolver { return s.res }
 
+// SceneSchedules returns sc's schedule entries per state index, in their
+// canonical config form, from the immutable rules (never the mutable
+// config); nil when sc has none. A new slice on every call.
+func (s *sceneScheduler) SceneSchedules(sc *Scene) [][]app.ScheduleEntry {
+	var out [][]app.ScheduleEntry
+	for _, r := range s.rules {
+		if r.scene != sc {
+			continue
+		}
+		if out == nil {
+			out = make([][]app.ScheduleEntry, len(sc.StateNames()))
+		}
+		if r.state >= 0 && r.state < len(out) {
+			out[r.state] = append(out[r.state], r.rule.Entry())
+		}
+	}
+	return out
+}
+
 // scheduleForecast is the preview's forecast for one entry: up to n instants
 // strictly after `after` and a note when there are none (see
 // scheduleResolver.forecast). site nil uses no location; the caller passes
