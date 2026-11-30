@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,75 @@ func TestSceneStudioParseScheduleAtSharedCases(t *testing.T) {
 			t.Errorf("parseScheduleAt(%q) = %02d:%02d, Go %02d:%02d", c.In, g.HH, g.MM, c.Hour, c.Minute)
 		case c.Event != "clock" && g.OffsetMs != float64(c.OffsetMinutes)*60000:
 			t.Errorf("parseScheduleAt(%q) offset %vms, Go %d min", c.In, g.OffsetMs, c.OffsetMinutes)
+		}
+	}
+}
+
+// TestSceneStudioParseScheduleFilterSharedCases runs the Scene Studio's
+// parseScheduleDays and parseScheduleDate under node against the table
+// app.TestParseScheduleFilterSharedCases pins the Go parsers to: the
+// editor must read exactly the days and dates Go reads (review 2, finding
+// 1: "ſun", which Go's case folding accepts as Sunday, was dropped when
+// only the guard was edited).
+func TestSceneStudioParseScheduleFilterSharedCases(t *testing.T) {
+	days := extractJSFunction(t, "web_static/scenes.js", "parseScheduleDays")
+	date := extractJSFunction(t, "web_static/scenes.js", "parseScheduleDate")
+	data, err := os.ReadFile("../app/testdata/schedule_filter_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases struct {
+		Days []struct {
+			In    []string `json:"in"`
+			Days  string   `json:"days"`
+			Error string   `json:"error"`
+		} `json:"days"`
+		Dates []struct {
+			In    string `json:"in"`
+			Date  string `json:"date"`
+			Error string `json:"error"`
+		} `json:"dates"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	out := runNode(t, days+date+`
+const t = `+string(data)+`;
+const pad = (n, w) => String(n).padStart(w, '0');
+console.log(JSON.stringify({
+  days: t.days.map(c => { const r = parseScheduleDays(c.in); return r === null ? null : r.wd.join(','); }),
+  dates: t.dates.map(c => { const r = parseScheduleDate(c.in); return r === null ? null : r.none ? '' : (r.y === null ? '' : pad(r.y, 4) + '-') + pad(r.m, 2) + '-' + pad(r.d, 2); }),
+}));`)
+	var got struct {
+		Days  []*string `json:"days"`
+		Dates []*string `json:"dates"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
+		t.Fatalf("node output %q: %v", out, err)
+	}
+	if len(got.Days) != len(cases.Days) || len(got.Dates) != len(cases.Dates) {
+		t.Fatalf("%d/%d results for %d/%d cases", len(got.Days), len(got.Dates), len(cases.Days), len(cases.Dates))
+	}
+	for i, c := range cases.Days {
+		g := got.Days[i]
+		switch {
+		case c.Error != "" && g != nil:
+			t.Errorf("parseScheduleDays(%q) = %q, Go rejects it: %s", c.In, *g, c.Error)
+		case c.Error == "" && g == nil:
+			t.Errorf("parseScheduleDays(%q) = null, Go accepts it as %q", c.In, c.Days)
+		case c.Error == "" && *g != c.Days:
+			t.Errorf("parseScheduleDays(%q) = %q, Go %q", c.In, *g, c.Days)
+		}
+	}
+	for i, c := range cases.Dates {
+		g := got.Dates[i]
+		switch {
+		case c.Error != "" && g != nil:
+			t.Errorf("parseScheduleDate(%q) = %q, Go rejects it: %s", c.In, *g, c.Error)
+		case c.Error == "" && g == nil:
+			t.Errorf("parseScheduleDate(%q) = null, Go accepts it as %q", c.In, c.Date)
+		case c.Error == "" && *g != c.Date:
+			t.Errorf("parseScheduleDate(%q) = %q, Go %q", c.In, *g, c.Date)
 		}
 	}
 }
@@ -213,7 +283,7 @@ return { typed: typed, unsent: unsent, fixed: fixed, rows: rowsAfterBad - rows0,
 
 // Review finding 2(b): an entry written in another accepted form opens with
 // its trigger ("sunset+.5h": sunset, after, 30m), is kept verbatim when
-// saved unchanged, and stays solar when only its guard changes. An At the
+// saved unchanged, and is sent back as written when only its guard changes. An At the
 // editor cannot decode is shown as written and Save stays disabled until it
 // is replaced; it is never turned into 18:00.
 func TestSceneStudioScheduleDialogKeepsHandWrittenEntries(t *testing.T) {
@@ -263,11 +333,9 @@ return { opened: opened, unchanged: unchanged, guarded: guarded, raw: raw, rawGu
 	if out.Unchanged {
 		t.Errorf("saving the entry unchanged made the editor dirty, want the loaded entry kept verbatim")
 	}
-	if len(out.Guarded) != 2 || out.Guarded[0]["At"] != "sunset+30m" || out.Guarded[0]["OnlyFromOff"] != true {
-		t.Errorf("guard changed: %v, want sunset+30m with OnlyFromOff", out.Guarded)
-	}
-	if d, _ := out.Guarded[0]["Days"].([]any); len(d) != 2 {
-		t.Errorf("guard changed: days %v lost", out.Guarded[0]["Days"])
+	if b, _ := json.Marshal(out.Guarded); len(out.Guarded) != 2 ||
+		string(b) != `[{"At":"sunset+.5h","Days":["Mon","Fri"],"OnlyFromOff":true},{"At":"06:00"}]` {
+		t.Errorf("guard changed: %s, want the entry as loaded (sunset+.5h, Mon, Fri) with OnlyFromOff", b)
 	}
 	if out.Raw["okDisabled"] != true || !strings.Contains(out.Raw["code"].(string), "sunset+1d") || out.Raw["mode"] != nil {
 		t.Errorf("undecodable At: %v, want it shown as written, no mode chosen, Save disabled", out.Raw)
@@ -277,6 +345,94 @@ return { opened: opened, unchanged: unchanged, guarded: guarded, raw: raw, rawGu
 	}
 	if out.Repl["mode"] != "Clock" || out.Repl["okDisabled"] != false {
 		t.Errorf("after choosing Clock: %v, want an explicit replacement allowed", out.Repl)
+	}
+}
+
+// Review 2, finding 1: a part of an entry the user did not change is sent
+// back exactly as loaded, and a Days list or Date the editor cannot decode
+// in full is never saved as the part it could read. Editing only the guard
+// of {"At":"sunset+.5h","Days":["Mon","ſun"]} (Go reads "ſun" as Sunday)
+// keeps Sunday; a list with an unknown or repeated day is shown as written
+// and blocks Save until the days are chosen again.
+func TestSceneStudioScheduleDialogUntouchedPartsVerbatim(t *testing.T) {
+	var out struct {
+		OpenedDays                    []string
+		RawDisabled, RawGuardDisabled bool
+		RawText                       string
+		ReplacedEnabled, DupDisabled  bool
+		Saved                         []map[string]any
+	}
+	runScenesScenario(t, `
+T.config.Scenes[0].States[1].Schedules = [
+  { At: 'sunset+.5h', Days: ['Mon', '\u017fun'] },
+  { At: ' 07:05 ', Date: ' 12-24 ' },
+  { At: 'SUNRISE+1800s', Days: ['\u0085mon', ' SUN'] },
+  { At: 'dusk', Days: ['Mon', 'Funday'] },
+  { At: 'dawn', Days: ['Tue', 'tue'] },
+];
+await T.open();
+const guardOnly = async (i) => {
+  const dlg = await T.openEntry(i);
+  const box = T.one('input[type="checkbox"]', dlg); box.checked = true; T.change(box);
+  return dlg;
+};
+const pressed = dlg => T.all('button', T.one('[aria-label="Weekdays"]', dlg)).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.textContent);
+// 0: only the guard.
+let dlg = await T.openEntry(0);
+const openedDays = pressed(dlg);
+T.button('Cancel', dlg).click(); await T.settle();
+dlg = await guardOnly(0);
+T.button('Save', dlg).click(); await T.settle();
+// 1: only the guard, with a Date and an At written with spaces.
+dlg = await guardOnly(1);
+T.button('Save', dlg).click(); await T.settle();
+// 2: only the time.
+dlg = await T.openEntry(2);
+await T.pick('Time', 'Clock');
+T.change(T.byLabel('Time of day', dlg), '08:00'); await T.settle();
+T.button('Save', dlg).click(); await T.settle();
+// 3: a list with an unknown day: shown as written, Save blocked, also after
+// a guard change, until the days are chosen again.
+dlg = await T.openEntry(3);
+const rawDisabled = T.dlgState().okDisabled;
+const rawText = T.dlgState().text;
+const box = T.one('input[type="checkbox"]', dlg); box.checked = true; T.change(box); await T.settle();
+const rawGuardDisabled = T.dlgState().okDisabled;
+T.button('Save', dlg).click(); await T.settle();
+await T.pick('Days', 'Weekdays');
+const replacedEnabled = !T.dlgState().okDisabled;
+T.button('Save', dlg).click(); await T.settle();
+// 4: a repeated day: blocked; Cancel keeps it.
+dlg = await guardOnly(4);
+const dupDisabled = T.dlgState().okDisabled;
+T.button('Cancel', dlg).click(); await T.settle();
+T.button('Save & apply').click(); await T.sleep(50);
+const posts = T.posts('/api/config/edit');
+return { openedDays: openedDays, rawDisabled: rawDisabled, rawText: rawText, rawGuardDisabled: rawGuardDisabled,
+  replacedEnabled: replacedEnabled, dupDisabled: dupDisabled,
+  saved: posts.length ? posts[posts.length - 1].config.Scenes[0].States[1].Schedules : null };
+`, &out)
+	if strings.Join(out.OpenedDays, ",") != "Mon,Sun" {
+		t.Errorf("Mon, ſun opened with %v selected, want Mon and Sun", out.OpenedDays)
+	}
+	if !out.RawDisabled || !out.RawGuardDisabled || !strings.Contains(out.RawText, `["Mon","Funday"]`) {
+		t.Errorf("partly undecodable Days: Save disabled %v, after a guard change %v, text %q; want it shown as written and Save disabled",
+			out.RawDisabled, out.RawGuardDisabled, out.RawText)
+	}
+	if !out.ReplacedEnabled || !out.DupDisabled {
+		t.Errorf("explicit replacement enabled Save: %v; repeated day disabled Save: %v; want both", out.ReplacedEnabled, out.DupDisabled)
+	}
+	want := `[{"At":"sunset+.5h","Days":["Mon","ſun"],"OnlyFromOff":true},` +
+		`{"At":" 07:05 ","Date":" 12-24 ","OnlyFromOff":true},` +
+		`{"At":"08:00","Days":["mon"," SUN"]},` +
+		`{"At":"dusk","Days":["Mon","Tue","Wed","Thu","Fri"],"OnlyFromOff":true},` +
+		`{"At":"dawn","Days":["Tue","tue"]}]`
+	var wantV, gotV any
+	json.Unmarshal([]byte(want), &wantV)
+	b, _ := json.Marshal(out.Saved)
+	json.Unmarshal(b, &gotV)
+	if !reflect.DeepEqual(gotV, wantV) {
+		t.Errorf("saved schedules\n %s\nwant\n %s", b, want)
 	}
 }
 

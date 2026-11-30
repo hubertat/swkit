@@ -1984,16 +1984,65 @@
     }
     // end parseScheduleAt
 
-    // parseDateStr mirrors app.ParseScheduleDate: { y (null = every year), m, d } or null.
-    function parseDateStr(str) {
-        const v = String(str || '').trim();
-        let m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(v), y = null, mo, d;
+    // parseScheduleDays accepts exactly what app.ParseScheduleDays accepts,
+    // with the same days: each code trimmed as strings.TrimSpace does and
+    // matched as strings.EqualFold does (simple case folding, so "ſun", with
+    // U+017F, is Sunday), no repeats, and an empty list is an error. Returns
+    // { every: true, wd: [] } for an absent list, { every: false, wd: [codes,
+    // Monday first] }, or null when Go rejects the list. The shared case
+    // table is app/testdata/schedule_filter_cases.json (run against this
+    // function under node by the server tests). Self-contained, so the tests
+    // can extract it.
+    function parseScheduleDays(days) {
+        const SPACE = '\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
+        const TRIM = new RegExp('^[' + SPACE + ']+|[' + SPACE + ']+$', 'g');
+        const CODES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        // unicode.SimpleFold orbits of the letters in the codes: ASCII case,
+        // plus U+017F (long s) for s and U+212A (Kelvin sign) for k.
+        const fold = ch => (ch === '\u017f' ? 's' : ch === '\u212a' ? 'k' : ch >= 'A' && ch <= 'Z' ? ch.toLowerCase() : ch);
+        if (days === undefined || days === null) return { every: true, wd: [] };
+        if (!Array.isArray(days) || days.length === 0) return null;
+        const seen = new Set();
+        for (const raw of days) {
+            if (typeof raw !== 'string') return null;
+            const code = Array.from(raw.replace(TRIM, ''), fold).join('');
+            const found = CODES.find(c => c.toLowerCase() === code);
+            if (!found || seen.has(found)) return null;
+            seen.add(found);
+        }
+        return { every: false, wd: CODES.filter(c => seen.has(c)) };
+    }
+    // end parseScheduleDays
+
+    // parseScheduleDate accepts exactly what app.ParseScheduleDate accepts:
+    // { none: true } for no filter (blank after strings.TrimSpace), { y (null
+    // = every year), m, d }, or null when Go rejects it. Shared case table:
+    // app/testdata/schedule_filter_cases.json. Self-contained.
+    function parseScheduleDate(str) {
+        const SPACE = '\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
+        const TRIM = new RegExp('^[' + SPACE + ']+|[' + SPACE + ']+$', 'g');
+        if (str === undefined || str === null) return { none: true };
+        if (typeof str !== 'string') return null;
+        const v = str.replace(TRIM, '');
+        if (v === '') return { none: true };
+        let m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(v), y = null, mo, d;
         if (m) { y = parseInt(m[1], 10); mo = parseInt(m[2], 10); d = parseInt(m[3], 10); if (y < 1) return null; }
-        else if ((m = /^(\d\d)-(\d\d)$/.exec(v))) { mo = parseInt(m[1], 10); d = parseInt(m[2], 10); }
+        else if ((m = /^([0-9]{2})-([0-9]{2})$/.exec(v))) { mo = parseInt(m[1], 10); d = parseInt(m[2], 10); }
         else return null;
-        const t = new Date(Date.UTC(y === null ? 2000 : y, mo - 1, d));
-        if (mo < 1 || mo > 12 || d < 1 || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
+        if (mo < 1 || mo > 12 || d < 1) return null;
+        // A yearly date is checked against a leap year so 02-29 passes.
+        const t = new Date(0);
+        t.setUTCFullYear(y === null ? 2000 : y, mo - 1, d);
+        if (t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
         return { y: y, m: mo, d: d };
+    }
+    // end parseScheduleDate
+
+    // parseDateStr is parseScheduleDate for a date that must be set: null
+    // when blank or invalid.
+    function parseDateStr(str) {
+        const r = parseScheduleDate(str);
+        return r && !r.none ? r : null;
     }
 
     function weekdayOf(y, m, d) { return WD_JS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]; }
@@ -2007,14 +2056,16 @@
     }
 
     function describeDays(e) {
-        if (e.Date) {
-            const d = parseDateStr(e.Date);
-            if (!d) return 'on ' + e.Date;
+        const d = parseScheduleDate(e.Date);
+        if (!d) return 'on ' + e.Date;
+        if (!d.none) {
             if (d.y === null) return 'every year on ' + d.d + ' ' + MONTHS[d.m - 1];
             return 'once, on ' + weekdayOf(d.y, d.m, d.d) + ' ' + d.d + ' ' + MONTHS[d.m - 1] + ' ' + d.y;
         }
-        if (!Array.isArray(e.Days)) return 'every day';
-        const set = WEEKDAYS.filter(w => e.Days.some(x => String(x).trim().toLowerCase() === w.toLowerCase()));
+        const days = parseScheduleDays(e.Days);
+        if (!days) return 'on ' + (Array.isArray(e.Days) ? e.Days.join(', ') : String(e.Days));
+        if (days.every) return 'every day';
+        const set = days.wd;
         if (set.length === 7) return 'every day';
         if (set.join() === 'Mon,Tue,Wed,Thu,Fri') return 'on weekdays';
         if (set.join() === 'Sat,Sun') return 'at weekends';
@@ -2253,16 +2304,20 @@
     // draftFromEntry turns an entry into the dialog's form state. The
     // offset is kept as the text shown in its field (offsetText), so what
     // is validated, previewed and saved is always what the field shows. An
-    // At or Date the editor cannot decode is never replaced by a default:
-    // it is kept as rawAt / rawDate (mode 'raw' / days 'raw'), shown as
+    // At, Date or Days list the editor cannot decode in full is never
+    // replaced by a default or by the part it could read: it is kept as
+    // rawAt / rawDate / rawDays (mode 'raw' / days 'raw'), shown as
     // written, and Save stays disabled until a new value is chosen.
+    // touched records which parts (at, days, date) the user has changed:
+    // entryFromDraft sends the others back exactly as loaded.
     function draftFromEntry(e) {
         const today = todayStr();
         const d = {
             mode: 'clock', time: '18:00', dir: 'before', offsetText: '30m',
             days: 'every', wd: WEEKDAYS.slice(0, 5), dateKind: 'once', once: today,
             month: parseInt(today.slice(5, 7), 10), day: parseInt(today.slice(8, 10), 10),
-            onlyFromOff: false, rawAt: null, rawDate: null,
+            onlyFromOff: false, rawAt: null, rawDate: null, rawDays: null,
+            orig: e || null, touched: { at: false, days: false, date: false },
         };
         if (!e) return d;
         const p = parseAt(e.At);
@@ -2275,15 +2330,17 @@
             d.mode = 'raw';
             d.rawAt = String(e.At == null ? '' : e.At);
         }
-        if (e.Date) {
-            const dt = parseDateStr(e.Date);
+        const dt = parseScheduleDate(e.Date);
+        const dy = parseScheduleDays(e.Days);
+        if (!dt) { d.days = 'raw'; d.rawDate = String(e.Date); }
+        else if (!dy || (!dt.none && !dy.every)) { d.days = 'raw'; d.rawDays = JSON.stringify(e.Days === undefined ? null : e.Days); }
+        else if (!dt.none) {
             d.days = 'date';
-            if (dt && dt.y === null) { d.dateKind = 'yearly'; d.month = dt.m; d.day = dt.d; }
-            else if (dt) { d.dateKind = 'once'; d.once = String(e.Date).trim(); }
-            else { d.days = 'raw'; d.rawDate = String(e.Date); }
-        } else if (Array.isArray(e.Days)) {
+            if (dt.y === null) { d.dateKind = 'yearly'; d.month = dt.m; d.day = dt.d; }
+            else { d.dateKind = 'once'; d.once = String(dt.y).padStart(4, '0') + '-' + pad2(dt.m) + '-' + pad2(dt.d); }
+        } else if (!dy.every) {
             d.days = 'weekdays';
-            d.wd = WEEKDAYS.filter(w => e.Days.some(x => String(x).trim().toLowerCase() === w.toLowerCase()));
+            d.wd = dy.wd;
         }
         d.onlyFromOff = !!e.OnlyFromOff;
         return d;
@@ -2322,7 +2379,9 @@
             }
         }
         if (d.days === 'raw') {
-            return { error: 'The saved date “' + d.rawDate + '” cannot be edited here. Choose the days to replace it.' };
+            return { error: d.rawDate !== null
+                ? 'The saved date “' + d.rawDate + '” cannot be edited here. Choose the days to replace it.'
+                : 'The saved days ' + d.rawDays + ' cannot be edited here. Choose the days to replace them.' };
         }
         if (d.days === 'weekdays') {
             if (!d.wd.length) return { error: 'Pick at least one weekday.' };
@@ -2333,14 +2392,24 @@
             e.Date = v;
         }
         if (d.onlyFromOff) e.OnlyFromOff = true;
+        // A part the user has not changed goes back exactly as loaded (only
+        // a decodable part gets here untouched), so editing, say, only the
+        // guard never rewrites the time or the days.
+        const o = d.orig;
+        if (o) {
+            if (!d.touched.at) e.At = o.At;
+            if (!d.touched.days) { if (Array.isArray(o.Days)) e.Days = o.Days; else delete e.Days; }
+            if (!d.touched.date) { if (o.Date) e.Date = o.Date; else delete e.Date; }
+        }
         return { entry: serializeEntry(e) };
     }
 
     function sameTrigger(a, b) {
-        const days = x => (Array.isArray(x.Days) ? WEEKDAYS.filter(w => x.Days.some(y => String(y).trim().toLowerCase() === w.toLowerCase())).join() : null);
+        const days = x => { const p = parseScheduleDays(x.Days); return p ? (p.every ? '*' : p.wd.join()) : 'raw:' + JSON.stringify(x.Days); };
+        const date = x => { const p = parseScheduleDate(x.Date); return p ? (p.none ? '' : JSON.stringify(p)) : 'raw:' + x.Date; };
         const pa = parseAt(a.At), pb = parseAt(b.At);
         const at = (p, raw) => (p ? JSON.stringify(p) : String(raw).trim().toLowerCase());
-        return at(pa, a.At) === at(pb, b.At) && days(a) === days(b) && (a.Date || '') === (b.Date || '');
+        return at(pa, a.At) === at(pb, b.At) && days(a) === days(b) && date(a) === date(b);
     }
 
     // openScheduleDialog adds (idx -1) or edits the entry idx of state st.
@@ -2363,7 +2432,7 @@
             const ok = h('button', { class: 'ss-btn primary' }, orig ? 'Save' : 'Add');
 
             const time = h('input', { class: 'ss-input', type: 'time', step: 60, value: d.time, 'aria-label': 'Time of day' });
-            const setTime = () => { d.time = time.value.slice(0, 5); refresh(); };
+            const setTime = () => { d.time = time.value.slice(0, 5); d.touched.at = true; refresh(); };
             time.addEventListener('change', setTime);
             time.addEventListener('input', setTime);
 
@@ -2372,7 +2441,7 @@
             // always agree with what the field shows.
             const offIn = h('input', { class: 'ss-input ss-delay-input', value: d.offsetText, placeholder: 'e.g. 45m', 'aria-label': 'Offset', autocomplete: 'off' });
             const offErr = h('div', { class: 'ss-field-err', hidden: true });
-            const setOffset = () => { d.offsetText = offIn.value; refresh(); };
+            const setOffset = () => { d.offsetText = offIn.value; d.touched.at = true; refresh(); };
             offIn.addEventListener('input', setOffset);
             offIn.addEventListener('change', setOffset);
             offIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); setOffset(); } });
@@ -2382,11 +2451,11 @@
             const locLine = h('div', { class: 'ss-sched-loc' });
 
             const once = h('input', { class: 'ss-input', type: 'date', value: d.once, 'aria-label': 'Date' });
-            once.addEventListener('change', () => { d.once = once.value; refresh(); });
+            once.addEventListener('change', () => { d.once = once.value; d.touched.date = true; refresh(); });
             const month = h('select', { class: 'ss-input', 'aria-label': 'Month' }, MONTHS.map((m, i) => h('option', { value: i + 1, selected: d.month === i + 1 }, m)));
             const day = h('select', { class: 'ss-input', 'aria-label': 'Day' }, Array.from({ length: 31 }, (_, i) => h('option', { value: i + 1, selected: d.day === i + 1 }, i + 1)));
-            month.addEventListener('change', () => { d.month = parseInt(month.value, 10); refresh(); });
-            day.addEventListener('change', () => { d.day = parseInt(day.value, 10); refresh(); });
+            month.addEventListener('change', () => { d.month = parseInt(month.value, 10); d.touched.date = true; refresh(); });
+            day.addEventListener('change', () => { d.day = parseInt(day.value, 10); d.touched.date = true; refresh(); });
 
             const only = h('input', { type: 'checkbox', checked: d.onlyFromOff });
             only.addEventListener('change', () => { d.onlyFromOff = only.checked; refresh(); });
@@ -2402,7 +2471,7 @@
             function refresh() {
                 modeSlot.replaceChildren(segmented(
                     [{ value: 'clock', label: 'Clock' }].concat(SUN_EVENTS.map(ev => ({ value: ev, label: SUN_LABEL[ev] }))),
-                    d.mode, v => { d.mode = v; refresh(); }, 'Time'));
+                    d.mode, v => { if (v !== d.mode) d.touched.at = true; d.mode = v; refresh(); }, 'Time'));
                 clockRow.hidden = d.mode !== 'clock';
                 sunRow.hidden = d.mode === 'clock' || d.mode === 'raw';
                 rawRow.hidden = d.mode !== 'raw';
@@ -2413,12 +2482,12 @@
                 if (d.mode !== 'clock' && d.mode !== 'raw') {
                     dirSlot.replaceChildren(segmented([
                         { value: 'before', label: 'Before' }, { value: 'at', label: 'At ' + d.mode }, { value: 'after', label: 'After' },
-                    ], d.dir, v => { d.dir = v; refresh(); }, 'Offset'));
+                    ], d.dir, v => { if (v !== d.dir) d.touched.at = true; d.dir = v; refresh(); }, 'Offset'));
                     offChips.parentElement.hidden = d.dir === 'at';
                     const curOff = parseOffsetInput(d.offsetText).ms;
                     offChips.replaceChildren.apply(offChips, SUN_OFFSET_PRESETS_MIN.map(mn => h('button', {
                         class: 'ss-chipbtn' + (curOff === mn * 60000 ? ' on' : ''), 'aria-pressed': curOff === mn * 60000 ? 'true' : 'false',
-                        onclick: () => { d.offsetText = fmtDelayGo(mn * 60000); refresh(); },
+                        onclick: () => { d.offsetText = fmtDelayGo(mn * 60000); d.touched.at = true; refresh(); },
                     }, fmtDelayHuman(mn * 60000))));
                     if (offIn.value !== d.offsetText) offIn.value = d.offsetText;
                     locLine.replaceChildren(hasLocation()
@@ -2429,21 +2498,22 @@
                 }
                 rawDateRow.hidden = d.days !== 'raw';
                 if (d.days === 'raw') {
-                    rawDateRow.replaceChildren(document.createTextNode('Saved date '), h('code', { class: 'ss-code' }, d.rawDate),
-                        document.createTextNode(' cannot be shown here. Choose the days above to replace it, or Cancel to keep it.'));
+                    rawDateRow.replaceChildren(document.createTextNode(d.rawDate !== null ? 'Saved date ' : 'Saved days '),
+                        h('code', { class: 'ss-code' }, d.rawDate !== null ? d.rawDate : d.rawDays),
+                        document.createTextNode(' cannot be shown here. Choose the days above to replace ' + (d.rawDate !== null ? 'it' : 'them') + ', or Cancel to keep ' + (d.rawDate !== null ? 'it' : 'them') + '.'));
                 }
                 daysSlot.replaceChildren(segmented([
                     { value: 'every', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'date', label: 'Date' },
-                ], d.days, v => { d.days = v; refresh(); }, 'Days'));
+                ], d.days, v => { if (v !== d.days) { d.touched.days = true; d.touched.date = true; } d.days = v; refresh(); }, 'Days'));
                 wdSlot.hidden = d.days !== 'weekdays';
                 wdSlot.replaceChildren.apply(wdSlot, WEEKDAYS.map(w => h('button', {
                     class: 'ss-chipbtn' + (d.wd.indexOf(w) >= 0 ? ' on' : ''), 'aria-pressed': d.wd.indexOf(w) >= 0 ? 'true' : 'false',
-                    onclick: () => { d.wd = d.wd.indexOf(w) >= 0 ? d.wd.filter(x => x !== w) : d.wd.concat([w]); refresh(); },
+                    onclick: () => { d.wd = d.wd.indexOf(w) >= 0 ? d.wd.filter(x => x !== w) : d.wd.concat([w]); d.touched.days = true; refresh(); },
                 }, w)));
                 dateRow.hidden = d.days !== 'date';
                 dateKindSlot.replaceChildren(segmented([
                     { value: 'once', label: 'Once' }, { value: 'yearly', label: 'Every year' },
-                ], d.dateKind, v => { d.dateKind = v; refresh(); }, 'Repeat'));
+                ], d.dateKind, v => { if (v !== d.dateKind) d.touched.date = true; d.dateKind = v; refresh(); }, 'Repeat'));
                 onceRow.hidden = d.dateKind !== 'once';
                 yearlyRow.hidden = d.dateKind !== 'yearly';
 
@@ -2477,7 +2547,7 @@
 
             ok.addEventListener('click', function () {
                 // Commit what the fields show, validated once more.
-                if (d.mode !== 'clock' && d.mode !== 'raw') d.offsetText = offIn.value;
+                if (d.mode !== 'clock' && d.mode !== 'raw' && offIn.value !== d.offsetText) { d.offsetText = offIn.value; d.touched.at = true; }
                 refresh();
                 const res = entryFromDraft(d);
                 if (res.error || ok.disabled) return;

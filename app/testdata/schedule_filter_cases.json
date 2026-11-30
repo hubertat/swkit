@@ -1,0 +1,624 @@
+{
+  "days": [
+    {
+      "in": null
+    },
+    {
+      "in": [],
+      "error": "Days is empty: list at least one weekday (Mon … Sun), or omit Days for every day"
+    },
+    {
+      "in": [
+        "Mon"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "Tue"
+      ],
+      "days": "Tue"
+    },
+    {
+      "in": [
+        "Wed"
+      ],
+      "days": "Wed"
+    },
+    {
+      "in": [
+        "Thu"
+      ],
+      "days": "Thu"
+    },
+    {
+      "in": [
+        "Fri"
+      ],
+      "days": "Fri"
+    },
+    {
+      "in": [
+        "Sat"
+      ],
+      "days": "Sat"
+    },
+    {
+      "in": [
+        "Sun"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"
+      ],
+      "days": "Mon,Tue,Wed,Thu,Fri,Sat,Sun"
+    },
+    {
+      "in": [
+        "Sun",
+        "Sat",
+        "Mon"
+      ],
+      "days": "Mon,Sat,Sun"
+    },
+    {
+      "in": [
+        "mon"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "MON"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "mOn",
+        "SAT",
+        "sUn"
+      ],
+      "days": "Mon,Sat,Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        "ſun"
+      ],
+      "days": "Mon,Sun"
+    },
+    {
+      "in": [
+        "ſat",
+        "ſun"
+      ],
+      "days": "Sat,Sun"
+    },
+    {
+      "in": [
+        "ſUN"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "SUN",
+        "ſun"
+      ],
+      "error": "weekday Sun is listed twice in Days"
+    },
+    {
+      "in": [
+        " Mon "
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "\tMon\n"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "Mon"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        " Mon　"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "\u2028Mon\u2029"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        " Mon "
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        " Mon "
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        " Mon"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "﻿Mon"
+      ],
+      "error": "unknown weekday \"\\ufeffMon\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon​"
+      ],
+      "error": "unknown weekday \"Mon\\u200b\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mo n"
+      ],
+      "error": "unknown weekday \"Mo n\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon,Tue"
+      ],
+      "error": "unknown weekday \"Mon,Tue\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        " mon"
+      ],
+      "error": "weekday Mon is listed twice in Days"
+    },
+    {
+      "in": [
+        ""
+      ],
+      "error": "unknown weekday \"\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "   "
+      ],
+      "error": "unknown weekday \"   \" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "M"
+      ],
+      "error": "unknown weekday \"M\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Monday"
+      ],
+      "error": "unknown weekday \"Monday\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mo"
+      ],
+      "error": "unknown weekday \"Mo\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Sunday"
+      ],
+      "error": "unknown weekday \"Sunday\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        "Funday"
+      ],
+      "error": "unknown weekday \"Funday\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Funday",
+        "Mon"
+      ],
+      "error": "unknown weekday \"Funday\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "FRİ"
+      ],
+      "error": "unknown weekday \"FRİ\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Frı"
+      ],
+      "error": "unknown weekday \"Frı\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Thü"
+      ],
+      "error": "unknown weekday \"Thü\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Wed́"
+      ],
+      "error": "unknown weekday \"Wed́\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Ｍon"
+      ],
+      "error": "unknown weekday \"Ｍon\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Tues"
+      ],
+      "error": "unknown weekday \"Tues\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "1"
+      ],
+      "error": "unknown weekday \"1\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        ""
+      ],
+      "error": "unknown weekday \"\" in Days: use Mon, Tue, Wed, Thu, Fri, Sat or Sun"
+    },
+    {
+      "in": [
+        "Mon",
+        "Mon"
+      ],
+      "error": "weekday Mon is listed twice in Days"
+    },
+    {
+      "in": [
+        "Mon",
+        "mon"
+      ],
+      "error": "weekday Mon is listed twice in Days"
+    },
+    {
+      "in": [
+        "Sun",
+        "ſun"
+      ],
+      "error": "weekday Sun is listed twice in Days"
+    },
+    {
+      "in": [
+        "Mon",
+        "Tue",
+        "MON"
+      ],
+      "error": "weekday Mon is listed twice in Days"
+    },
+    {
+      "in": [
+        "sun"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "ſun"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "SUn"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "SuN"
+      ],
+      "days": "Sun"
+    },
+    {
+      "in": [
+        "mon"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "MOn"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "MoN"
+      ],
+      "days": "Mon"
+    },
+    {
+      "in": [
+        "tue"
+      ],
+      "days": "Tue"
+    },
+    {
+      "in": [
+        "TUe"
+      ],
+      "days": "Tue"
+    },
+    {
+      "in": [
+        "TuE"
+      ],
+      "days": "Tue"
+    },
+    {
+      "in": [
+        "wed"
+      ],
+      "days": "Wed"
+    },
+    {
+      "in": [
+        "WEd"
+      ],
+      "days": "Wed"
+    },
+    {
+      "in": [
+        "WeD"
+      ],
+      "days": "Wed"
+    },
+    {
+      "in": [
+        "thu"
+      ],
+      "days": "Thu"
+    },
+    {
+      "in": [
+        "THu"
+      ],
+      "days": "Thu"
+    },
+    {
+      "in": [
+        "ThU"
+      ],
+      "days": "Thu"
+    },
+    {
+      "in": [
+        "fri"
+      ],
+      "days": "Fri"
+    },
+    {
+      "in": [
+        "FRi"
+      ],
+      "days": "Fri"
+    },
+    {
+      "in": [
+        "FrI"
+      ],
+      "days": "Fri"
+    },
+    {
+      "in": [
+        "sat"
+      ],
+      "days": "Sat"
+    },
+    {
+      "in": [
+        "ſat"
+      ],
+      "days": "Sat"
+    },
+    {
+      "in": [
+        "SAt"
+      ],
+      "days": "Sat"
+    },
+    {
+      "in": [
+        "SaT"
+      ],
+      "days": "Sat"
+    }
+  ],
+  "dates": [
+    {
+      "in": ""
+    },
+    {
+      "in": "   "
+    },
+    {
+      "in": ""
+    },
+    {
+      "in": "12-24",
+      "date": "12-24"
+    },
+    {
+      "in": "2026-12-24",
+      "date": "2026-12-24"
+    },
+    {
+      "in": " 12-24 ",
+      "date": "12-24"
+    },
+    {
+      "in": "12-24",
+      "date": "12-24"
+    },
+    {
+      "in": " 12-24　",
+      "date": "12-24"
+    },
+    {
+      "in": "﻿12-24",
+      "error": "invalid Date \"\\ufeff12-24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12-24​",
+      "error": "invalid Date \"12-24\\u200b\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "02-29",
+      "date": "02-29"
+    },
+    {
+      "in": "2025-02-29",
+      "error": "invalid Date \"2025-02-29\": no such day"
+    },
+    {
+      "in": "2024-02-29",
+      "date": "2024-02-29"
+    },
+    {
+      "in": "0004-02-29",
+      "date": "0004-02-29"
+    },
+    {
+      "in": "0100-02-29",
+      "error": "invalid Date \"0100-02-29\": no such day"
+    },
+    {
+      "in": "0400-02-29",
+      "date": "0400-02-29"
+    },
+    {
+      "in": "1900-02-29",
+      "error": "invalid Date \"1900-02-29\": no such day"
+    },
+    {
+      "in": "0001-01-01",
+      "date": "0001-01-01"
+    },
+    {
+      "in": "0000-01-01",
+      "error": "invalid Date \"0000-01-01\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "9999-12-31",
+      "date": "9999-12-31"
+    },
+    {
+      "in": "13-01",
+      "error": "invalid Date \"13-01\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "00-10",
+      "error": "invalid Date \"00-10\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12-00",
+      "error": "invalid Date \"12-00\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12-32",
+      "error": "invalid Date \"12-32\": no such day"
+    },
+    {
+      "in": "04-31",
+      "error": "invalid Date \"04-31\": no such day"
+    },
+    {
+      "in": "1-01",
+      "error": "invalid Date \"1-01\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12-1",
+      "error": "invalid Date \"12-1\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "2026-1-01",
+      "error": "invalid Date \"2026-1-01\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "2026-01-1",
+      "error": "invalid Date \"2026-01-1\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "２０２６-01-01",
+      "error": "invalid Date \"２０２６-01-01\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "١٢-24",
+      "error": "invalid Date \"١٢-24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12/24",
+      "error": "invalid Date \"12/24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "2026/12/24",
+      "error": "invalid Date \"2026/12/24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "2026-12-24T00:00",
+      "error": "invalid Date \"2026-12-24T00:00\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "+2026-12-24",
+      "error": "invalid Date \"+2026-12-24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "-2026-12-24",
+      "error": "invalid Date \"-2026-12-24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12-24-2026",
+      "error": "invalid Date \"12-24-2026\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "1224",
+      "error": "invalid Date \"1224\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "12 -24",
+      "error": "invalid Date \"12 -24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    },
+    {
+      "in": "x2-24",
+      "error": "invalid Date \"x2-24\": expected \"YYYY-MM-DD\" (once) or \"MM-DD\" (every year)"
+    }
+  ]
+}
