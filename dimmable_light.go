@@ -39,6 +39,9 @@ type DimmableLightConfig struct {
 	// the constructor, and call Set() before returning.
 	DefaultSetpoint int
 	DisableHomekit  bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max app.MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 // DimmableLight supports brightness control.

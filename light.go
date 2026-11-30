@@ -16,6 +16,9 @@ type LightConfig struct {
 	Name           string
 	DigitalOutName string
 	DisableHomekit bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max app.MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 type Light struct {

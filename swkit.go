@@ -281,6 +281,9 @@ func (sw *SwKit) resolveControllable(name string) (Controllable, bool) {
 }
 
 func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
+	if err := sw.Preflight(); err != nil {
+		return errors.Join(err, errors.New("invalid config"))
+	}
 	sw.logger = logger
 	sw.timed = newTimedController(logger)
 	sw.ioDrivers = make(map[string]drivers.IoDriver)

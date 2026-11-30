@@ -62,6 +62,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := sk.Preflight(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid config: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Setup SwKit (but don't start HomeKit or ticker)
 	err = sk.Setup(ctx, logger)
 	if err != nil {

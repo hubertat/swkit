@@ -54,10 +54,14 @@ type appServices struct {
 	hkErrCh       <-chan error
 }
 
-// loadSwKit reads the config file, unmarshals it, and calls Setup.
+// loadSwKit reads the config file, unmarshals it, runs the hardware-free
+// Preflight and then Setup.
 func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
 	sk, err := parseSwKit(configPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := sk.Preflight(); err != nil {
 		return nil, err
 	}
 	if err := sk.Setup(ctx, logger); err != nil {
@@ -110,8 +114,8 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 }
 
 // performReload loads the new config, stops old services, swaps the provider, and starts new services.
-// Config is parsed first for early validation; drivers (and MQTT) are only set up after old ones are torn down.
-// On config parse failure, the old sk and svcs are returned unchanged so the app keeps running.
+// Config is parsed and preflighted first for early validation; drivers (and MQTT) are only set up after old ones are torn down.
+// On a config parse or preflight failure, the old sk and svcs are returned unchanged so the app keeps running.
 func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.SwKitProvider, configProvider *swkit.SwKitConfigProvider,
 	svcs *appServices, parentCtx context.Context, syncDuration time.Duration, forceEvery int, version string, logger *log.Logger) (*swkit.SwKit, *appServices) {
 
@@ -119,6 +123,14 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	newSk, err := parseSwKit(configPath)
 	if err != nil {
 		logger.Error("reload failed (config parse error), keeping current config", "err", err)
+		return currentSk, svcs
+	}
+
+	// Semantic checks that need no hardware (e.g. an out-of-range
+	// AutoOffSeconds from a hand edit) run before anything is stopped, so an
+	// invalid config keeps the running instance, and its timers, in place.
+	if err := newSk.Preflight(); err != nil {
+		logger.Error("reload failed (invalid config), keeping current config", "err", err)
 		return currentSk, svcs
 	}
 

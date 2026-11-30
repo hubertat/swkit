@@ -238,12 +238,20 @@ func ValidateEditableConfig(cfg EditableConfig, state AppState) []string {
 		}
 	}
 
+	// checkAutoOff applies the range rule shared with SwKit.Preflight.
+	checkAutoOff := func(device string, seconds int) {
+		if err := ValidateAutoOffSeconds(seconds); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", device, err))
+		}
+	}
+
 	for _, l := range cfg.Lights {
 		label := deviceLabel("light", l.Name)
 		checkIoField(label, "DigitalOutName", l.DigitalOutName, []drivers.IoType{drivers.IoTypeDigitalOutput}, "d_out")
 		if strings.TrimSpace(l.DigitalOutName) != "" {
 			digitalOutUses = append(digitalOutUses, ioUse{"DigitalOutName", label, l.DigitalOutName})
 		}
+		checkAutoOff(label, l.AutoOffSeconds)
 	}
 	for _, o := range cfg.Outlets {
 		label := deviceLabel("outlet", o.Name)
@@ -251,6 +259,7 @@ func ValidateEditableConfig(cfg EditableConfig, state AppState) []string {
 		if strings.TrimSpace(o.DigitalOutName) != "" {
 			digitalOutUses = append(digitalOutUses, ioUse{"DigitalOutName", label, o.DigitalOutName})
 		}
+		checkAutoOff(label, o.AutoOffSeconds)
 	}
 	for _, dl := range cfg.DimmableLights {
 		label := deviceLabel("dimmable light", dl.Name)
@@ -268,6 +277,7 @@ func ValidateEditableConfig(cfg EditableConfig, state AppState) []string {
 		if dl.DefaultSetpoint < 0 || dl.DefaultSetpoint > 100 {
 			errs = append(errs, fmt.Sprintf("%s: DefaultSetpoint %d out of range (0-100)", label, dl.DefaultSetpoint))
 		}
+		checkAutoOff(label, dl.AutoOffSeconds)
 	}
 	for _, b := range cfg.Buttons {
 		label := deviceLabel("button", b.Name)
