@@ -653,13 +653,16 @@ func TestAutoOffAC14_SetupAloneRunsNoTimers(t *testing.T) {
 		Lights:         []LightConfig{{Name: "L", DigitalOutName: "fake|d_out|1", AutoOffSeconds: 5}},
 		DimmableLights: []DimmableLightConfig{{Name: "A", AnalogOutName: "fake|a_out|2", AutoOffSeconds: 5}},
 	}, false)
-	if r.sw.autoOff.Enabled() {
-		t.Fatal("auto-off enabled without EnableAutoOff")
-	}
-	if got := r.sw.autoOff.periodOf(r.sw.lights[0]); got != 5*sec {
-		t.Errorf("configured period held for display = %v, want 5s", got)
-	}
 	p := NewStateProvider(r.sw)
+	st := p.GetState()
+	if st.AutoOffRunning {
+		t.Fatal("state says auto-off timers run without EnableAutoOff")
+	}
+	if got := st.Devices[0]; got.Name != "L" || got.AutoOffSeconds != 5 {
+		t.Errorf("configured period held for display = %+v, want L with 5s", got)
+	}
+	// The provider read the outputs once; nothing else may read them.
+	baseReads := r.fd.Digital("1").Reads()
 	if res := p.SetDevice(0, true); res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -670,8 +673,13 @@ func TestAutoOffAC14_SetupAloneRunsNoTimers(t *testing.T) {
 	if !r.fd.Digital("1").Hardware() || r.fd.Analog("2").Hardware() != 100 {
 		t.Fatal("devices switched off without auto-off enabled")
 	}
-	if n := r.fd.Digital("1").Reads(); n != 0 {
+	if n := r.fd.Digital("1").Reads() - baseReads; n != 0 {
 		t.Errorf("output read %d times: something observes it", n)
+	}
+	for _, d := range p.GetState().Devices {
+		if !d.AutoOffAt.IsZero() {
+			t.Errorf("%s reports a deadline without timers: %v", d.Name, d.AutoOffAt)
+		}
 	}
 
 	if res := p.SetDevice(0, false); res.Error != nil {

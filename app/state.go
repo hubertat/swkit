@@ -14,6 +14,11 @@ type AppState struct {
 	Devices   []DeviceState
 	HomeKit   HomeKitState
 	IoDebug   []IoPointDebugState
+
+	// AutoOffRunning reports whether auto-off timers run in this program.
+	// Only the daemon runs them; in the standalone TUI it is false and a
+	// configured DeviceState.AutoOffSeconds is shown for information only.
+	AutoOffRunning bool
 }
 
 // IoPointDebugState represents the state of a single IO point for debug display
@@ -102,6 +107,27 @@ type DeviceState struct {
 	// timeout has expired. Read in one snapshot with SceneStateIndex. A
 	// prediction for clients; the toggle itself decides authoritatively.
 	SceneNextIndex int
+
+	// AutoOffSeconds (lights, color lights, dimmable lights, outlets) is the
+	// device's own configured auto-off period; 0 = none. A device that
+	// shares its power output with a configured device reports 0 here but
+	// still reports the shared AutoOffAt.
+	AutoOffSeconds int
+	// AutoOffAt is when the running auto-off timer of the device's power
+	// output switches it off; zero when no timer is running. It is on the
+	// controller's clock: clients in another process get the remaining time
+	// (AutoOffRemaining) instead.
+	AutoOffAt time.Time
+}
+
+// AutoOffRemaining is the time until the running auto-off timer switches the
+// device off, at least 1ms while a timer is running (an expiry that is due
+// or being retried still counts as running), and 0 when none is.
+func (d DeviceState) AutoOffRemaining(now time.Time) time.Duration {
+	if d.AutoOffAt.IsZero() {
+		return 0
+	}
+	return max(d.AutoOffAt.Sub(now), time.Millisecond)
 }
 
 // ButtonControlRelation describes a button's control mapping

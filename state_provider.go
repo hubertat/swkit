@@ -190,8 +190,9 @@ func (p *SwKitProvider) GetState() app.AppState {
 	p.mu.RUnlock()
 
 	state := app.AppState{
-		Name:      sw.Name,
-		Timestamp: time.Now(),
+		Name:           sw.Name,
+		Timestamp:      time.Now(),
+		AutoOffRunning: sw.autoOff.Enabled(),
 	}
 
 	// Collect driver states in stable alphabetical order
@@ -421,7 +422,7 @@ func (p *SwKitProvider) buildLightState(light *Light) app.DeviceState {
 		outputIoId = light.output.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           light.name,
 		Type:           app.DeviceTypeLight,
 		IsOn:           isOn,
@@ -431,6 +432,8 @@ func (p *SwKitProvider) buildLightState(light *Light) app.DeviceState {
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 	}
+	fillAutoOffState(&ds, light.autoOff, light)
+	return ds
 }
 
 func (p *SwKitProvider) buildColorLightState(cl *ColorLight) app.DeviceState {
@@ -454,7 +457,7 @@ func (p *SwKitProvider) buildColorLightState(cl *ColorLight) app.DeviceState {
 		rgbwIoId = cl.rgbwOut.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           cl.name,
 		Type:           app.DeviceTypeColorLight,
 		IsOn:           isOn,
@@ -465,6 +468,8 @@ func (p *SwKitProvider) buildColorLightState(cl *ColorLight) app.DeviceState {
 		OutputIoId:     outputIoId,
 		RgbwIoId:       rgbwIoId,
 	}
+	fillAutoOffState(&ds, cl.autoOff, cl)
+	return ds
 }
 
 func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceState {
@@ -508,7 +513,7 @@ func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceSta
 		}
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           dl.name,
 		Type:           app.DeviceTypeDimmableLight,
 		IsOn:           isOn,
@@ -520,6 +525,8 @@ func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceSta
 		AnalogIoId:     analogIoId,
 		Brightness:     brightness,
 	}
+	fillAutoOffState(&ds, dl.autoOff, dl)
+	return ds
 }
 
 func (p *SwKitProvider) buildOutletState(outlet *Outlet) app.DeviceState {
@@ -538,7 +545,7 @@ func (p *SwKitProvider) buildOutletState(outlet *Outlet) app.DeviceState {
 		outputIoId = outlet.output.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           outlet.name,
 		Type:           app.DeviceTypeOutlet,
 		IsOn:           isOn,
@@ -548,6 +555,8 @@ func (p *SwKitProvider) buildOutletState(outlet *Outlet) app.DeviceState {
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 	}
+	fillAutoOffState(&ds, outlet.autoOff, outlet)
+	return ds
 }
 
 func (p *SwKitProvider) buildButtonState(button *Button) app.DeviceState {
@@ -990,6 +999,17 @@ func readDeviceState(device Controllable) (bool, error) {
 		return d.CurrentState() != 0, nil
 	}
 	return false, nil
+}
+
+// fillAutoOffState adds the device's auto-off period and the running deadline
+// of its power output to ds. Both come from the controller's own state (a
+// short lock, never a driver call); the period is reported whether or not
+// timers run in this program, the deadline only where they do.
+func fillAutoOffState(ds *app.DeviceState, c *autoOffController, m autoOffMember) {
+	ds.AutoOffSeconds = int(c.periodOf(m) / time.Second)
+	if at, ok := c.deadlineOf(m); ok && c.Enabled() {
+		ds.AutoOffAt = at
+	}
 }
 
 // autoOffOf is the auto-off controller a switchable device was built with
