@@ -524,40 +524,64 @@ return { atOpen: atOpen, after29s: after29s, after35s: after35s, after45s: after
 	}
 }
 
-// Review finding 3: forecasts from the active location are cached per
-// loaded location, so after a location-only save the old answer is not
-// shown again for the cache's lifetime.
-func TestSceneStudioForecastCacheFollowsActiveLocation(t *testing.T) {
+// Review finding 3 and review 2, finding 2: the forecast describes the
+// location the editor shows. Every preview carries the displayed
+// coordinates, so after a location-only save the forecast is for the new
+// site even while the controller still runs the old config (the runtime
+// swap lags the save here, and the mock answers each site with a distinct
+// time), and the old site's answer is never cached under the new
+// location.
+func TestSceneStudioForecastFollowsDisplayedLocation(t *testing.T) {
 	var out struct {
-		Before, Draft, After int
-		Dirty                bool
-		Saved                map[string]any
+		Before, Draft, AfterSave, AfterSwap string
+		NoCoords                            int
+		Dirty                               bool
+		Saved                               map[string]any
 	}
 	runScenesScenario(t, `
-const active = () => T.gets('/api/schedule/preview?at=sunset').filter(r => r.url.indexOf('lat=') < 0).length;
-const draft = () => T.gets('/api/schedule/preview?at=sunset').filter(r => r.url.indexOf('lat=') >= 0).length;
+let runtime = 'waw'; // the site the running config was set up with
+const timeFor = { waw: '2026-11-30T16:12:00+01:00', mad: '2026-11-30T18:01:00+01:00' };
+T.preview = function (q) {
+  const site = q.has('lat') ? (q.get('lat').indexOf('40.') === 0 ? 'mad' : 'waw') : runtime;
+  return { status: 200, body: { occurrences: [timeFor[site]], zone: 'CET', now: '2026-11-30T10:00:00+01:00' } };
+};
+const fc = () => T.all('.ss-sched-fc')[0].textContent;
 await T.open();
-const before = active();
+await T.sleep(10); T.render(); await T.settle();
+const before = fc();
 T.button('Location:').click(); await T.settle();
 const dlg = T.dialog();
 T.byLabel('Latitude', dlg).value = '40.4168';
 T.byLabel('Longitude', dlg).value = '-3.7038';
 T.button('Use this location', dlg).click(); await T.settle();
+await T.sleep(10); T.render(); await T.settle();
 const dirty = window.swkitScenes.hasUnsavedChanges();
-const drafts = draft();
+const draft = fc();
 T.button('Save & apply').click();
+// The editor reloads the saved config (the new location) while the
+// controller still runs the old one.
 await T.sleep(1100); await T.settle();
-T.render(); await T.settle();
-return { before: before, draft: drafts, dirty: dirty, after: active() - before, saved: T.config.Location };
+T.render(); await T.settle(); await T.sleep(10); T.render(); await T.settle();
+const afterSave = fc();
+runtime = 'mad';
+T.advance(61000); T.render(); await T.settle(); await T.sleep(10); T.render(); await T.settle();
+return { before: before, draft: draft, dirty: dirty, afterSave: afterSave, afterSwap: fc(),
+  noCoords: T.gets('/api/schedule/preview').filter(r => r.url.indexOf('lat=') < 0).length, saved: T.config.Location };
 `, &out)
-	if !out.Dirty || out.Draft == 0 {
-		t.Errorf("location-only change: dirty %v, %d draft previews; want a dirty editor and a draft preview", out.Dirty, out.Draft)
+	if !out.Dirty {
+		t.Error("location-only change did not make the editor dirty")
 	}
 	if out.Saved["Latitude"] != 40.4168 || out.Saved["Longitude"] != -3.7038 {
 		t.Errorf("saved Location %v", out.Saved)
 	}
-	if out.Before != 1 || out.After != 1 {
-		t.Errorf("active-location previews: %d before the save, %d new after it; want 1 and 1", out.Before, out.After)
+	if !strings.Contains(out.Before, "16:12") || !strings.Contains(out.Draft, "18:01") {
+		t.Errorf("forecast %q before, %q for the draft; want 16:12 (Warsaw) and 18:01 (Madrid)", out.Before, out.Draft)
+	}
+	if !strings.Contains(out.AfterSave, "18:01") || !strings.Contains(out.AfterSwap, "18:01") {
+		t.Errorf("forecast %q after the save (old runtime), %q after the swap; want Madrid's 18:01 both times", out.AfterSave, out.AfterSwap)
+	}
+	if out.NoCoords != 0 {
+		t.Errorf("%d previews without coordinates, want none while the editor has a location", out.NoCoords)
 	}
 }
 

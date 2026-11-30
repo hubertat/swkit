@@ -43,7 +43,7 @@ type apiSchedulePreviewError struct {
 //
 // at is required; days is a comma-separated list of weekday codes (present
 // but empty is an empty list, an error); date and days exclude each other;
-// lat and lon go together (a draft location from the editor), and without
+// lat and lon go together (the location the editor shows, saved or not), and without
 // them the active runtime location is used. Invalid input is a 400 with the
 // shared validator's message; a query that does not decode (a malformed
 // percent escape, for example) is a 400 too, never a forecast of what was

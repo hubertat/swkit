@@ -2143,19 +2143,22 @@
         q.set('at', e.At);
         if (Array.isArray(e.Days)) q.set('days', e.Days.join(','));
         if (e.Date) q.set('date', e.Date);
-        // An unsaved location is sent as a draft; otherwise the server
-        // uses the location the running config was set up with.
-        if (locationDirty() && hasLocation()) {
+        // The location this editor shows, saved or not, is always sent, so
+        // the forecast is for that site even while the controller still
+        // runs an older config (a save is applied by a reload that can lag
+        // the config this editor loaded: review 2, finding 2). Only with no
+        // location here does the server use the running config's.
+        if (hasLocation()) {
             q.set('lat', String(S.location.Latitude));
             q.set('lon', String(S.location.Longitude));
         }
         return q.toString();
     }
 
-    // forecastKey is the cache key of a query. A query without lat/lon is
-    // answered from the active location, so its key carries the location
-    // the editor last loaded: after a location-only save (or any reload
-    // that changes it) the old answer is not shown again.
+    // forecastKey is the cache key of a query. A query with lat/lon names
+    // its site; one without (no location in this editor) is answered from
+    // the running config's, so its key carries the location the editor
+    // last loaded.
     function forecastKey(query) {
         return /(^|&)lat=/.test(query) ? query : query + '#active=' + S.locationBaseline;
     }
