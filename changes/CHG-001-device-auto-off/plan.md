@@ -1,5 +1,5 @@
 # CHG-001 — Auto off for switchable devices
-Status: Implementing
+Status: Ready for acceptance
 Revision: r13
 Approved: r13 @ 57b3b88 (D4)
 Related: None

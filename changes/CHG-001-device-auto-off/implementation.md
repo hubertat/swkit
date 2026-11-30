@@ -2,7 +2,7 @@
 Approved plan revision(s): r13 @ 57b3b88 (D4)
 
 ## Progress / continuation
-All 11 plan steps are implemented on branch `chg-001-device-auto-off` (worktree `../swkit-chg001`, head `057b6d1`, 33 commits over `main`), not pushed, no PR yet. CHG-002's branch is stacked on it.
+All 11 plan steps are implemented on branch `chg-001-device-auto-off` (worktree `../swkit-chg001`, head `5e29172`, 34 commits over `main`), not pushed, no PR yet. CHG-002's branch is stacked on it.
 Open before acceptance: the visual check of the web UIs and the MicroPython check (see "Remaining work"), and the user's hardware check (AC16).
 
 ## Delivered behavior
@@ -56,7 +56,7 @@ None of these changes approved behaviour (D1–D4); they are implementation choi
 - The `brutella/hap` race needs a fix in or a replacement of that library: proposed as a follow-up change if the user wants it.
 
 ## Code and delivery references
-Branch `chg-001-device-auto-off`, head `057b6d1`, 33 commits, local only. Not merged, not deployed.
+Branch `chg-001-device-auto-off`, head `5e29172`, 34 commits, local only. Not merged, not deployed.
 
 ## Acceptance
 Pending.
