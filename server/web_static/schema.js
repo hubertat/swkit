@@ -1896,6 +1896,11 @@
                     }),
                 }));
             }),
+            // Not edited here, but the save payload is built from this copy,
+            // so the controller's Location (CHG-002) must travel with it;
+            // scene and state fields this tab does not edit (Schedules, ...)
+            // pass through the Object.assign copies above.
+            Location: cfg.Location ? JSON.parse(JSON.stringify(cfg.Location)) : undefined,
         };
     }
 
@@ -3427,6 +3432,9 @@
         render: render,
         parseAutoOff: parseAutoOff,
         formatAutoOff: formatAutoOff,
+        // savePayload is what saveChanges sends for an unedited GET config;
+        // server/config_edit_schema_payload_test.go runs it under node.
+        savePayload: function(cfg) { return sanitizeWorkingCopy(buildWorkingCopy(cfg)); },
         hasUnsavedChanges: function() { return S.editMode && S.dirty; },
         discardSilently: function() {
             S.editMode = false;
