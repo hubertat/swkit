@@ -443,58 +443,101 @@ func TestSchedulerAC7d_YearJumpScansOnlyGraceWindow(t *testing.T) {
 	h.expect(1, lnSkipSpan)
 }
 
-// AC7(d), the strict bound of plan step 3: the scan after a year's jump
-// resolves only anchor dates that can produce an instant in the 5-minute
-// grace window, at most three per rule, for clock rules and for sun rules
-// with offsets either way (traced around the scan alone).
+// AC7(d), the strict bound of plan step 3: the scan after a jump resolves
+// exactly the anchor dates whose instants, shifted by the rule's offset, can
+// fall in the 5-minute grace window, and keeps exactly the occurrences that
+// do. The window is intersected with each date's intervals, not their hull
+// (review 2, finding 6): in America/Goose_Bay on 2009-11-01 the clock fell
+// back across midnight, so the re-lived 23:01-23:59 of 31 October lies
+// between the two pieces of 1 November, and a window there resolves only
+// 31 October. Cases: an ordinary window, one across midnight, a DST fold, a
+// DST gap, a date the zone skipped and that split date. The trace is compared exactly (an empty one
+// fails), and the occurrences kept are checked against every anchor date
+// around the window resolved without the filter.
 func TestSchedulerAC7d_ScanResolvesOnlyAnchorsOfTheWindow(t *testing.T) {
 	waw := mustZone(t, "Europe/Warsaw")
-	site := &app.Location{Latitude: ptr(52.2297), Longitude: ptr(21.0122)}
-	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+	gb := mustZone(t, "America/Goose_Bay")
+	wawSite := &app.Location{Latitude: ptr(52.2297), Longitude: ptr(21.0122)}
+	gbSite := &app.Location{Latitude: ptr(53.3), Longitude: ptr(-60.4)}
+	type rule struct {
+		at    string
+		trace []civilDate // the anchors that can reach the window, in order
+		kept  int         // occurrences in the window
+	}
 	for _, tc := range []struct {
+		name  string
+		loc   *time.Location
+		site  *app.Location
 		now   time.Time
-		want  map[int][]civilDate // per rule: the anchors that can reach the window
-		entry []app.ScheduleEntry
+		rules []rule
 	}{
-		{time.Date(2027, 11, 30, 10, 3, 0, 0, waw), map[int][]civilDate{
-			0: {{2027, 11, 30}}, // 08:00
-			1: {{2027, 11, 30}}, // 10:00
-			2: {{2027, 11, 29}}, // sunrise+12h: only the 29th's day shifted by 12 h covers 10:00 on the 30th
-			3: {{2027, 11, 30}}, // sunset-12h: only the 30th's day shifted back 12 h covers it
-		}, []app.ScheduleEntry{{At: "08:00"}, {At: "10:00"}, {At: "sunrise+12h"}, {At: "sunset-12h"}}},
-		{time.Date(2027, 12, 1, 0, 2, 0, 0, waw), map[int][]civilDate{
-			0: {{2027, 11, 30}, {2027, 12, 1}}, // the window straddles midnight
-		}, []app.ScheduleEntry{{At: "23:58"}}},
+		{"ordinary", waw, wawSite, time.Date(2027, 11, 30, 10, 3, 0, 0, waw), []rule{
+			{"08:00", []civilDate{{2027, 11, 30}}, 0},
+			{"10:00", []civilDate{{2027, 11, 30}}, 1},
+			// Only the 29th's day shifted by 12 h covers 10:00 on the 30th.
+			{"sunrise+12h", []civilDate{{2027, 11, 29}}, 0},
+			// Only the 30th's day shifted back 12 h covers it.
+			{"sunset-12h", []civilDate{{2027, 11, 30}}, 0},
+		}},
+		{"across midnight", waw, wawSite, time.Date(2027, 12, 1, 0, 2, 0, 0, waw), []rule{
+			{"23:58", []civilDate{{2027, 11, 30}, {2027, 12, 1}}, 1},
+		}},
+		// 2027-10-31 03:00 CEST -> 02:00 CET; the window is in the second
+		// 02:28-02:33. A repeated time fires once, at the first instant.
+		{"DST fold", waw, wawSite, time.Date(2027, 10, 31, 1, 33, 0, 0, time.UTC), []rule{
+			{"02:30", []civilDate{{2027, 10, 31}}, 0},
+			{"sunset-12h", []civilDate{{2027, 10, 31}}, 0},
+		}},
+		// 2027-03-28 02:00 CET -> 03:00 CEST; the window is 01:57 CET to
+		// 03:02 CEST.
+		{"DST gap", waw, wawSite, time.Date(2027, 3, 28, 1, 2, 0, 0, time.UTC), []rule{
+			{"02:30", []civilDate{{2027, 3, 28}}, 0},
+			{"03:00", []civilDate{{2027, 3, 28}}, 1},
+			{"01:58", []civilDate{{2027, 3, 28}}, 1},
+		}},
+		// Pacific/Apia skipped 2011-12-30 (23:59:59 on the 29th at UTC-10,
+		// then 00:00 on the 31st at UTC+14): it is never resolved here.
+		{"skipped date", mustZone(t, "Pacific/Apia"), &app.Location{Latitude: ptr(-13.83), Longitude: ptr(-171.76)},
+			time.Date(2011, 12, 30, 10, 2, 0, 0, time.UTC), []rule{
+				{"23:58", []civilDate{{2011, 12, 29}, {2011, 12, 31}}, 1},
+				{"00:01", []civilDate{{2011, 12, 29}, {2011, 12, 31}}, 1},
+			}},
+		// The second 23:02-23:07 AST of 31 October, between the pieces of
+		// 1 November.
+		{"split date", gb, gbSite, time.Date(2009, 11, 1, 3, 7, 0, 0, time.UTC), []rule{
+			{"23:05", []civilDate{{2009, 10, 31}}, 0},
+			{"00:00", []civilDate{{2009, 10, 31}}, 0},
+			{"sunrise", []civilDate{{2009, 10, 31}}, 0},
+			{"sunset+6h", []civilDate{{2009, 10, 31}}, 0},
+		}},
 	} {
-		var rules []sceneScheduleRule
-		for i, e := range tc.entry {
-			rules = append(rules, srule(t, sc, 1, i, e))
-		}
-		h := newSchedHarness(t, time.Date(2026, 11, 30, 10, 0, 0, 0, waw), harnessOpt{loc: waw, site: site}, rules...)
-		h.begin()
-		resolved := map[int][]civilDate{}
-		cur := -1
-		h.s.mu.Lock()
-		h.s.res.trace = func(d civilDate) { resolved[cur] = append(resolved[cur], d) }
-		h.s.observeClockLocked(tc.now)
-		graceStart := tc.now.Add(-scheduleGrace)
-		for i, r := range h.s.rules {
-			cur = i
-			h.s.res.occurrencesInClosed(r.rule, graceStart, tc.now) // exactly the scan's call after a jump
-		}
-		h.s.res.trace = nil
-		h.s.mu.Unlock()
-		for i := range tc.entry {
-			got := resolved[i]
-			if len(got) > 3 {
-				t.Errorf("%v %s: resolved %d anchors %v, want at most three", tc.now, tc.entry[i].At, len(got), got)
-			}
-			for _, d := range got {
-				if !slices.Contains(tc.want[i], d) {
-					t.Errorf("%v %s: resolved anchor %s, which cannot reach the window (want within %v)", tc.now, tc.entry[i].At, d, tc.want[i])
+		t.Run(tc.name, func(t *testing.T) {
+			lo := tc.now.Add(-scheduleGrace)
+			for _, rc := range tc.rules {
+				r := mustRule(t, app.ScheduleEntry{At: rc.at})
+				res := newScheduleResolver(tc.loc, tc.site)
+				var traced []civilDate
+				res.trace = func(d civilDate) { traced = append(traced, d) }
+				got := res.occurrencesInClosed(r, lo, tc.now) // exactly the scan's call after a jump
+				if !slices.Equal(traced, rc.trace) {
+					t.Errorf("%s: resolved anchors %v, want exactly %v", rc.at, traced, rc.trace)
+				}
+				// Every occurrence in the window, from all anchors around it.
+				var want []scheduleOccurrence
+				plain := newScheduleResolver(tc.loc, tc.site)
+				for d := dateOf(lo, tc.loc).addDays(-3); !dateOf(tc.now, tc.loc).addDays(3).before(d); d = d.addDays(1) {
+					if at, ok, _ := plain.occurrence(r, d); ok && !at.Before(lo) && !at.After(tc.now) {
+						want = append(want, scheduleOccurrence{at: at, anchor: d})
+					}
+				}
+				if len(want) != rc.kept {
+					t.Fatalf("%s: test premise: %d occurrences in the window %s..%s (%v), want %d", rc.at, len(want), lo.In(tc.loc), tc.now.In(tc.loc), want, rc.kept)
+				}
+				if !slices.EqualFunc(got, want, func(a, b scheduleOccurrence) bool { return a.at.Equal(b.at) && a.anchor == b.anchor }) {
+					t.Errorf("%s: kept %v, want %v", rc.at, got, want)
 				}
 			}
-		}
+		})
 	}
 }
 

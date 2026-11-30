@@ -414,11 +414,13 @@ type scheduleOccurrence struct {
 // fixed age, uses occurrencesInClosed.
 //
 // Only anchor dates that can produce an instant in the window are resolved:
-// a clock rule's instants lie inside its anchor's civil day and a sun rule's
-// inside that day shifted by its offset, so a date is skipped unless that
-// span meets the window. A window of a few minutes therefore resolves one or
-// two dates per rule (three at most, where a clock falls back across
-// midnight). The caller bounds the window.
+// a clock rule's instants lie inside its anchor's civil date and a sun rule's
+// inside that date shifted by its offset, so a date is skipped unless one of
+// its intervals (two where a clock falls back across midnight), shifted,
+// meets the window. A date the zone skipped is never resolved here; the
+// scheduler reports it on its separate absent-event path. A window of a few
+// minutes therefore resolves one or two dates per rule. The caller bounds the
+// window.
 func (r scheduleResolver) occurrencesIn(rule app.ScheduleRule, after, upTo time.Time) []scheduleOccurrence {
 	if !upTo.After(after) {
 		return nil
@@ -440,7 +442,7 @@ func (r scheduleResolver) occurrencesWindow(rule app.ScheduleRule, lo, hi time.T
 	first, last := r.anchorRange(lo, hi)
 	var out []scheduleOccurrence
 	for d := first; !last.before(d); d = d.addDays(1) {
-		if d.valid() && !r.mayReach(rule, d, lo, hi) {
+		if !d.valid() || !r.mayReach(rule, d, lo, hi) {
 			continue
 		}
 		at, ok, _ := r.occurrence(rule, d)
@@ -462,17 +464,21 @@ func (r scheduleResolver) anchorRange(lo, hi time.Time) (first, last civilDate) 
 	return dateOf(lo.Add(-app.MaxScheduleOffset), r.loc).addDays(-1), dateOf(hi.Add(app.MaxScheduleOffset), r.loc).addDays(1)
 }
 
-// mayReach reports whether a sun rule on anchor date d can have an instant in
-// [lo, hi]: its event lies within the civil day, shifted by the rule's
-// offset. A date that does not exist in the zone cannot, and is reported as
-// reachable so that occurrence reports it as before.
+// mayReach reports whether the rule on anchor date d can have an instant in
+// [lo, hi]: the instant lies in one of the date's intervals (civilIntervals),
+// shifted by the rule's offset (zero for a clock time), so one of those
+// shifted intervals must meet the window. Not their hull: where a clock
+// falls back across midnight the date is two intervals with the re-lived
+// part of the previous date between them, which no occurrence of this date
+// can fall in. A date the zone skipped has no instants and cannot reach.
 func (r scheduleResolver) mayReach(rule app.ScheduleRule, d civilDate, lo, hi time.Time) bool {
-	start, end, ok := civilDay(d, r.loc)
-	if !ok {
-		return true
-	}
 	off := rule.At.Offset
-	return end.Add(off).After(lo) && !start.Add(off).After(hi)
+	for _, iv := range civilIntervals(d, r.loc) {
+		if iv[1].Add(off).After(lo) && !iv[0].Add(off).After(hi) {
+			return true
+		}
+	}
+	return false
 }
 
 // forecast returns up to n instants of the rule strictly after `after`,
