@@ -420,7 +420,8 @@ class UI:
                 self.invalidate(HEADER, background=True)
         if self.sheet is not None:
             d = self.dev(self.sheet)
-            if d is not None and m.status(d, m.view(d)) != self.drawn.get("status"):
+            if d is not None and (m.status(d, m.view(d)) != self.drawn.get("status")
+                                  or (M.kind_of(d) == "scene" and m.schedule_next(d) != self.drawn.get("sched"))):
                 self.invalidate(SHEET_BODY, background=True)
             return
         key = self.section_key()
@@ -1070,6 +1071,12 @@ class UI:
                 y += 24
             self.button(16, y, W - 32, 68, "Next state", "scene_next", None, "primary", icon="chevron_right", size=22)
             y += 84
+            sched = m.schedule_next(d)
+            self.drawn["sched"] = sched
+            if sched:
+                g.text("Scheduled", 20, y + 14, 16, DIM)
+                g.text(sched, W - 20, y + 14, 18, TEXT, 2, W - 140)
+                y += 28
         else:
             rows = (("Last press", M.event_label(d["last_event_type"]) if d.get("last_event_type") else "None yet"),
                     ("When", M.ago(m.event_age(d)) if d.get("last_event_type") else "—"),

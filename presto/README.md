@@ -36,6 +36,7 @@ It has the same scope and the same honesty rules as the web control UI
 | Page greys out with a banner when polls stop | The header turns red with the age of the data and a Retry button; "on" tiles are muted |
 | Long-press: detail sheet with On/Off, brightness, presets, "on/off for" timers, scene stepping, plain-language sync status | Same sheet, sized for fingers |
 | "Switches off in 12m" for a device with an auto-off timer, counted down locally between polls; hidden while a command is pending, the state is unknown or the device is offline, and while the data is stale or "Updating…" | In the detail sheet's status line; same rules (needs a controller that sends `auto_off_in_ms`) |
+| A scene's next scheduled change, "Evening 16:12" (the `HH:MM` as the controller prints it, with the weekday when it is more than 18 h away); read-only, hidden when the controller sends no `schedule_next_*` fields, when the data is stale, and after the panel wakes until a poll that *started after* the wake has been answered | In the scene detail sheet, below "Next state"; same rules. The panel keeps its own gate for this line: a poll already in flight when it went to sleep makes the connection "live" but carries a snapshot from before the wake, whose occurrence may since have passed. No schedule editing here. |
 | Two-tap "All off" per section | Same |
 | Button tiles show the last press and when it happened | Same; a fresh press lights the tile blue for 3 s, and optionally flashes the LEDs on the back |
 | Display styles (tiles/list/compact), light/dark theme | Not applicable: one layout tuned for the 480×480 panel, dark theme |
@@ -283,7 +284,8 @@ presto/
 The simulator runs the unmodified `src/` against fake hardware modules
 (`sim/fake/`) and a mock controller. The mock acknowledges commands at
 once but reports the new state up to 1.6 s later, like Shelly over MQTT. It
-also has an unreadable device, an offline device and button presses.
+also has an unreadable device, an offline device and button presses, and
+scenes with a next scheduled change (soon, and more than 18 h away).
 
 ```sh
 pip install pillow numpy
