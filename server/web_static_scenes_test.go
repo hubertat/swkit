@@ -449,9 +449,9 @@ return { toasts: toasts, confirm: T.confirms, kept: kept, payload: posts.length 
 // A change the controls show (the scene index) still rebuilds them.
 func TestControlSheetScheduleRowPatchedInPlace(t *testing.T) {
 	var out struct {
-		Before, After, Hidden string
-		SameButton, Rebuilt  bool
-		HiddenRow            bool
+		Before, After       string
+		SameButton, Rebuilt bool
+		HiddenRow           bool
 	}
 	runDOMScenario(t, "control_static/control.js", `
 for (const id of ['sheet-title', 'sheet-type', 'sheet-status', 'sheet-body']) {

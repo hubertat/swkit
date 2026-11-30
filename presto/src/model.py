@@ -181,12 +181,16 @@ class Model:
         self.flash = {}           # index -> ticks when "confirmed" flash ends
         self.poll_now = False     # set to request an immediate poll
         self.resuming = False     # polling just resumed after screen off (panel only)
-        # Ticks of the last wake while no poll started after it has been
-        # answered yet; None once one has. Gates the scheduled-change line
-        # only (see schedule_next): a poll already in flight when the panel
-        # slept turns freshness() "live" but carries a snapshot taken before
-        # the wake, which a cached occurrence may have passed since.
-        self.sched_wake_at = None
+        # Wake generation: bumped by every resume(); each poll captures it
+        # when it starts. sched_wait_gen is the generation a poll must have
+        # started in for the scheduled-change line to show again, None once
+        # such a poll has been answered. It gates that line only (see
+        # schedule_next): a poll already in flight when the panel slept turns
+        # freshness() "live" but carries a snapshot taken before the wake,
+        # which a cached occurrence may have passed since. A counter, not
+        # ticks: a poll and a wake in the same millisecond are still ordered.
+        self.wake_gen = 0
+        self.sched_wait_gen = None
         self.on_press = lambda dev: None  # a button reported a new press
 
     # ---------- helpers ----------
@@ -367,7 +371,7 @@ class Model:
         controller), when polls are stale or "Updating…", and from the wake
         until a poll that started after it has been answered: the snapshot
         cached over the sleep is old and its occurrence may have passed."""
-        if kind_of(dev) != "scene" or self.sched_wake_at is not None:
+        if kind_of(dev) != "scene" or self.sched_wait_gen is not None:
             return ""
         state = dev.get("schedule_next_state")
         parts = schedule_parts(dev.get("schedule_next_local"))
@@ -595,7 +599,10 @@ class Model:
 
     # ---------- polling ----------
 
-    def apply_snapshot(self, lst, started_at):
+    def apply_snapshot(self, lst, started_at, wake_gen=None):
+        """Applies a /api/devices answer. started_at is the ticks when its
+        poll started; wake_gen the wake generation it started in (None: not
+        known, which never opens the scheduled-change gate)."""
         now = ticks_ms()
         self.snapshot_at = now
         self.last_ok_at = now
@@ -628,11 +635,11 @@ class Model:
                 it = self.get_intent(index, slot)
                 if it is not None and (d is None or d.get("name") != it.name):
                     self.clear_intent(index, slot, it)
-        if self.sched_wake_at is not None and ticks_diff(started_at, self.sched_wake_at) >= 0:
+        if self.sched_wait_gen is not None and wake_gen is not None and wake_gen >= self.sched_wait_gen:
             # The first answer to a poll that started after the wake: the
             # scheduled-change line may show again, whether or not the
             # device fields differ from the cached ones.
-            self.sched_wake_at = None
+            self.sched_wait_gen = None
             changed.extend(d["index"] for d in lst if d.get("schedule_next_local"))
         self.devices = nxt
         self.order = order
@@ -659,6 +666,7 @@ class Model:
 
     async def poll(self):
         started = ticks_ms()
+        gen = self.wake_gen
         try:
             data = await self.client.get("/api/devices", POLL_TIMEOUT_S)
         except Exception as e:  # noqa: BLE001
@@ -674,7 +682,7 @@ class Model:
             self.changed()
             return False
         self.resuming = False
-        self.apply_snapshot(data, started)
+        self.apply_snapshot(data, started, gen)
         return True
 
     def resume(self):
@@ -683,7 +691,8 @@ class Model:
         "Updating…" rather than as a lost connection: the data is old because
         the panel chose not to ask, not because the controller went away."""
         self.resuming = True
-        self.sched_wake_at = ticks_ms()
+        self.wake_gen += 1
+        self.sched_wait_gen = self.wake_gen
         self.poll_now = True
         self.changed()
 

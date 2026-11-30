@@ -544,12 +544,13 @@ async def test_schedule_next_gate_after_wake():
     # still holds it, and it must not be shown after the wake.
     m, c, _ = setup(scene(**SCHED))
     advance(60000)
+    gen_before = m.wake_gen
     m.resume()
     assert m.schedule_next(m.devices[0]) == ""
     # A poll that was already in flight when the panel went to sleep started
     # before the wake. The model turns live on its answer, the line stays hidden.
     before = clock[0] - 61000
-    m.apply_snapshot([scene(**SCHED)], before)
+    m.apply_snapshot([scene(**SCHED)], before, gen_before)
     m.resuming = False
     assert m.freshness()[0] == "live" and m.schedule_next(m.devices[0]) == "", m.freshness()
     # A poll that started after the wake: shown again, even though the
@@ -559,13 +560,41 @@ async def test_schedule_next_gate_after_wake():
     started = clock[0]
     advance(200)
     m.take_dirty()
-    m.apply_snapshot([scene(**SCHED)], started)
+    m.apply_snapshot([scene(**SCHED)], started, m.wake_gen)
     d = m.devices[0]
     assert m.schedule_next(d) == "Evening 16:12", m.schedule_next(d)
     assert m.take_dirty() == {0}, "the scene detail must be repainted when the gate opens"
     # Not hidden again by later polls.
     advance(2000)
-    m.apply_snapshot([scene(**SCHED)], clock[0] - 100)
+    m.apply_snapshot([scene(**SCHED)], clock[0] - 100, m.wake_gen)
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+
+
+async def test_schedule_next_gate_same_tick():
+    # Review finding 9: a poll that starts, then the wake, all in one
+    # millisecond. The poll started before the wake, so its answer must not
+    # open the gate; a poll started after the wake in the same millisecond
+    # must. Driven through poll() with a held reply.
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    release = asyncio.Event()
+
+    async def held(path, timeout=5.0):
+        await release.wait()
+        return [scene(**SCHED)]
+    c.get = held
+    early = asyncio.create_task(m.poll())
+    await asyncio.sleep(0)                  # the poll has started (same tick)
+    m.resume()                              # the wake, in the same millisecond
+    release.set()
+    assert await early
+    m.resuming = False
+    assert m.freshness()[0] == "live" and m.schedule_next(m.devices[0]) == "", "a poll started before the wake opened the gate"
+
+    async def now(path, timeout=5.0):
+        return [scene(**SCHED)]
+    c.get = now
+    assert await m.poll()                   # started after the wake, same tick
     assert m.schedule_next(m.devices[0]) == "Evening 16:12"
 
 
