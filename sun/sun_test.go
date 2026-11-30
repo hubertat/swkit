@@ -1,6 +1,7 @@
 package sun
 
 import (
+	"math"
 	"testing"
 	"time"
 	_ "time/tzdata" // zone rules for the site-local civil days, on any host
@@ -104,11 +105,11 @@ func TestGrazingDay(t *testing.T) {
 		t.Fatalf("grazing day: sunrise %v, sunset %v; want both", up.OK, down.OK)
 	}
 	t.Logf("grazing day: sunrise %s, sunset %s UTC", up.Time.Format("15:04:05"), down.Time.Format("15:04:05"))
-	if d := up.Time.Sub(utc(2026, 12, 21, 11, 48)).Abs(); d > 2*time.Minute {
-		t.Errorf("grazing sunrise %s, want about 11:48 UTC", up.Time)
+	if d := up.Time.Sub(time.Date(2026, 12, 21, 11, 48, 19, 0, time.UTC)).Abs(); d > time.Minute {
+		t.Errorf("grazing sunrise %s, want 11:48:19 UTC ±60s", up.Time)
 	}
-	if d := down.Time.Sub(utc(2026, 12, 21, 11, 56)).Abs(); d > 2*time.Minute {
-		t.Errorf("grazing sunset %s, want about 11:56 UTC", down.Time)
+	if d := down.Time.Sub(time.Date(2026, 12, 21, 11, 55, 50, 0, time.UTC)).Abs(); d > time.Minute {
+		t.Errorf("grazing sunset %s, want 11:55:50 UTC ±60s", down.Time)
 	}
 	if up.Time.Truncate(gridStep) != down.Time.Truncate(gridStep) {
 		t.Fatalf("test premise: both crossings should fall between the same grid samples")
@@ -180,4 +181,64 @@ func TestEmptyInterval(t *testing.T) {
 	if up, down := Crossings(s, s.Add(-time.Hour), 52, 21, SunriseAltitude); up.OK || down.OK {
 		t.Error("reversed interval reported a crossing")
 	}
+}
+
+func BenchmarkCrossings(b *testing.B) {
+	start := utc(2026, 11, 30, 0, 0)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		d := start.AddDate(0, 0, i%365)
+		Crossings(d, d.Add(24*time.Hour), 52.2297, 21.0122, SunriseAltitude)
+	}
+}
+
+// sinAltitudeRef is the original sinAltitude, which found the UTC midnight
+// with time.Date. sinAltitude must return identical values.
+func sinAltitudeRef(t time.Time, lat, lon float64) float64 {
+	u := t.UTC()
+	unix := float64(u.Unix()) + float64(u.Nanosecond())/1e9
+	jd := 2440587.5 + unix/86400
+	tc := (jd - 2451545.0) / 36525
+	l := math.Mod(280.46646+tc*(36000.76983+0.0003032*tc), 360)
+	m := 357.52911 + tc*(35999.05029-0.0001537*tc)
+	e := 0.016708634 - tc*(0.000042037+0.0000001267*tc)
+	c := sinD(m)*(1.914602-tc*(0.004817+0.000014*tc)) +
+		sinD(2*m)*(0.019993-0.000101*tc) + 0.000289*sinD(3*m)
+	omega := 125.04 - 1934.136*tc
+	lambda := l + c - 0.00569 - 0.00478*sinD(omega)
+	eps0 := 23 + (26+(21.448-tc*(46.815+tc*(0.00059-0.001813*tc)))/60)/60
+	eps := eps0 + 0.00256*cosD(omega)
+	decl := deg(math.Asin(clamp(sinD(eps) * sinD(lambda))))
+	y := math.Pow(tanD(eps/2), 2)
+	eqTime := 4 * deg(y*sinD(2*l)-2*e*sinD(m)+4*e*y*sinD(m)*cosD(2*l)-
+		0.5*y*y*sinD(4*l)-1.25*e*e*sinD(2*m))
+	midnight := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	minutes := u.Sub(midnight).Minutes()
+	hourAngle := (minutes + eqTime + 4*lon - 720) / 4
+	return sinD(lat)*sinD(decl) + cosD(lat)*cosD(decl)*cosD(hourAngle)
+}
+
+// TestSinAltitudeMatchesReference: the time.Date-free day split gives
+// bit-identical values over a spread of instants, including midnight edges,
+// sub-second parts, pre-1970 and far-future dates, and non-UTC zones.
+func TestSinAltitudeMatchesReference(t *testing.T) {
+	warsaw := time.FixedZone("x", 3600)
+	var instants []time.Time
+	for _, base := range []time.Time{utc(1969, 12, 31, 23, 59), utc(1900, 3, 1, 0, 0), utc(2026, 11, 30, 0, 0), utc(2100, 2, 28, 12, 0), utc(2400, 12, 31, 0, 0)} {
+		for i := 0; i < 400; i++ {
+			d := time.Duration(i) * (37*time.Minute + 13*time.Second + 123456789*time.Nanosecond)
+			instants = append(instants, base.Add(d), base.Add(-d))
+		}
+		instants = append(instants, base, base.Add(-time.Nanosecond), base.Add(24*time.Hour-time.Nanosecond), base.Add(24*time.Hour))
+	}
+	n := 0
+	for _, in := range instants {
+		for _, tt := range []time.Time{in, in.In(warsaw)} {
+			if got, want := sinAltitude(tt, 52.2297, 21.0122), sinAltitudeRef(tt, 52.2297, 21.0122); got != want {
+				t.Fatalf("%s: sinAltitude %v, reference %v", tt, got, want)
+			}
+			n++
+		}
+	}
+	t.Logf("%d instants identical", n)
 }

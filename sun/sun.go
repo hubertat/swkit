@@ -177,8 +177,8 @@ func bisectSign(lo, hi time.Time, g func(time.Time) float64) (time.Time, bool) {
 // sinAltitude returns the sine of the geometric solar altitude at t, using
 // the NOAA worksheet equations for declination and the equation of time.
 func sinAltitude(t time.Time, lat, lon float64) float64 {
-	u := t.UTC()
-	unix := float64(u.Unix()) + float64(u.Nanosecond())/1e9
+	sec, nsec := t.Unix(), t.Nanosecond()
+	unix := float64(sec) + float64(nsec)/1e9
 	jd := 2440587.5 + unix/86400
 	tc := (jd - 2451545.0) / 36525 // Julian centuries since J2000.0
 
@@ -196,8 +196,13 @@ func sinAltitude(t time.Time, lat, lon float64) float64 {
 	eqTime := 4 * deg(y*sinD(2*l)-2*e*sinD(m)+4*e*y*sinD(m)*cosD(2*l)-
 		0.5*y*y*sinD(4*l)-1.25*e*e*sinD(2*m)) // minutes
 
-	midnight := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
-	minutes := u.Sub(midnight).Minutes()
+	// Time since UTC midnight, split without time.Date (this runs for every
+	// sample): floor to the UTC day, then the same Duration.Minutes as before.
+	secOfDay := sec % 86400
+	if secOfDay < 0 {
+		secOfDay += 86400
+	}
+	minutes := (time.Duration(secOfDay)*time.Second + time.Duration(nsec)).Minutes()
 	hourAngle := (minutes + eqTime + 4*lon - 720) / 4
 
 	return sinD(lat)*sinD(decl) + cosD(lat)*cosD(decl)*cosD(hourAngle)
