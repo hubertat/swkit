@@ -40,6 +40,9 @@ func TestScheduleAC12_GetStateQueuedBehindBlockedWorker(t *testing.T) {
 		}
 	})
 	sw.StartScheduler(context.Background())
+	// The loop's first wake samples the clock once; its timers never fire
+	// here. Wait for it, so it cannot sample the clock values set below.
+	waitUntil(t, "the loop's first wake", func() bool { return clk.samples() >= 2 })
 	p := NewStateProvider(sw)
 
 	clk.set(localAt(8, 1, 0))
