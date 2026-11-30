@@ -169,13 +169,24 @@ class Element extends Node {
         return !ev.defaultPrevented;
     }
     click() { if (this.disabled) return; this.dispatchEvent(new Event('click', { bubbles: true })); }
+    // focus moves focus here. As in a browser, the element losing focus
+    // first gets change (when it is a field whose value changed since it
+    // got focus or since its last change) and then blur.
     focus() {
         const prev = document.activeElement;
         if (prev === this) return;
         document.activeElement = this;
-        if (prev && prev.dispatchEvent) prev.dispatchEvent(new Event('blur'));
+        if (prev && prev.dispatchEvent) { prev._commit(); prev.dispatchEvent(new Event('blur')); }
+        this._focusValue = this.value;
     }
-    blur() { if (document.activeElement === this) { document.activeElement = null; this.dispatchEvent(new Event('blur')); } }
+    blur() { if (document.activeElement === this) { document.activeElement = null; this._commit(); this.dispatchEvent(new Event('blur')); } }
+    _commit() {
+        if (!/^(INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || this.getAttribute('type') === 'checkbox') return;
+        if (this._focusValue !== undefined && this.value !== this._focusValue) {
+            this._focusValue = this.value;
+            this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+    }
     select() {}
     setPointerCapture() {}
     getBoundingClientRect() { return { left: 0, top: 0, right: 600, bottom: 40, width: 600, height: 40 }; }
@@ -268,7 +279,22 @@ const T = {
         return e;
     },
     type(el, value) { el.focus(); el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); },
-    change(el, value) { if (value !== undefined) el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); },
+    change(el, value) { if (value !== undefined) el.value = value; el._focusValue = el.value; el.dispatchEvent(new Event('change', { bubbles: true })); },
+    // press is a pointer press on el in the browser's order: pointerdown and
+    // mousedown, focus moves to el (so the field that had it gets change and
+    // blur), then pointerup, mouseup and click. A browser sends no click to
+    // an element removed from the document in between: press then returns
+    // false and nothing is clicked.
+    press(el) {
+        el.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        el.dispatchEvent(new Event('mousedown', { bubbles: true }));
+        el.focus();
+        if (!document.contains(el)) return false;
+        el.dispatchEvent(new Event('pointerup', { bubbles: true }));
+        el.dispatchEvent(new Event('mouseup', { bubbles: true }));
+        el.click();
+        return true;
+    },
     render(state) { window.swkitScenes.render(state || { devices: [] }); },
     // posts returns the bodies of the POSTs to url.
     posts(url) { return requests.filter(r => r.method === 'POST' && r.url === url).map(r => r.body); },

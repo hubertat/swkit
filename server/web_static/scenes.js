@@ -2420,12 +2420,33 @@
         const d = draft || draftFromEntry(orig);
         const offName = sc.states[0] ? sc.states[0].name : 'Off';
         openDialog((orig ? 'Edit scheduled time' : 'Add a scheduled time') + ' for “' + (st.name || 'this state') + '”', function (close) {
-            const modeSlot = h('div');
-            const dirSlot = h('div');
-            const daysSlot = h('div');
-            const dateKindSlot = h('div');
-            const wdSlot = h('div', { class: 'ss-chips', role: 'group', 'aria-label': 'Weekdays' });
-            const offChips = h('div', { class: 'ss-chips' });
+            // Every control is built once and refresh() updates it in place:
+            // a control replaced while it is being pressed (say, by the
+            // offset field's change on blur) would lose that press.
+            const modeOpts = [{ value: 'clock', label: 'Clock' }].concat(SUN_EVENTS.map(ev => ({ value: ev, label: SUN_LABEL[ev] })));
+            const modeSlot = segmented(modeOpts, d.mode, v => { if (v !== d.mode) d.touched.at = true; d.mode = v; refresh(); }, 'Time');
+            const dirOpts = [{ value: 'before', label: 'Before' }, { value: 'at', label: 'At' }, { value: 'after', label: 'After' }];
+            const dirSlot = segmented(dirOpts, d.dir, v => { if (v !== d.dir) d.touched.at = true; d.dir = v; refresh(); }, 'Offset');
+            const daysOpts = [{ value: 'every', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'date', label: 'Date' }];
+            const daysSlot = segmented(daysOpts, d.days, v => { if (v !== d.days) { d.touched.days = true; d.touched.date = true; } d.days = v; refresh(); }, 'Days');
+            const dateKindOpts = [{ value: 'once', label: 'Once' }, { value: 'yearly', label: 'Every year' }];
+            const dateKindSlot = segmented(dateKindOpts, d.dateKind, v => { if (v !== d.dateKind) d.touched.date = true; d.dateKind = v; refresh(); }, 'Repeat');
+            const syncSeg = (el, opts, value) => Array.from(el.children).forEach((b, i) => {
+                const on = opts[i].value === value;
+                b.classList.toggle('on', on);
+                b.setAttribute('aria-checked', on ? 'true' : 'false');
+            });
+            const syncChip = (b, on) => { b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); };
+            const wdBtns = WEEKDAYS.map(w => h('button', {
+                class: 'ss-chipbtn', 'aria-pressed': 'false',
+                onclick: () => { d.wd = d.wd.indexOf(w) >= 0 ? d.wd.filter(x => x !== w) : d.wd.concat([w]); d.touched.days = true; refresh(); },
+            }, w));
+            const wdSlot = h('div', { class: 'ss-chips', role: 'group', 'aria-label': 'Weekdays' }, wdBtns);
+            const offBtns = SUN_OFFSET_PRESETS_MIN.map(mn => h('button', {
+                class: 'ss-chipbtn', 'aria-pressed': 'false',
+                onclick: () => { d.offsetText = fmtDelayGo(mn * 60000); d.touched.at = true; refresh(); },
+            }, fmtDelayHuman(mn * 60000)));
+            const offChips = h('div', { class: 'ss-chips' }, offBtns);
             const err = h('div', { class: 'ss-field-err', hidden: true });
             const code = h('code', { class: 'ss-code' });
             const preview = h('div', { class: 'ss-sched-preview', 'data-fc': '1', 'data-fc-many': '1' });
@@ -2441,7 +2462,9 @@
             // always agree with what the field shows.
             const offIn = h('input', { class: 'ss-input ss-delay-input', value: d.offsetText, placeholder: 'e.g. 45m', 'aria-label': 'Offset', autocomplete: 'off' });
             const offErr = h('div', { class: 'ss-field-err', hidden: true });
-            const setOffset = () => { d.offsetText = offIn.value; d.touched.at = true; refresh(); };
+            // change (on blur) and Enter commit what input already captured;
+            // they only refresh when the value is new.
+            const setOffset = () => { if (offIn.value === d.offsetText) return; d.offsetText = offIn.value; d.touched.at = true; refresh(); };
             offIn.addEventListener('input', setOffset);
             offIn.addEventListener('change', setOffset);
             offIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); setOffset(); } });
@@ -2468,52 +2491,45 @@
             const dateRow = h('div', { class: 'ss-row' }, dateKindSlot, onceRow, yearlyRow);
 
             let previewTimer = null;
+            let locKey = null;
             function refresh() {
-                modeSlot.replaceChildren(segmented(
-                    [{ value: 'clock', label: 'Clock' }].concat(SUN_EVENTS.map(ev => ({ value: ev, label: SUN_LABEL[ev] }))),
-                    d.mode, v => { if (v !== d.mode) d.touched.at = true; d.mode = v; refresh(); }, 'Time'));
+                syncSeg(modeSlot, modeOpts, d.mode);
                 clockRow.hidden = d.mode !== 'clock';
                 sunRow.hidden = d.mode === 'clock' || d.mode === 'raw';
                 rawRow.hidden = d.mode !== 'raw';
-                if (d.mode === 'raw') {
+                if (d.mode === 'raw' && !rawRow.firstChild) {
                     rawRow.replaceChildren(document.createTextNode('Saved as '), h('code', { class: 'ss-code' }, d.rawAt),
                         document.createTextNode(', which this editor cannot show. Choose Clock or a sun time above to replace it, or Cancel to keep it.'));
                 }
                 if (d.mode !== 'clock' && d.mode !== 'raw') {
-                    dirSlot.replaceChildren(segmented([
-                        { value: 'before', label: 'Before' }, { value: 'at', label: 'At ' + d.mode }, { value: 'after', label: 'After' },
-                    ], d.dir, v => { if (v !== d.dir) d.touched.at = true; d.dir = v; refresh(); }, 'Offset'));
+                    syncSeg(dirSlot, dirOpts, d.dir);
+                    const atLabel = 'At ' + d.mode;
+                    if (dirSlot.children[1].textContent !== atLabel) dirSlot.children[1].textContent = atLabel;
                     offChips.parentElement.hidden = d.dir === 'at';
                     const curOff = parseOffsetInput(d.offsetText).ms;
-                    offChips.replaceChildren.apply(offChips, SUN_OFFSET_PRESETS_MIN.map(mn => h('button', {
-                        class: 'ss-chipbtn' + (curOff === mn * 60000 ? ' on' : ''), 'aria-pressed': curOff === mn * 60000 ? 'true' : 'false',
-                        onclick: () => { d.offsetText = fmtDelayGo(mn * 60000); d.touched.at = true; refresh(); },
-                    }, fmtDelayHuman(mn * 60000))));
+                    offBtns.forEach((b, i) => syncChip(b, curOff === SUN_OFFSET_PRESETS_MIN[i] * 60000));
                     if (offIn.value !== d.offsetText) offIn.value = d.offsetText;
-                    locLine.replaceChildren(hasLocation()
-                        ? h('span', { class: 'ss-muted' }, 'At the controller’s location, ' + fmtLocation(S.location) + '. ',
-                            h('button', { class: 'ss-link', onclick: toLocation }, 'Change'))
-                        : h('span', { class: 'ss-hint warn' }, 'Sun times need the controller’s location. ',
-                            h('button', { class: 'ss-btn small', onclick: toLocation }, 'Set the location')));
+                    const key = hasLocation() ? fmtLocation(S.location) : '';
+                    if (key !== locKey) {
+                        locKey = key;
+                        locLine.replaceChildren(hasLocation()
+                            ? h('span', { class: 'ss-muted' }, 'At the controller’s location, ' + fmtLocation(S.location) + '. ',
+                                h('button', { class: 'ss-link', onclick: toLocation }, 'Change'))
+                            : h('span', { class: 'ss-hint warn' }, 'Sun times need the controller’s location. ',
+                                h('button', { class: 'ss-btn small', onclick: toLocation }, 'Set the location')));
+                    }
                 }
                 rawDateRow.hidden = d.days !== 'raw';
-                if (d.days === 'raw') {
+                if (d.days === 'raw' && !rawDateRow.firstChild) {
                     rawDateRow.replaceChildren(document.createTextNode(d.rawDate !== null ? 'Saved date ' : 'Saved days '),
                         h('code', { class: 'ss-code' }, d.rawDate !== null ? d.rawDate : d.rawDays),
                         document.createTextNode(' cannot be shown here. Choose the days above to replace ' + (d.rawDate !== null ? 'it' : 'them') + ', or Cancel to keep ' + (d.rawDate !== null ? 'it' : 'them') + '.'));
                 }
-                daysSlot.replaceChildren(segmented([
-                    { value: 'every', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'date', label: 'Date' },
-                ], d.days, v => { if (v !== d.days) { d.touched.days = true; d.touched.date = true; } d.days = v; refresh(); }, 'Days'));
+                syncSeg(daysSlot, daysOpts, d.days);
                 wdSlot.hidden = d.days !== 'weekdays';
-                wdSlot.replaceChildren.apply(wdSlot, WEEKDAYS.map(w => h('button', {
-                    class: 'ss-chipbtn' + (d.wd.indexOf(w) >= 0 ? ' on' : ''), 'aria-pressed': d.wd.indexOf(w) >= 0 ? 'true' : 'false',
-                    onclick: () => { d.wd = d.wd.indexOf(w) >= 0 ? d.wd.filter(x => x !== w) : d.wd.concat([w]); d.touched.days = true; refresh(); },
-                }, w)));
+                wdBtns.forEach((b, i) => syncChip(b, d.wd.indexOf(WEEKDAYS[i]) >= 0));
                 dateRow.hidden = d.days !== 'date';
-                dateKindSlot.replaceChildren(segmented([
-                    { value: 'once', label: 'Once' }, { value: 'yearly', label: 'Every year' },
-                ], d.dateKind, v => { if (v !== d.dateKind) d.touched.date = true; d.dateKind = v; refresh(); }, 'Repeat'));
+                syncSeg(dateKindSlot, dateKindOpts, d.dateKind);
                 onceRow.hidden = d.dateKind !== 'once';
                 yearlyRow.hidden = d.dateKind !== 'yearly';
 

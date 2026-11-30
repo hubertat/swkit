@@ -436,6 +436,52 @@ return { openedDays: openedDays, rawDisabled: rawDisabled, rawText: rawText, raw
 	}
 }
 
+// Review 2, finding 5: committing the typed offset when focus leaves the
+// field (its change event) must not replace the control being pressed.
+// Pressing "At sunset" with an invalid offset typed applies on the first
+// press (pointer-down, change and blur on the field, then click), and so
+// does pressing "After" when the field's value changed without an input
+// event.
+func TestSceneStudioScheduleDialogPressAfterTypedOffset(t *testing.T) {
+	var out struct {
+		Clicked, Clicked2    bool
+		Dir, Dir2, Offset2   string
+		OkDisabled, ErrShown bool
+		SameButtons          bool
+	}
+	runScenesScenario(t, `
+await T.open();
+T.button('Add a time').click(); await T.settle();
+await T.pick('Time', 'Sunset');
+const dlg = T.dialog();
+const off = T.one('input[aria-label="Offset"]', dlg);
+T.type(off, '20s'); await T.settle();
+const atBtn = T.button('At sunset', dlg);
+const clicked = T.press(atBtn); await T.settle();
+const st = T.dlgState();
+const dir = T.seg('Offset');
+// The field's value changes without an input event; pressing After commits
+// it on blur and still lands.
+await T.pick('Offset', 'Before');
+off.focus(); off.value = '25m';
+const afterBtn = T.button('After', T.one('[aria-label="Offset"]', dlg));
+const clicked2 = T.press(afterBtn); await T.settle();
+return { clicked: clicked, dir: dir, okDisabled: st.okDisabled, errShown: st.errors.length > 0,
+  clicked2: clicked2, dir2: T.seg('Offset'), offset2: T.dlgState().offset,
+  sameButtons: dlg.contains(atBtn) && dlg.contains(afterBtn) };
+`, &out)
+	if !out.Clicked || out.Dir != "At sunset" || out.OkDisabled || out.ErrShown {
+		t.Errorf("press At sunset with 20s typed: clicked %v, direction %q, Save disabled %v, error shown %v; want the press applied, Save enabled, no error",
+			out.Clicked, out.Dir, out.OkDisabled, out.ErrShown)
+	}
+	if !out.Clicked2 || out.Dir2 != "After" || out.Offset2 != "25m" {
+		t.Errorf("press After with 25m set without input: clicked %v, direction %q, offset %q; want After, 25m", out.Clicked2, out.Dir2, out.Offset2)
+	}
+	if !out.SameButtons {
+		t.Error("refresh replaced the direction buttons, want them updated in place")
+	}
+}
+
 // Review finding 3: a browser clock ahead of the controller's must not make
 // the Scene Studio refetch a forecast in a loop. Expiry is judged from the
 // controller's "now" in the answer plus elapsed (monotonic) time, and no
