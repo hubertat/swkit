@@ -1,9 +1,9 @@
 # CHG-001 — Auto off for switchable devices
-Status: Draft
-Revision: r11
+Status: Ready for approval
+Revision: r12
 Approved: None
 Related: None
-Blocked on: independent review of r11
+Blocked on: None
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -217,7 +217,21 @@ different `timerGen` and writes nothing (R1-F1, R4-F2).
 under the controller mutex once it has the slot. On a closed controller it
 returns without any driver call, read or write; otherwise it is counted in
 flight for `Close` until it releases the slot, so its reads are inside the
-bounded drain as well (R10-F3). Two decisions that devices make today from their own
+bounded drain as well (R10-F3). The provider reads a device again after a
+command to report its new state (`ToggleDevice` and the set, brightness and
+timed paths). For a member device that read goes through the controller
+too: refused without a driver call when the controller is closed (the
+provider then returns a failed result), counted in flight otherwise
+(R11-F1).
+
+**Relative brightness on an analog-only light (R11-F2).**
+`adjust_brightness` in the provider and the `brightness_up`/`brightness_down`
+verbs of buttons and scenes (`actions.go`) read the level, compute the
+target and write it as separate steps today. For a member device the three
+happen under the slot, starting from the effective level (the off level
+inside the trust window of an accepted off). So a dim-down that loses the
+slot to an expiry starts from off and stays off instead of switching the
+light back on. Two decisions that devices make today from their own
 reading are made from the entry's effective state (below) under the slot for
 member devices (R6-F3): the direction of `Toggle`, and whether an
 analog-only "on" is a no-op because the light is already on. (Today's
@@ -355,7 +369,12 @@ an expiry write across the registration.
 enabled controller, every
 `timedController` operation runs inside the entry's slot and its bookkeeping
 is keyed by the entry; for other devices it is keyed by the device object and
-behaves as today. `tc.mu` only guards the map.
+behaves as today. `tc.mu` only guards the map. Today `tc.mu` is also what
+orders two timed requests for one device, from prior-state capture through
+the write to revert registration. That ordering is kept for devices without
+an entry, and for every device when the controller is not enabled, by a
+per-device mutex held over the same span (R11-F3); it is not held across
+other devices' driver calls.
 
 - `SetValueFor(dev, state, d)`: take the slot; determine the revert target
   (the pending revert's target if it replaces one, else the effective power
@@ -564,7 +583,9 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   reading still shows a positive level. On a light with a separate power
   output, an accepted brightness or colour change restarts a running period
   and does nothing when no deadline is running; a brightness write blocked in
-  a different driver from the power output does not delay that output's expiry. Analog-only: any accepted
+  a different driver from the power output does not delay that output's expiry. Analog-only: a dim-down by 10 from 60% that gets the slot
+  after the expiry leaves the light off with no deadline, and one that gets
+  it first writes 50% and restarts the period; any accepted
   positive level sets a full period, the minimum clears it; with a wall
   switch-off and an off reading overlapping a positive level write, the
   reading is discarded and the deadline from the write stands. A light on
@@ -628,7 +649,9 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   through one member of a shared output followed by an on through another and
   an expiry leaves no revert that switches the load back on; `SetValueFor` on
   a device whose driver call blocks does not block `SetValueFor` on another
-  output. — table-driven fake clock tests.
+  output. On a device without an entry, and on any device with the
+  controller not enabled, a timed off that overlaps a timed on still in its
+  driver write waits for it and inherits its revert target, as today. — table-driven fake clock tests.
 - AC9: Teardown. Old and new instance share fake outputs. With writes in
   progress on two outputs of the old instance (an expiry off and an ordinary
   on) and further commands queued behind each: `Close` returns within the
@@ -645,7 +668,8 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   a later button that fails to resolve, `Setup` returns the error, the
   emitter was never subscribed and no on or off was written. A `Toggle` and
   a `set_for` waiting for the slot while `Close` runs make no driver call,
-  read or write, when they get it. GPIO fence,
+  read or write, when they get it; the same toggle issued through the
+  provider returns a failed result and makes no driver call either. GPIO fence,
   tested on the GPIO driver with its memory access stubbed: with a pin read
   and a pin write each held just before the access while the bound expires
   and `Close` runs, neither touches the mapping after unmap; both return an

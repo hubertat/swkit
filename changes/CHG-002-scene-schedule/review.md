@@ -589,4 +589,42 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r11; none rejected or deferred.
 
+## Round 11
+
+Date: 2026-11-30\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r11 @ 98e34a8
+
+### Round 10 follow-up
+
+- **R10-F1 — Partially resolved.** Stopping before the ticker wait rejects workers that have yet to enter admission and prevents those workers from changing the handover clock state. The gap between successful admission and scene publication remains (R11-F1). `plan.md:207–221,296–314,628–631`, `cmd/app/main.go:125–134,370–410`, `scene.go:300–320`.
+- **R10-F2 — Resolved.** Exclusive creation with a suffix preserves the intact backup when a same-second retry backs up a damaged file. AC3 covers that retry, and rollout records the older binary's overwrite behavior. `plan.md:451–456,481–484,574–585`, `config_provider.go:210–214,282–286,303–321`.
+- **R10-F3 — Resolved.** Corrections greater than 25 hours return `"waiting: clock went back"` until sampled. The same value is listed for the diagnostics projection and checked in AC12. `plan.md:365–374,402–421,695–699`, `app/state.go:9–17`, `server/web_server.go:175–204`.
+- **R10-F4 — Resolved.** Expiry applies to the forecast only. The runtime resolves the one-time date directly and uses the common scan and selection rules. AC7(q) checks a late one-time attempt that can reach the existing scene activation path. `plan.md:125–132,185–197,245–251,632–633`, `scene.go:265–272,300–320`.
+
+### Findings and dispositions
+
+#### R11-F1 — Major — Stop can return before an admitted occurrence selects its state
+
+The lifecycle promises that nothing selects during the ticker wait, while the worker takes the scheduler mutex in `admit` inside `sc.mu` (`plan.md:207–219,296–321`). The existing activation calls `pick` first, then assigns `sc.current`, replaces the timers and takes a ticket under the scene mutex. `StopScheduler` takes only the scheduler mutex. If `admit` releases that mutex before returning to the scene commit, stop can return in between. The scene can still publish the new state, replace timers and issue device calls while reload waits for the ticker and before `Scene.Close`. AC7(p) covers an occurrence that reaches admission after stop, so it can pass with this gap intact. `scene.go:295–320,324–348,417–422`, `cmd/app/main.go:125–134`, `swkit.go:523–533`, `plan.md:628–631`.
+
+Order stop and the scene's selection commit under the scheduler mutex, with the existing scene-before-scheduler lock order and release before FIFO waits and driver calls. Verify the overlap by pausing an eligible worker between its decision and state publication, then racing stop against the commit.
+
+**Disposition:** Fixed in r12. An admitted occurrence keeps the scheduler mutex until the scene has committed its selection, so `StopScheduler` returns before the admission or after the commit (AC7 r).
+
+#### R11-F2 — Minor — An implausible first sample has two conflicting statuses
+
+The scheduler becomes running when its first observation sets the baseline, but an implausible observation enters waiting without setting a fresh baseline. In that case `Next` gives the not-started phase precedence and returns `"not running"` until the first plausible sample. Q11 and AC11 require `"waiting for clock"` during that interval. Reload exposes the new generation to the provider before starting its services, so the phase distinction also applies to a reload that inherits the waiting state. `plan.md:64,207–221,254–283,360–374,673–676`, `cmd/app/main.go:143–152`, `state_provider.go:176–194`, `server/web_server.go:175–204`.
+
+Enter the running phase after the first observation records either a baseline or the waiting state. Check that a read before start says `"not running"` and that a read after an implausible first sample says `"waiting for clock"`, including after a reload that inherits waiting.
+
+**Disposition:** Fixed in r12. The running phase starts once the first observation has recorded a baseline or the waiting state (AC12).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): both findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
+
 ## Decisions

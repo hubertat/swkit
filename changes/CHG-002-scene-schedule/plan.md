@@ -1,9 +1,9 @@
 # CHG-002 — Fire a scene state at a scheduled time
-Status: Draft
-Revision: r11
+Status: Ready for approval
+Revision: r12
 Approved: None
 Related: None
-Blocked on: independent review of r11
+Blocked on: None
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -207,7 +207,9 @@ provider edits.
 **Lifecycle (R10-F1).** A scheduler is in one of three phases, kept under
 its mutex: not started, running, stopped. `SwKit.StartScheduler(ctx)` is
 launched by `startServices` in `cmd/app/main.go` next to the sync ticker; it
-becomes running when its first `observeClock` has set the baseline.
+becomes running when its first `observeClock` has recorded either the
+baseline or the waiting-for-clock state (R11-F2), so an implausible clock at
+start, or a reload that inherits waiting, reads `"waiting for clock"`.
 `SwKit.StopScheduler()` sets stopped synchronously and returns the clock
 state for the handover (`mark`, waiting). `performReload` and the shutdown
 paths call it as their first step, before cancelling services and waiting
@@ -296,7 +298,13 @@ not joined on reload or shutdown.
 Whether an occurrence is still to be carried out is decided **once, at
 selection**, inside the scene's selection critical section (`sc.mu`), by
 the scheduler's `admit(occurrence)`: it locks the scheduler mutex (a leaf
-below `sc.mu`), takes its own clock sample there (the time the scene sampled
+below `sc.mu`) and, when it admits, keeps it locked until the scene has
+committed the selection (current state, `changedAt`, generation, timers and
+ticket), still inside `sc.mu`; the scene then releases it, before any FIFO
+wait or driver call (R11-F1). `StopScheduler` takes the same mutex, so it
+returns either before the admission, and the occurrence is then dropped, or
+after the commit, and that activation then runs on like a manual one in
+progress at a reload, until `Scene.Close` cancels it. `admit` takes its own clock sample there (the time the scene sampled
 for `changedAt` is not used), runs `observeClock` on it, and admits the
 occurrence only if the scheduler is running (checked first, before the
 sample), the scheduler is not waiting for the clock, the
@@ -631,6 +639,9 @@ tests run with `-race`.
   returned by `StopScheduler` is not changed by that worker afterwards;
   (q) a one-time entry due at 08:00 with samples at 07:50 and 08:02 is
   attempted;
+  (r) a worker paused between its admission and the state commit while
+  `StopScheduler` is called: stop returns only after the commit, never in
+  between;
   (o) the old scheduler has its mark at 08:02 and is waiting after an
   implausible sample; the clock recovers to 07:59 and a reload starts a new
   scheduler: a rule due at 08:00 is attempted and one due at 07:58 is not;
@@ -698,7 +709,8 @@ tests run with `-race`.
   `"waiting: clock went back"`, and a read after the loop's sample reports
   08:00 with an empty status. A read of a generation before its scheduler
   has started, and after `StopScheduler`, reports no next attempt and
-  `"not running"`.
+  `"not running"`; after an implausible first sample, also in a generation
+  that inherited waiting on reload, it reports `"waiting for clock"`.
   In the daemon TUI during a short rewind the scene shows the runtime
   next attempt (after the mark) with the clock status, not a forecast label.
   `/api/devices` and `/api/state` include the three fields for a

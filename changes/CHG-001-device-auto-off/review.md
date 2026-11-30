@@ -805,4 +805,50 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r11; none rejected or deferred.
 
+## Round 11
+
+Date: 2026-11-30
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r11 @ 98e34a8
+
+### Round 10 follow-up
+
+- **R10-F1 — Resolved.** Moving the ticker launch after `StartHomeKit` puts the first forced sync after synchronous accessory initialization, including the server creation error path. [plan.md:327](plan.md#L327), [cmd/app/main.go:86](../../cmd/app/main.go#L86), [swkit.go:505](../../swkit.go#L505), [swkit.go:626](../../swkit.go#L626), [swkit.go:639](../../swkit.go#L639).
+- **R10-F2 — Resolved.** The inactive setup path keeps timed requests on the legacy path. AC14 checks that the standalone TUI's timed on lasts 60 seconds and reverts with a five-second auto-off period configured. [plan.md:145](plan.md#L145), [plan.md:691](plan.md#L691), [cmd/tui/main.go:65](../../cmd/tui/main.go#L65), [ui/tui/tui.go:874](../../ui/tui/tui.go#L874), [state_provider.go:826](../../state_provider.go#L826).
+- **R10-F3 — Partially resolved.** The closed check now covers the toggle decision and timed prior-state capture before they reach a driver, and counts admitted reads through slot release. The provider's separate toggle readback still escapes that check (R11-F1). [plan.md:214](plan.md#L214), [plan.md:646](plan.md#L646), [light.go:145](../../light.go#L145), [timed_control.go:52](../../timed_control.go#L52), [state_provider.go:661](../../state_provider.go#L661).
+- **R10-F4 — Resolved.** AC10 tests the controller's ten-second drain with a fake whose driver close returns independently. The real Wago driver close still waits for the mutex shared with output reads and writes. [plan.md:653](plan.md#L653), [swkit.go:531](../../swkit.go#L531), [drivers/wago_driver.go:610](../../drivers/wago_driver.go#L610), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+
+### Findings and dispositions
+
+#### R11-F1 — Major — A refused toggle can still start a driver read after shutdown
+
+The closed check in Commands and AC9 covers the device's `Toggle`. `SwKitProvider.ToggleDevice` keeps the resolved device across reload and unconditionally reads it again to construct `NewState` after `device.Toggle()` returns. A call queued at the slot can therefore resume after `Close`, correctly skip the toggle, then read the old driver outside the drain. On Grenton a stale output read can start an HTTP refresh even after driver close. A device-level AC9 test would miss the provider path. [plan.md:214](plan.md#L214), [plan.md:392](plan.md#L392), [plan.md:646](plan.md#L646), [state_provider.go:625](../../state_provider.go#L625), [state_provider.go:661](../../state_provider.go#L661), [state_provider.go:889](../../state_provider.go#L889), [drivers/grentonio_driver.go:42](../../drivers/grentonio_driver.go#L42), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349).
+
+**Suggested fix.** Give the provider an admission result for managed toggles so it can return a refused result without a driver read. Keep any managed command readback within the admitted operation or give it its own admission check. Exercise the queued toggle through the provider in AC9.
+
+Disposition: Fixed in r12. The provider's readback after a command on a member device goes through the controller and is refused without a driver call once it is closed (AC9).
+
+#### R11-F2 — Major — Dimming down can switch an analog-only light back on after expiry
+
+Command mapping puts the absolute level write in the power slot. The provider's `adjust_brightness` and the shared button and scene dispatcher still calculate the absolute target from a read before that write. A request to dim a light from 60% by 10 points can read 60%, lose the slot to expiry, then write 50% and arm a new period. If the adjustment wins the slot first it should renew the deadline. If expiry wins first the adjustment should start from the off level and clamp to zero. The split operation can instead produce an off followed by a new on, even with immediate driver readback. [plan.md:272](plan.md#L272), [plan.md:282](plan.md#L282), [plan.md:564](plan.md#L564), [state_provider.go:731](../../state_provider.go#L731), [state_provider.go:748](../../state_provider.go#L748), [actions.go:26](../../actions.go#L26), [dimmable_light.go:207](../../dimmable_light.go#L207).
+
+**Suggested fix.** Order the relative level read, target calculation, and level write together under the managed analog-only output slot for both control paths. Respect the trusted off level when an accepted off has yet to appear in readback. Add an AC4 case where expiry wins against a dim-down request.
+
+Disposition: Fixed in r12. Relative brightness on an analog-only member reads, computes and writes under the slot, from the effective level (AC4).
+
+#### R11-F3 — Major — Unmanaged timed requests lose their existing ordering unless the plan preserves it separately
+
+The inactive and unmanaged paths promise current timed behavior. Today `tc.mu` serializes prior-state capture, the initial output write and revert registration. The rework makes `tc.mu` map-only and defines command ordering only for managed entries. On an unmanaged light, a first timed on can write on and pause before registration. A second timed off then sees no pending entry and captures the first request's temporary on state as its revert target. Today the second request waits and inherits the original off target. AC14's single standalone request cannot distinguish the two behaviors. [plan.md:145](plan.md#L145), [plan.md:354](plan.md#L354), [plan.md:517](plan.md#L517), [plan.md:691](plan.md#L691), [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:64](../../timed_control.go#L64), [timed_control_test.go:54](../../timed_control_test.go#L54).
+
+**Suggested fix.** Require unmanaged requests for the same device to retain the ordering from prior-state capture through revert registration while keeping the shared map mutex out of driver calls. Verify with two overlapping unmanaged requests, including the disabled-controller path.
+
+Disposition: Fixed in r12. Devices outside the managed path keep today's per-device ordering of timed requests through a per-device mutex (AC8).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): all three findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
+
 ## Decisions
