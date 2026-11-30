@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -441,6 +443,61 @@ func TestSchedulerAC7d_YearJumpScansOnlyGraceWindow(t *testing.T) {
 	h.expect(1, lnSkipSpan)
 }
 
+// AC7(d), the strict bound of plan step 3: the scan after a year's jump
+// resolves only anchor dates that can produce an instant in the 5-minute
+// grace window, at most three per rule, for clock rules and for sun rules
+// with offsets either way (traced around the scan alone).
+func TestSchedulerAC7d_ScanResolvesOnlyAnchorsOfTheWindow(t *testing.T) {
+	waw := mustZone(t, "Europe/Warsaw")
+	site := &app.Location{Latitude: ptr(52.2297), Longitude: ptr(21.0122)}
+	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+	for _, tc := range []struct {
+		now   time.Time
+		want  map[int][]civilDate // per rule: the anchors that can reach the window
+		entry []app.ScheduleEntry
+	}{
+		{time.Date(2027, 11, 30, 10, 3, 0, 0, waw), map[int][]civilDate{
+			0: {{2027, 11, 30}}, // 08:00
+			1: {{2027, 11, 30}}, // 10:00
+			2: {{2027, 11, 29}}, // sunrise+12h: only the 29th's day shifted by 12 h covers 10:00 on the 30th
+			3: {{2027, 11, 30}}, // sunset-12h: only the 30th's day shifted back 12 h covers it
+		}, []app.ScheduleEntry{{At: "08:00"}, {At: "10:00"}, {At: "sunrise+12h"}, {At: "sunset-12h"}}},
+		{time.Date(2027, 12, 1, 0, 2, 0, 0, waw), map[int][]civilDate{
+			0: {{2027, 11, 30}, {2027, 12, 1}}, // the window straddles midnight
+		}, []app.ScheduleEntry{{At: "23:58"}}},
+	} {
+		var rules []sceneScheduleRule
+		for i, e := range tc.entry {
+			rules = append(rules, srule(t, sc, 1, i, e))
+		}
+		h := newSchedHarness(t, time.Date(2026, 11, 30, 10, 0, 0, 0, waw), harnessOpt{loc: waw, site: site}, rules...)
+		h.begin()
+		resolved := map[int][]civilDate{}
+		cur := -1
+		h.s.mu.Lock()
+		h.s.res.trace = func(d civilDate) { resolved[cur] = append(resolved[cur], d) }
+		h.s.observeClockLocked(tc.now)
+		graceStart := tc.now.Add(-scheduleGrace)
+		for i, r := range h.s.rules {
+			cur = i
+			h.s.res.occurrencesInClosed(r.rule, graceStart, tc.now) // exactly the scan's call after a jump
+		}
+		h.s.res.trace = nil
+		h.s.mu.Unlock()
+		for i := range tc.entry {
+			got := resolved[i]
+			if len(got) > 3 {
+				t.Errorf("%v %s: resolved %d anchors %v, want at most three", tc.now, tc.entry[i].At, len(got), got)
+			}
+			for _, d := range got {
+				if !slices.Contains(tc.want[i], d) {
+					t.Errorf("%v %s: resolved anchor %s, which cannot reach the window (want within %v)", tc.now, tc.entry[i].At, d, tc.want[i])
+				}
+			}
+		}
+	}
+}
+
 // rewindScenario runs AC7(e) from mark Dec 1 00:10 on h: the clock goes back
 // 20 h; nothing fires until it passes the mark; 00:12 fires afterwards.
 func rewindScenario(t *testing.T, h *schedHarness, handedBefore int) {
@@ -786,6 +843,37 @@ func TestSchedulerAC7j_AbsentEventLoggedOncePerDate(t *testing.T) {
 		h.expect(1, lnRewind25)
 		h.expect(1, lnAbsent, "date=2026-06-21")
 		h.expect(1, lnAbsent, "date=2026-06-22")
+	})
+	// Review finding 6: Tromsø sunset on 21 June and the eight following
+	// dates, then the clock back to 21 June: no second line for it.
+	t.Run("nine dates then back to the first", func(t *testing.T) {
+		osl := mustZone(t, "Europe/Oslo")
+		tromso := &app.Location{Latitude: ptr(69.6496), Longitude: ptr(18.956)}
+		sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+		h := newSchedHarness(t, time.Date(2026, 6, 21, 10, 0, 0, 0, osl), harnessOpt{loc: osl, site: tromso}, srule(t, sc, 1, 0, at("sunset")))
+		h.begin()
+		for d := 21; d <= 29; d++ {
+			h.clk.set(time.Date(2026, 6, d, 12, 0, 0, 0, osl))
+			h.tick()
+		}
+		h.expect(9, lnAbsent)
+		h.clk.set(time.Date(2026, 6, 21, 12, 0, 0, 0, osl)) // back 8 days: a reset
+		h.tick()
+		h.clk.set(time.Date(2026, 6, 21, 12, 0, 15, 0, osl))
+		h.tick()
+		h.expect(1, lnAbsent, "date=2026-06-21")
+		h.expect(9, lnAbsent)
+	})
+	// The remembered dates are bounded (more than a year), oldest dropped.
+	t.Run("memory bound", func(t *testing.T) {
+		var ds []civilDate
+		start := civilDate{2026, time.January, 1}
+		for i := 0; i < scheduleAbsentLogged+5; i++ {
+			ds = appendBounded(ds, start.addDays(i), scheduleAbsentLogged)
+		}
+		if len(ds) != scheduleAbsentLogged || ds[0] != start.addDays(5) || scheduleAbsentLogged < 366 {
+			t.Errorf("%d dates from %v (cap %d)", len(ds), ds[0], scheduleAbsentLogged)
+		}
 	})
 	t.Run("date first seen during a short rewind is logged", func(t *testing.T) {
 		osl := mustZone(t, "Europe/Oslo")
@@ -1565,17 +1653,43 @@ func TestSchedulerAC12_ReadOverlappingScan(t *testing.T) {
 	h.begin()
 	h.pauseTakes(pauseAll)
 	h.clk.set(ts("08:01:59")) // the read starts before the loop's 08:02 sample
-	h.s.mu.Lock()             // the loop holds the mutex for its scan
+	// Review item 14: the read's clock sample must be taken with the
+	// scheduler mutex held by the read itself: not while the loop holds it
+	// (sampled between the hook and Lock) and not unlocked.
+	var loopHolds, inScan atomic.Bool
+	var readSamples, badSamples atomic.Int32
+	h.s.now = func() time.Time {
+		if !inScan.Load() {
+			readSamples.Add(1)
+			held := !h.s.mu.TryLock()
+			if !held {
+				h.s.mu.Unlock()
+			}
+			if loopHolds.Load() || !held {
+				badSamples.Add(1)
+			}
+		}
+		return h.clk.now()
+	}
+	h.s.mu.Lock() // the loop holds the mutex for its scan
+	loopHolds.Store(true)
 	atLock := make(chan struct{})
 	h.s.hookNextLock = func() { close(atLock) }
 	got := make(chan sceneNextAttempt)
 	go func() { got <- h.s.Next(sc) }()
 	<-atLock // the read has started and is about to wait for the mutex
+	time.Sleep(20 * time.Millisecond)
 	before := h.clk.samples()
 	h.clk.set(ts("08:02"))
+	inScan.Store(true)
 	h.s.tickLocked(h.s.now().Round(0)) // queues 08:00 and advances the mark
+	inScan.Store(false)
+	loopHolds.Store(false)
 	h.s.unlockAndWrite()
 	n := <-got
+	if readSamples.Load() != 1 || badSamples.Load() != 0 {
+		t.Errorf("read samples %d, %d of them without the read holding the mutex", readSamples.Load(), badSamples.Load())
+	}
 	if !n.At.Equal(ts("08:00")) || n.Status != "" {
 		t.Errorf("Next = %+v, want 08:00 and no rewind (the read sampled before locking?)", n)
 	}
@@ -2172,5 +2286,75 @@ func TestSchedulerPlausibleFromIsAbsolute(t *testing.T) {
 		if st := h.s.Status(); st != want {
 			t.Errorf("%s: status %q, want %q", c.local, st, want)
 		}
+	}
+}
+
+// Review finding 5: with only the context cancelled (no Stop), a worker
+// that notices the cancellation stops the scheduler and owns the drop line
+// of its item; Done must not close before that line is written, even when
+// the loop exits first. So cancel plus waiting for Done is the same audit
+// barrier as Stop.
+func TestSchedulerDoneAfterCancellationDropsWritten(t *testing.T) {
+	sc := newSchedScene(t, "P", []Controllable{newRecordingDevice("A")})
+	logs := &logCapture{}
+	clk := &schedClock{}
+	clk.set(ts("07:59"))
+	s := newSceneScheduler([]sceneScheduleRule{
+		srule(t, sc, 1, 0, at("08:00")),
+		srule(t, sc, 2, 0, at("08:00")),
+	}, time.UTC, nil, logs.logger(), nil)
+	s.now = clk.now
+	// The context callback is gated: it never calls Stop, so only the
+	// worker's own check notices the cancellation.
+	s.afterCtx = func(context.Context, func()) func() bool { return func() bool { return true } }
+	timers := make(chan func(), 16)
+	s.afterFunc = func(d time.Duration, f func()) func() {
+		timers <- f
+		return func() {}
+	}
+	taken := make(chan struct{})
+	releaseTaken := make(chan struct{})
+	s.hookTaken = func(*scheduleItem) {
+		close(taken)
+		<-releaseTaken
+	}
+	decided := make(chan string, 1)
+	releaseLog := make(chan struct{})
+	s.hookBeforeLog = func(_ *scheduleItem, kind string) {
+		decided <- kind
+		<-releaseLog
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Start(ctx)
+	t.Cleanup(func() { s.Stop() })
+	f := <-timers
+	clk.set(ts("08:00"))
+	f()
+	<-taken
+	cancel()
+	close(releaseTaken)
+	if kind := <-decided; kind != outcomeDropped {
+		t.Fatalf("decided %q, want %q", kind, outcomeDropped)
+	}
+	// The worker is paused before its line; the loop can exit now.
+	select {
+	case <-s.Done():
+		t.Errorf("Done closed before the stop drops were written:\n%s", logs)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(releaseLog)
+	select {
+	case <-s.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done did not close after the drops were written")
+	}
+	if n := logs.count(lnDropped, reason(dropStillInHand)); n != 1 {
+		t.Errorf("%d in-hand drop lines when Done closed, want 1:\n%s", n, logs)
+	}
+	if n := logs.count(lnDropped, reason(dropStillQueued)); n != 1 {
+		t.Errorf("%d queued drop lines when Done closed, want 1:\n%s", n, logs)
+	}
+	if n := logs.count(`msg="scene scheduler stopped"`); n != 1 {
+		t.Errorf("%d stop lines, want 1", n)
 	}
 }

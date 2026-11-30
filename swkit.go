@@ -146,9 +146,12 @@ func (sw *SwKit) StopScheduler() ScheduleHandover {
 	return ScheduleHandover{state: sw.scheduler.Stop(), ok: true}
 }
 
-// SchedulerDone is closed once the scheduler's loop goroutine has exited
-// (immediately after StopScheduler; the loop does no device I/O). It is
-// closed already when there is no loop.
+// SchedulerDone is closed once the scheduler has stopped (StopScheduler, or
+// cancellation of StartScheduler's context), its loop goroutine has exited,
+// and every log line decided up to the stop (drops of queued or taken
+// occurrences, outcomes decided before a FIFO wait) has been written: cancel
+// plus waiting for it is the same audit barrier as StopScheduler. Nothing in
+// it waits for device I/O. It is closed already when there is no scheduler.
 func (sw *SwKit) SchedulerDone() <-chan struct{} {
 	if sw.scheduler == nil {
 		done := make(chan struct{})

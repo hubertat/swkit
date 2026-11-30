@@ -413,11 +413,12 @@ type scheduleOccurrence struct {
 // exactly at the lower edge, such as a grace period that reaches back to a
 // fixed age, uses occurrencesInClosed.
 //
-// Only anchor dates that can produce an instant in the window are examined
-// (an offset reaches at most app.MaxScheduleOffset outside its anchor's civil
-// day, and a sun rule's date is skipped unless its day shifted by the offset
-// meets the window), so a window of a few minutes computes sun crossings for
-// at most one or two dates. The caller bounds the window.
+// Only anchor dates that can produce an instant in the window are resolved:
+// a clock rule's instants lie inside its anchor's civil day and a sun rule's
+// inside that day shifted by its offset, so a date is skipped unless that
+// span meets the window. A window of a few minutes therefore resolves one or
+// two dates per rule (three at most, where a clock falls back across
+// midnight). The caller bounds the window.
 func (r scheduleResolver) occurrencesIn(rule app.ScheduleRule, after, upTo time.Time) []scheduleOccurrence {
 	if !upTo.After(after) {
 		return nil
@@ -439,7 +440,7 @@ func (r scheduleResolver) occurrencesWindow(rule app.ScheduleRule, lo, hi time.T
 	first, last := r.anchorRange(lo, hi)
 	var out []scheduleOccurrence
 	for d := first; !last.before(d); d = d.addDays(1) {
-		if rule.At.IsSun() && d.valid() && !r.mayReach(rule, d, lo, hi) {
+		if d.valid() && !r.mayReach(rule, d, lo, hi) {
 			continue
 		}
 		at, ok, _ := r.occurrence(rule, d)

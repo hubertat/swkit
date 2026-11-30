@@ -73,9 +73,14 @@ const (
 	scheduleRewindReset = 25 * time.Hour
 	// scheduleQueueCap bounds each scene's queue of occurrences.
 	scheduleQueueCap = 16
-	// scheduleAbsentMemory bounds the local dates remembered as already
-	// checked for absent events in one generation (oldest forgotten first).
-	scheduleAbsentMemory = 8
+	// scheduleAbsentLogged bounds the local dates remembered, per
+	// generation, as having had an absent-event line (oldest forgotten
+	// first): more than a year of dates, so a date is logged once however
+	// the clock moves within a year.
+	scheduleAbsentLogged = 400
+	// scheduleAbsentQuiet bounds the recently checked dates that had no
+	// absent event (a cache only: checking such a date again logs nothing).
+	scheduleAbsentQuiet = 8
 )
 
 // schedulePlausibleFrom: a clock reading before it is taken to be unset
@@ -244,9 +249,10 @@ type sceneScheduler struct {
 	hookStopWait   func()
 	hookNextLock   func()
 
-	stopCh   chan struct{} // closed by Stop
-	loopDone chan struct{} // closed when the loop has exited (or never ran)
-	workers  sync.WaitGroup
+	stopCh    chan struct{} // closed by Stop
+	loopDone  chan struct{} // see Done
+	closeDone func()        // closes loopDone once
+	workers   sync.WaitGroup
 
 	mu           sync.Mutex
 	emitDone     *sync.Cond // on mu; broadcast when emitting drops to 0
@@ -260,7 +266,8 @@ type sceneScheduler struct {
 	epochReason  string // drop reason for an item of an older epoch
 	rewindLogged bool   // the current short rewind has been logged
 	queues       map[*Scene]*sceneQueue
-	absentDates  []civilDate // local dates checked for absent events, oldest first
+	absentLogged []civilDate // local dates that had an absent-event line, oldest first
+	absentQuiet  []civilDate // recently checked dates with no absent event, oldest first
 	handed       int         // occurrences handed to queues so far (diagnostics, tests)
 	out          []scheduleLogLine
 	emitting     int // batches of lines or decided outcomes not yet written
@@ -291,6 +298,7 @@ func newSceneScheduler(rules []sceneScheduleRule, loc *time.Location, site *app.
 		queues:   make(map[*Scene]*sceneQueue),
 	}
 	s.emitDone = sync.NewCond(&s.mu)
+	s.closeDone = sync.OnceFunc(func() { close(s.loopDone) })
 	if inherited != nil {
 		s.mark, s.waiting = inherited.Mark, inherited.Waiting
 	}
@@ -434,10 +442,38 @@ func (s *sceneScheduler) Stop() scheduleClockState {
 	if s.emitting > 0 && s.hookStopWait != nil {
 		s.hookStopWait()
 	}
-	for s.emitting > 0 {
-		s.emitDone.Wait()
+	s.drainLocked()
+	if !s.loopStarted {
+		s.closeDone()
 	}
 	return st
+}
+
+// drainLocked waits (releasing s.mu while it waits) until every line
+// buffered or in flight has been written: stop drops, decided outcomes and
+// clock lines. Once the scheduler is stopped nothing new is decided, so
+// after a drain in the stopped phase the log is complete.
+func (s *sceneScheduler) drainLocked() {
+	for s.emitting > 0 || len(s.out) > 0 {
+		if len(s.out) > 0 {
+			lines := s.takeLocked()
+			s.mu.Unlock()
+			s.write(lines)
+			s.doneEmitting()
+			s.mu.Lock()
+			continue
+		}
+		s.emitDone.Wait()
+	}
+}
+
+// finishDone closes Done once every line of the stopped scheduler has been
+// written (the loop's exit, or a stop of a scheduler whose loop never ran).
+func (s *sceneScheduler) finishDone() {
+	s.mu.Lock()
+	s.drainLocked()
+	s.mu.Unlock()
+	s.closeDone()
 }
 
 // stopLocked enters the stopped phase (once) and buffers a drop line for
@@ -453,7 +489,10 @@ func (s *sceneScheduler) stopLocked() scheduleClockState {
 		s.stopCtx()
 	}
 	if !s.loopStarted {
-		close(s.loopDone)
+		// No loop to close Done: close it once the stop lines (and any
+		// outcome in flight) are written. Stop does that synchronously;
+		// this covers a stop by a cancellation another goroutine noticed.
+		go s.finishDone()
 	}
 	for _, q := range s.order {
 		if q.inHand != nil && !q.inHand.reported {
@@ -481,13 +520,17 @@ func (s *sceneScheduler) cancelledLocked() bool {
 	return s.phase != schedulePhaseRunning
 }
 
-// Done is closed when the loop goroutine has exited (immediately after Stop
-// when it never ran). The loop does no device I/O, so waiting for it after
-// Stop is immediate. Workers are not joined.
+// Done is closed once the scheduler has stopped (by Stop or by cancelling
+// Start's context), its loop goroutine has exited (or never ran), and every
+// line decided up to the stop has been written: the drops of occurrences
+// still queued or in hand and the outcomes workers decided before their FIFO
+// wait. So cancelling the context and waiting for Done is equivalent to
+// Stop as an audit barrier. None of this waits for device I/O. Workers are
+// not joined.
 func (s *sceneScheduler) Done() <-chan struct{} { return s.loopDone }
 
 func (s *sceneScheduler) loop() {
-	defer close(s.loopDone)
+	defer s.finishDone()
 	wake := make(chan struct{}, 1)
 	for {
 		d, sampled, ok := s.tick()
@@ -671,23 +714,36 @@ func maxTime(a, b time.Time) time.Time {
 
 // logAbsentLocked logs, once per local date in this generation, every rule
 // whose date filter selects that date but which has no occurrence on it (DST
-// gap, no sun event). The dates already checked are remembered (the last
-// scheduleAbsentMemory of them), so a date seen again after a clock change
-// is not logged twice, whatever happened in between.
+// gap, no sun event). The dates on which lines were written are remembered
+// (the last scheduleAbsentLogged, more than a year), so a date seen again
+// after a clock change is not logged twice, whatever happened in between.
+// A date with nothing to log is only cached (the result is the same when it
+// is checked again).
 func (s *sceneScheduler) logAbsentLocked(now time.Time) {
 	today := dateOf(now, s.res.loc)
-	if slices.Contains(s.absentDates, today) {
+	if slices.Contains(s.absentLogged, today) || slices.Contains(s.absentQuiet, today) {
 		return
 	}
-	if len(s.absentDates) >= scheduleAbsentMemory {
-		s.absentDates = slices.Delete(s.absentDates, 0, 1)
-	}
-	s.absentDates = append(s.absentDates, today)
+	logged := false
 	for i, r := range s.rules {
 		if _, ok, reason := s.res.occurrence(r.rule, today); !ok && reason != "" {
 			s.logLocked(log.InfoLevel, "scene schedule has no occurrence today", "scene", s.names[i][0], "state", s.names[i][1], "entry", s.entryLabel(i), "date", today.String(), "reason", reason)
+			logged = true
 		}
 	}
+	if logged {
+		s.absentLogged = appendBounded(s.absentLogged, today, scheduleAbsentLogged)
+	} else {
+		s.absentQuiet = appendBounded(s.absentQuiet, today, scheduleAbsentQuiet)
+	}
+}
+
+// appendBounded appends d, dropping the oldest entries beyond max.
+func appendBounded(ds []civilDate, d civilDate, max int) []civilDate {
+	if len(ds) >= max {
+		ds = slices.Delete(ds, 0, len(ds)-max+1)
+	}
+	return append(ds, d)
 }
 
 // worker serves one scene's queue until the scheduler stops.
