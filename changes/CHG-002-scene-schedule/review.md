@@ -627,6 +627,58 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): both findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
 
+## Round 12
+
+Date: 2026-11-30\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r13 @ 0d8fbd7
+
+### Round 11 follow-up
+
+- **R11-F1 — Resolved.** Holding the scheduler mutex from admission through the scene's `sc.mu` commit orders stop before selection or after publication, timer replacement and ticket allocation. The FIFO and driver calls follow both locks. AC7(r) covers the overlap before the reload's ticker wait. `plan.md:213–222,298–307,657–659`, `scene.go:295–348`, `cmd/app/main.go:125–134`.
+- **R11-F2 — Resolved.** The first observation puts the generation in the running phase after recording either a baseline or the waiting state. AC12 distinguishes a provider read before service start from a read after an implausible first sample, including on reload. `plan.md:207–222,276–282,380–389,725–728`, `cmd/app/main.go:143–152`, `state_provider.go:176–194`, `server/web_server.go:175–204`.
+
+### Findings and dispositions
+
+#### R12-F1 — Major — A blocked scene can leave scheduled attempts and drops unlogged
+
+The D2 reporting table and AC17 require one outcome line for every handed-over occurrence, while the worker calls the scene synchronously and teardown leaves workers unjoined (`plan.md:292–296,324–356,358–373,752–755`). The scene publishes its state before it waits for its FIFO and calls devices. If either wait never returns, the selected occurrence produces no scheduler line under a completion-only rule. A second occurrence queued behind it also cannot reach the stopped check or emit its drop line, even after the scheduler stops. The current scene's debug message lacks the schedule entry and due time. Also, a Wago output write error can be discarded by `Light.SetValue` without a failure log, so some unreturned errors are invisible to both the scheduler and device logs. `scene.go:300–348`, `state_provider.go:613–620`, `cmd/app/main.go:370–412`, `actions.go:12–19`, `light.go:140–143`, `drivers/wago_driver.go:831–843`.
+
+Define the record for a selected attempt before the FIFO wait, and emit the completion result if the call returns. Account for queued drops at stop without waiting for a blocked worker, with one owner for each drop. Make AC17 exercise a blocked scene and stop with work still queued. Clarify that Q19 permits a device error to go unreported when the underlying path discards it.
+
+**Disposition:** Fixed in r14. The selected line is logged at selection, a returned error adds a Warn line, and `StopScheduler` logs what is still queued; the plan states that a device path can discard an error unseen (AC17).
+
+#### R12-F2 — Major — Control clients can receive a state acknowledgement for a closed scene
+
+Q20 makes a closed scene return a pre-selection error (`plan.md:73,333–350,685–694`). The control provider releases its lock before calling a resolved scene, so reload can close that scene between lookup and activation. `ToggleDevice` assumes every `ToggleState` error follows a successful selection and returns the index as authoritative. The existing pre-selection error path in `activate` returns index 0. The same provider's `SetDevice` calls the void `SetValue` and returns the requested value regardless of whether the closed scene accepted it. Both become successful HTTP responses even though the old scene selected nothing. `cmd/app/main.go:125–152`, `swkit.go:523–533`, `scene.go:295–309,417–422,435–447`, `state_provider.go:625–627,639–658,673–696`, `server/control_server.go:310–321,355–367`.
+
+Include the control provider in Q20's wiring. Return a control error without a selected-state acknowledgement when a scene rejects selection because it is closed. Preserve the existing acknowledgement for a selection with a subsequent step error, and exercise both paths through the provider.
+
+**Disposition:** Fixed in r14. The control provider returns an error without acknowledgement for a closed scene (AC9 c).
+
+#### R12-F3 — Minor — A next-attempt read can mistake a newer mark for a clock rewind
+
+`Next(scene, now)` receives a clock sample and compares it with `mark` under the scheduler mutex (`plan.md:380–401,703–728`). If the caller samples at 07:59:59 and the loop queues an 08:00 occurrence and advances `mark` before `Next` acquires the mutex, the read reports a rewind and skips the still-eligible queued occurrence. The provider already takes a snapshot timestamp before reading drivers and devices, so reusing that timestamp would widen the gap. Both HTTP handlers can expose the incorrect next attempt, and diagnostics can display the false rewind status. `state_provider.go:186–212,226–255`, `server/control_server.go:223–231,257–268`, `server/web_server.go:175–204,215–243`.
+
+Take the read-only clock sample under the same mutex as the mark and queue snapshot. Exercise a read that overlaps a normally advancing scan, with the newly queued item still awaiting selection.
+
+**Disposition:** Fixed in r14. `Next` samples the clock under the scheduler mutex (AC12).
+
+#### R12-F4 — Minor — Presto can show an old scheduled change while its first poll after wake is pending
+
+The D1 display hides stale schedule data, but the UI table and AC18 omit Presto's wake state (`plan.md:485–495,756–760`). Polling pauses while the screen is off. Wake calls `resume()` and immediately repaints from the cached snapshot, which `freshness()` now reports as `connecting` / `Updating…` regardless of age. A check for the `stale` state alone therefore shows the old schedule line if a scene detail is open, even if the occurrence fired during sleep. A check using the existing model reproduced the status change with the same old snapshot. `presto/src/app.py:185–200,497–512`, `presto/src/model.py:594–616`, `presto/src/ui.py:345–353,986–1009,1055–1072`.
+
+Hide the schedule line while a resumed panel awaits a fresh snapshot, along with the stale and missing-field cases. Add a resume case to AC18 with a cached occurrence that passed while polling was paused.
+
+**Disposition:** Fixed in r14. The Presto line is hidden whenever the snapshot is not live, including after wake (AC18).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r14; none rejected or deferred. Round 12 reviewed r13 and found no blocking finding. r14 differs from r13 only by the fixes for that round's findings and has not had a review round of its own.
+
 ## Decisions
 
 - **D1 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q13.** "add info regarding scheduled runs on Presto as well". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c. Applied in r13: the Presto scene detail screen shows the next scheduled change (UI table, step 12, AC18).

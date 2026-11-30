@@ -1,9 +1,9 @@
 # CHG-002 — Fire a scene state at a scheduled time
-Status: Draft
-Revision: r13
+Status: Ready for approval
+Revision: r14
 Approved: None
 Related: None
-Blocked on: independent review of r13
+Blocked on: None
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -333,7 +333,13 @@ each judged at their own selection.
 **Closed scenes do nothing (R2-F1, Q20).** `Scene.activate`, for every caller
 (manual, button, nested scene step, scheduled), changes as follows:
 
-- at selection, a closed scene returns an error with no side effects;
+- at selection, a closed scene returns an error (`ErrSceneClosed`) with no
+  side effects;
+- the control provider can reach a scene that a reload closed after it was
+  looked up (R12-F2). `ToggleDevice` and `SetDevice` use the error-returning
+  scene calls and, on `ErrSceneClosed`, return a control error with no state
+  or `scene_index` acknowledgement. A selection followed by a step error is
+  acknowledged as today;
 - after the ticket wait and before each immediate step, a closed scene stops:
   no further step of that activation starts; the ticket is still released so
   the queue keeps moving;
@@ -355,29 +361,37 @@ for the sync ticker and for driver `Close`, either of which can wait on a
 blocked driver call (CLAUDE.md accepted issue 2). This change does not alter
 that.
 
-**Reporting (R1-F11, Q19; D2).** Each occurrence handed over ends in exactly
-one log line carrying scene, state, the entry (`At` and its day or date
-filter) and the due time:
+**Reporting (R1-F11, Q19; D2; R12-F1).** Every occurrence handed over is
+logged, with scene, state, the entry (`At` and its day or date filter) and
+the due time:
 
-| Outcome | Level |
-| --- | --- |
-| activated, no error returned | Info |
-| activated, with the error the scene path returned | Warn |
-| skipped: scene not at state 0 (`OnlyFromOff`) | Info |
-| dropped (too late, clock, clock went back, stopped, queue overflow) | Warn |
+| Event | Level | Logged by |
+| --- | --- | --- |
+| selected: the scene has switched to the state | Info | the worker, at selection, before it waits for the FIFO or any device |
+| the scene path then returned an error | Warn, a second line | the worker, if the call returns |
+| skipped: scene not at state 0 (`OnlyFromOff`) | Info | the worker |
+| dropped at admission (too late, clock, clock went back, stopped) | Warn | the worker |
+| dropped from a queue (overflow; still queued at stop) | Warn | the scheduler: `StopScheduler` empties every queue and logs each item, without waiting for a worker |
 
-"No error returned" is as much as the scheduler can know: several device
-types log a failed driver write themselves and return nothing (Q19), so a
-failed device write may appear only in that device's own log line. The
-selected state stays selected even if a device write failed; there are no
-retries.
+So an attempt is on record even when the activation then blocks in a device
+call and never returns, and work queued behind it is logged at stop. Each
+drop has one owner: an item still in a queue belongs to the scheduler, one
+already taken by a worker to that worker.
+
+What the log cannot show: several device paths discard a failed driver write
+without returning or logging it (for example `Light.SetValue` on a Wago
+write error). Such a failure appears nowhere; changing that is outside this
+change (Q19). The selected state stays selected even if a device write
+failed; there are no retries.
 
 **Guarantee about independence (R1-F6, Q18).** The loop never waits for a
 device, and a scene blocked in device I/O delays only its own queue. Scenes
 that share a device, a driver lock or call one another interact exactly as
 manual activations do today.
 
-**`Next` (R2-F6, R4-F2, R5-F1).** `Next(scene, now)` is evaluated when the
+**`Next` (R2-F6, R4-F2, R5-F1).** `Next(scene)` takes its clock sample itself, from the injected clock, after
+locking the scheduler's mutex, so the sample can never be older than the
+`mark` it is compared with (R12-F3). It is evaluated when the
 state provider asks, under the scheduler's own mutex, in this order:
 
 0. the scheduler is not running (not started yet, or stopped) → no next
@@ -491,7 +505,7 @@ Fields:
 | TUI (`config_editor_scene.go`, `tui.go`) | Read-only schedule lines per state, next attempt, and the schedule status line (Q12, Q16); saves keep the fields. |
 | Diagnostics UI (`app.js`) | Next scheduled change on scene rows; status banner when waiting for the clock. |
 | Control UI (`control.js`) | Next scheduled change on the scene tile/row (Q13). |
-| Presto (`presto/src`) | Scene detail screen: one line with the next scheduled change, "Evening 16:12" (state name and the `HH:MM` printed from `schedule_next_local`, with the weekday when `schedule_next_in_ms` is more than 18 h), read-only. Nothing is shown when the fields are absent (no schedule, or an older controller) or while polls are stale. `model.py` passes the three fields through; the mock server and model test are updated (Q13, D1). It is a separate deployment (`presto/deploy.sh`). |
+| Presto (`presto/src`) | Scene detail screen: one line with the next scheduled change, "Evening 16:12" (state name and the `HH:MM` printed from `schedule_next_local`, with the weekday when `schedule_next_in_ms` is more than 18 h), read-only. Nothing is shown when the fields are absent (no schedule, or an older controller), or whenever the snapshot is not live: stale polls, and the time between waking the panel and its first fresh poll, when the model reports `connecting` over a cached snapshot (R12-F4). `model.py` passes the three fields through; the mock server and model test are updated (Q13, D1). It is a separate deployment (`presto/deploy.sh`). |
 | Agent tools | Both serializers (`agent/tools_info.go`, `agent/tools_device.go`) include the next attempt for scenes. |
 
 ### Rollout and rollback (R1-F12)
@@ -689,7 +703,10 @@ tests run with `-race`.
   the queued occurrence does nothing. (b) A scheduled parent whose nested
   child scene is waiting for its ticket when `Close` runs: after release the
   child starts no step and its ticket queue still advances. (c) A manual
-  activation of a closed scene does nothing. (d) The queue never exceeds its
+  activation of a closed scene does nothing; through the control provider, a
+  toggle and a set on a scene closed after lookup return an error without a
+  state acknowledgement, and a selection followed by a step error is still
+  acknowledged. (d) The queue never exceeds its
   cap. The test does not claim anything about ticker or driver teardown. —
   scheduler/scene tests with a blocking fake.
 - AC10: Two scheduled scenes on separate fake outputs: one blocked does not
@@ -718,7 +735,10 @@ tests run with `-race`.
   a transition to an implausible clock, with the worker still blocked, it is
   no longer reported. With the waiting state recorded by a worker and the
   clock back at a plausible 08:04 before the loop has sampled it, a read
-  reports "waiting for the clock" and no next attempt. With the mark at
+  reports "waiting for the clock" and no next attempt. A read that overlaps
+  a normal scan (the loop queues an 08:00 occurrence and advances the mark
+  while the read is waiting for the mutex) reports that occurrence and no
+  rewind. With the mark at
   30 Nov 08:02 and a one-time rule due on 28 Nov at 08:00, a read at 28 Nov
   07:59 before the loop has sampled reports no next attempt with the status
   `"waiting: clock went back"`, and a read after the loop's sample reports
@@ -749,12 +769,17 @@ tests run with `-race`.
 - AC16: On the user's controller, a `sunset`-relative entry and an `HH:MM`
   entry fire at the expected local times over at least one day, and a restart
   does not replay them. — user, on site; cannot be verified by the agent.
-- AC17: Log. An activated occurrence, one whose scene path returned an
-  error, one skipped by `OnlyFromOff`, and one dropped for each drop reason
-  each produce exactly one line at the level in the reporting table, naming
-  scene, state, entry and due time. — scheduler tests with a captured logger.
+- AC17: Log. An occurrence that is selected, one whose scene path returns
+  an error, one skipped by `OnlyFromOff`, and one dropped for each drop
+  reason produce the lines and levels of the reporting table, naming scene,
+  state, entry and due time. With a scene blocked in a device call, its
+  selected line is already logged; `StopScheduler` then logs the occurrence
+  queued behind it as dropped, once, without waiting. — scheduler tests with
+  a captured logger and a blocking fake.
 - AC18: Presto. The model test passes with and without the three
   `schedule_next_*` fields; in the simulator the scene detail screen shows
   the next scheduled change, with the weekday when it is more than 18 h
-  away, and nothing for a scene without one. — `presto/sim` tests and
+  away, and nothing for a scene without one. After the panel resumes with a
+  cached snapshot whose occurrence passed while polling was paused, the line
+  is hidden until the first fresh poll. — `presto/sim` tests and
   screenshots by the agent, user confirms on the panel.
