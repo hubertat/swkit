@@ -64,27 +64,72 @@ def init():
         d["scene_index"] = 0       # selected state (published at toggle time)
         d["changed_at"] = now()
         d["last_event_time"] = None
-        # The mock's auto-off: AutoOffSeconds is the period; switching on
-        # (or on again) starts it, off clears it.
+        # Accepted device state, as the controller knows it: "on" and
+        # "level". is_on and brightness are what a poll reports, which
+        # follows the accepted state after a delay (report()).
+        d["on"] = d["is_on"]
+        d["level"] = d["brightness"]
+        d["write_seq"] = 0         # bumped by every accepted write
+        d["reported_seq"] = 0      # the write the reported state shows
+        # The mock's auto-off, driven by the accepted state like the real
+        # controller: AutoOffSeconds is the period; an accepted on (or on
+        # again) starts it, an accepted off clears it, a timer expires it.
         d["auto_off_at"] = None
+        d["timer_gen"] = 0
         d["revert"] = None         # pending set_for revert: {"token", "to"}
-        if d.get("auto_off_seconds") and d["is_on"]:
-            d["auto_off_at"] = now() + d["auto_off_seconds"]
+        if d.get("auto_off_seconds") and d["on"]:
+            arm_auto_off(d)
 
 
-def set_on(d, on):
-    """The device reports its new state; any on (also on again) restarts the period.
-    Callers hold LOCK."""
-    d["is_on"] = on
-    d["auto_off_at"] = now() + d["auto_off_seconds"] if on and d.get("auto_off_seconds") else None
+def arm_auto_off(d):
+    """Starts a fresh auto-off period from now. Callers hold LOCK."""
+    d["timer_gen"] += 1
+    gen = d["timer_gen"]
+    d["auto_off_at"] = now() + d["auto_off_seconds"]
+    start_timer(d["auto_off_seconds"], locked(lambda: fire_auto_off(d, gen)))
 
 
-def expire_due(d):
-    """Applies a due auto-off. Like the real controller, the accepted off also
-    removes the device's pending set_for revert, so the revert cannot switch
-    the load back on (auto-off is a hard upper bound). Callers hold LOCK."""
-    if d["is_on"] and d.get("auto_off_at") and now() >= d["auto_off_at"]:
-        d.update(is_on=False, auto_off_at=None, revert=None)
+def clear_auto_off(d):
+    """Clears the auto-off deadline; its timer becomes stale. Callers hold LOCK."""
+    d["timer_gen"] += 1
+    d["auto_off_at"] = None
+
+
+def accept(d, on, level=None):
+    """An accepted write: the device state changes now (the auto-off period
+    starts or is cleared now); a poll reports it after a delay. Any on (also
+    on again) restarts the period. Callers hold LOCK."""
+    d["on"] = on
+    if level is not None:
+        d["level"] = level
+    if d.get("auto_off_seconds"):
+        if on:
+            arm_auto_off(d)
+        else:
+            clear_auto_off(d)
+    d["write_seq"] += 1
+    seq, lvl = d["write_seq"], d["level"]
+    later(lambda: report(d, seq, on, lvl))
+
+
+def report(d, seq, on, level):
+    """The device reports an accepted write. Reports apply in write order: an
+    older one arriving after a newer one is ignored. Callers hold LOCK."""
+    if seq <= d["reported_seq"]:
+        return
+    d.update(reported_seq=seq, is_on=on, brightness=level)
+
+
+def fire_auto_off(d, gen):
+    """An auto-off timer. Only the current period expires (an accepted off or
+    a newer on made it stale). Like the real controller, the accepted off
+    also removes the device's pending set_for revert, so the revert cannot
+    switch the load back on (auto-off is a hard upper bound). Callers hold
+    LOCK."""
+    if gen != d["timer_gen"] or not d["on"]:
+        return
+    d["revert"] = None
+    accept(d, False)
 
 
 def locked(fn):
@@ -101,25 +146,27 @@ def later(fn):
 
 def set_for(d, value, seconds):
     """Sets d to value now and reverts after seconds. A replacement keeps the
-    original revert target; each registration gets a fresh token, and only
-    the registered token's timer reverts. Callers hold LOCK."""
+    original revert target (the accepted state before the first request);
+    each registration gets a fresh token, and only the registered token's
+    timer reverts. Callers hold LOCK."""
     pending = d.get("revert")
-    prev = pending["to"] if pending else d["is_on"]
+    prev = pending["to"] if pending else d["on"]
     _token[0] += 1
     token = _token[0]
     d["revert"] = {"token": token, "to": prev}
-    later(lambda: set_on(d, value))
+    accept(d, value)
     start_timer(seconds, locked(lambda: fire_revert(d, token)))
 
 
 def fire_revert(d, token):
-    """A set_for revert timer. Callers hold LOCK."""
-    expire_due(d)  # an expiry due first removes the revert
+    """A set_for revert timer. Its token is checked before anything else: a
+    stale timer (replaced, or removed by an auto-off) does nothing. Callers
+    hold LOCK."""
     r = d.get("revert")
     if not r or r["token"] != token:
         return
     d["revert"] = None
-    set_on(d, r["to"])
+    accept(d, r["to"])
 
 
 def next_state(d):
@@ -145,8 +192,6 @@ def snapshot():
         }
         if d.get("auto_off_seconds"):
             r["auto_off_seconds"] = d["auto_off_seconds"]
-            expire_due(d)
-            r["is_on"] = d["is_on"] and not d.get("state_error")
             if d["is_on"] and d["auto_off_at"]:
                 r["auto_off_in_ms"] = max(1, int((d["auto_off_at"] - t_now) * 1000))
         if d.get("state_error"):
@@ -224,18 +269,16 @@ def command(d, action, body):
             # Selected (and published) now; the lights follow after the delay.
             nxt = next_state(d)
             d.update(scene_index=nxt, changed_at=now())
-            later(lambda: set_on(d, nxt != 0))
+            accept(d, nxt != 0)
             return {"device_name": d["name"], "action": action, "is_on": nxt != 0, "scene_index": nxt}
-        v = not d["is_on"]
-        later(lambda: set_on(d, v))
+        accept(d, not d["on"])
     elif action == "set":
-        v = bool(body.get("value"))
-        later(lambda: set_on(d, v))
+        accept(d, bool(body.get("value")))
     elif action == "set_for":
         set_for(d, bool(body.get("value")), int(body.get("seconds", 0)))
     elif action == "set_brightness":
         v = max(0, min(100, int(body.get("value", 0))))
-        later(lambda: (d.update(brightness=v), set_on(d, v > 0)))
+        accept(d, v > 0, v)
     else:
         return None
     return {"device_name": d["name"], "action": action, "is_on": d["is_on"]}
