@@ -26,6 +26,15 @@
  * change". A scene loaded without one is treated as having an empty list,
  * which is reported as a problem ("add at least one device") until devices
  * are added; it is still sent back verbatim while untouched.
+ *
+ * Schedules
+ * ---------
+ * A state's Schedules are the times the scene switches to it on its own
+ * (app.ScheduleEntry). They belong to the state, so they move with it, are
+ * deleted with it (after a confirmation naming them), and are never copied
+ * by Duplicate (a copy would be a second trigger at the same time). The
+ * controller's Location (for sun-relative times) is edited here too and is
+ * part of the dirty check, Discard and Save like the scenes.
  */
 (function () {
     'use strict';
@@ -79,6 +88,8 @@
         scenes: [],        // working copy, see sceneFromConfig
         baseline: '',      // signature() right after load/save
         buttonsBaseline: '',
+        location: null,    // working copy of config.Location ({Latitude, Longitude}) or null
+        locationBaseline: 'null',
         sel: { scene: null, state: null, device: null, moment: null },
         live: null,
         saving: false,
@@ -234,7 +245,8 @@
             else m.power = p.verb;
             last = m;
         });
-        const state = { id: uid(), name: st.Name || '', moments: moments, raw: raw, origActions: (st.Actions || []).slice(), baseSer: '' };
+        const state = { id: uid(), name: st.Name || '', moments: moments, raw: raw, origActions: (st.Actions || []).slice(), baseSer: '',
+            schedules: (st.Schedules || []).map(e => deepCopy(e)) };
         state.baseSer = JSON.stringify(buildActions(state));
         return state;
     }
@@ -292,7 +304,11 @@
     function serializeScene(s) {
         const out = { Name: s.name, Devices: s.devices.slice() };
         if (s.toggleTimeout > 0) out.ToggleTimeoutSeconds = s.toggleTimeout;
-        out.States = s.states.map(st => ({ Name: st.name, Actions: serializeState(st) }));
+        out.States = s.states.map(function (st) {
+            const o = { Name: st.name, Actions: serializeState(st) };
+            if (st.schedules && st.schedules.length) o.Schedules = st.schedules.map(serializeEntry);
+            return o;
+        });
         if (s.disableHomekit) out.DisableHomekit = true;
         return out;
     }
@@ -305,7 +321,7 @@
 
     function isDirty() {
         if (!S.loaded) return false;
-        return signature() !== S.baseline || JSON.stringify(S.config.Buttons || []) !== S.buttonsBaseline;
+        return signature() !== S.baseline || JSON.stringify(S.config.Buttons || []) !== S.buttonsBaseline || locationDirty();
     }
 
     // ---------- targets ----------
@@ -386,6 +402,8 @@
             S.scenes = (S.config.Scenes || []).map(sceneFromConfig);
             S.baseline = signature();
             S.buttonsBaseline = JSON.stringify(S.config.Buttons || []);
+            S.location = S.config.Location ? deepCopy(S.config.Location) : null;
+            S.locationBaseline = JSON.stringify(S.location);
             S.loaded = true;
             S.conflict = false;
             S.saveErrors = [];
@@ -415,6 +433,7 @@
     function buildPayload() {
         const cfg = deepCopy(S.config);
         cfg.Scenes = S.scenes.map(s => (sceneDirty(s) ? serializeScene(s) : deepCopy(s.orig)));
+        if (S.location) cfg.Location = deepCopy(S.location); else delete cfg.Location;
         return { config: cfg, revision: S.revision };
     }
 
@@ -486,6 +505,12 @@
                 else if (stNames.has(st.name)) out.push(label + ': two states are named "' + st.name + '".');
                 stNames.add(st.name);
                 const outside = new Set();
+                (st.schedules || []).forEach(function (e) {
+                    const p = parseAt(e.At);
+                    if (p && p.kind !== 'clock' && !S.location) {
+                        out.push(label + ', state "' + st.name + '": ' + describeAt(e.At).toLowerCase() + ' needs the controller’s location. Set it under Schedule → Location.');
+                    }
+                });
                 st.moments.forEach(function (m) {
                     if (!m.power && !m.bri) return;
                     const t = targetType(s, m.device);
@@ -556,8 +581,8 @@
             id: uid(), name: name, disableHomekit: false, devices: devices.slice(), toggleTimeout: 0,
             orig: null, savedName: null, baseSig: '',
             states: [
-                { id: uid(), name: 'Off', moments: devices.map(d => powerMoment(d, 'off')), raw: [] },
-                { id: uid(), name: 'On', moments: devices.map(d => powerMoment(d, 'on')), raw: [] },
+                { id: uid(), name: 'Off', moments: devices.map(d => powerMoment(d, 'off')), raw: [], schedules: [] },
+                { id: uid(), name: 'On', moments: devices.map(d => powerMoment(d, 'on')), raw: [], schedules: [] },
             ],
         };
         S.scenes.push(s);
@@ -577,11 +602,13 @@
                 moments: st.moments.map(m => Object.assign(deepCopy(m), { id: uid() })),
                 raw: st.raw.map(r => ({ id: uid(), text: r.text, order: r.order })),
                 origActions: st.origActions ? st.origActions.slice() : null, baseSer: st.baseSer,
+                schedules: [], // never copied, see the header
             })),
         };
         S.scenes.push(copy);
         selectScene(copy.id);
         changed();
+        if (s.states.some(st => st.schedules && st.schedules.length)) toast(NOT_COPIED_MSG);
     }
 
     // referencesTo lists button relations, other scenes' device lists and
@@ -602,8 +629,11 @@
 
     function deleteScene(s) {
         const refs = referencesTo(s.name);
+        const sched = [];
+        s.states.forEach(st => (st.schedules || []).forEach(e => sched.push('"' + st.name + '": ' + describeEntry(e))));
         const msg = 'Delete the scene "' + s.name + '"?' +
             (refs.length ? '\n\nThese will stop controlling it:\n• ' + refs.join('\n• ') : '') +
+            (sched.length ? '\n\nIts scheduled times will be deleted too:\n• ' + sched.join('\n• ') : '') +
             '\n\nNothing changes on swkit until you save.';
         if (!confirm(msg)) return;
         (S.config.Buttons || []).forEach(b => { b.ControlDevices = (b.ControlDevices || []).filter(cd => cd.DeviceName !== s.name); });
@@ -636,7 +666,7 @@
     function addState(s) {
         const taken = new Set(s.states.map(st => st.name));
         const moments = s.devices.map(d => powerMoment(d, 'on'));
-        const st = { id: uid(), name: uniqueName('State ' + s.states.length, taken), moments: moments, raw: [] };
+        const st = { id: uid(), name: uniqueName('State ' + s.states.length, taken), moments: moments, raw: [], schedules: [] };
         s.states.push(st);
         S.sel.state = st.id;
         S.sel.device = null;
@@ -651,10 +681,12 @@
             moments: st.moments.map(m => Object.assign(deepCopy(m), { id: uid() })),
             raw: st.raw.map(r => ({ id: uid(), text: r.text, order: r.order })),
             origActions: st.origActions ? st.origActions.slice() : null, baseSer: st.baseSer,
+            schedules: [], // never copied, see the header
         };
         s.states.splice(s.states.indexOf(st) + 1, 0, copy);
         S.sel.state = copy.id;
         changed();
+        if (st.schedules && st.schedules.length) toast(NOT_COPIED_MSG);
     }
 
     function moveState(s, st, dir) {
@@ -666,8 +698,11 @@
     }
 
     function deleteState(s, st) {
-        if (st.moments.length || st.raw.length) {
-            if (!confirm('Delete the state "' + st.name + '" and its ' + (st.moments.length + st.raw.length) + ' step(s)?')) return;
+        const sched = st.schedules || [];
+        if (st.moments.length || st.raw.length || sched.length) {
+            const steps = st.moments.length + st.raw.length;
+            if (!confirm('Delete the state "' + st.name + '"' + (steps ? ' and its ' + steps + ' step(s)?' : '?') +
+                (sched.length ? '\n\nIts scheduled times will be deleted too:\n• ' + sched.map(describeEntry).join('\n• ') : ''))) return;
         }
         const i = s.states.indexOf(st);
         s.states.splice(i, 1);
@@ -876,6 +911,7 @@
             el.title = 'Now: ' + li.text;
         });
         all('[data-live-tile]').forEach(paintPickTile);
+        updateLiveSchedule(all);
         if (S.dialog && S.dialog.ssLive) S.dialog.ssLive();
     }
 
@@ -984,6 +1020,7 @@
                 i === 0 ? icon('off', 'sm') : h('span', { class: 'ss-state-idx' }, i),
                 h('span', { class: 'ss-state-name' }, st.name || '(unnamed)'),
                 h('span', { class: 'ss-state-count', title: n + (n === 1 ? ' device step' : ' device steps') }, n),
+                st.schedules && st.schedules.length ? h('span', { class: 'ss-state-sched', title: st.schedules.length + (st.schedules.length === 1 ? ' scheduled time' : ' scheduled times') }, icon('clock', 'xs')) : null,
                 h('span', { class: 'ss-live-dot', 'data-live-state': i, hidden: true, title: 'Active now' })));
         });
         tabs.appendChild(h('button', { class: 'ss-state add', onclick: () => addState(sc), 'aria-label': 'Add state' }, icon('plus', 'sm'), h('span', { class: 'ss-hide-sm' }, 'State')));
@@ -1037,6 +1074,7 @@
         }
 
         main.appendChild(h('div', { class: 'ss-summary', 'aria-label': 'Summary' }, summaryNodes(sc, st)));
+        main.appendChild(renderSchedule(sc, st));
 
         const work = h('div', { class: 'ss-work' + (S.sel.device ? ' has-insp' : '') });
         const col = h('div', { class: 'ss-col' });
@@ -1559,7 +1597,7 @@
         const deleted = (S.config.Scenes || []).filter(o => !S.scenes.some(s => s.orig === o)).length;
         const n = S.scenes.filter(sceneDirty).length + deleted;
         bar.appendChild(h('div', { class: 'ss-save-row' },
-            h('span', { class: 'ss-save-msg' }, dirty ? (n > 1 ? n + ' scenes changed' : 'Unsaved changes') : ''),
+            h('span', { class: 'ss-save-msg' }, dirty ? (n > 1 ? n + ' scenes changed' : n === 0 && locationDirty() ? 'Location changed' : 'Unsaved changes') : ''),
             S.conflict
                 ? h('button', { class: 'ss-btn primary', onclick: () => load() }, 'Reload')
                 : [
@@ -1804,6 +1842,555 @@
         }, { wide: targets.length > 0 });
     }
 
+    // ---------- schedules (CHG-002) ----------
+    //
+    // Entries are kept in config form ({At, Days?, Date?, OnlyFromOff?}) in
+    // list order, and one not edited here goes back exactly as loaded. The
+    // forecast next to each entry comes from GET /api/schedule/preview, one
+    // call per displayed entry (cached per query, refetched after a minute or
+    // once its first time has passed), with the draft location while the
+    // location is unsaved. The runtime next attempt of a saved scene comes
+    // from the /api/state polls (schedule_next_*).
+
+    const SUN_EVENTS = ['sunrise', 'sunset', 'dawn', 'dusk'];
+    const SUN_LABEL = { sunrise: 'Sunrise', sunset: 'Sunset', dawn: 'Dawn', dusk: 'Dusk' };
+    const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const WD_JS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']; // Date#getUTCDay order
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const MAX_SUN_OFFSET_MS = 12 * 3600 * 1000; // app.MaxScheduleOffset
+    const SUN_OFFSET_PRESETS_MIN = [15, 30, 45, 60, 90];
+    const WEEKDAY_AFTER_MS = 18 * 3600 * 1000;  // show the weekday beyond this
+    const FORECAST_TTL_MS = 60000;
+    const NOT_COPIED_MSG = 'Scheduled times are not copied: the copy would switch at the same times. Add its own under Schedule.';
+
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    function serializeEntry(e) {
+        const out = { At: e.At };
+        if (Array.isArray(e.Days)) out.Days = e.Days.slice();
+        if (e.Date) out.Date = e.Date;
+        if (e.OnlyFromOff) out.OnlyFromOff = true;
+        return out;
+    }
+
+    // parseAt mirrors app.ParseScheduleAt: { kind: 'clock', hh, mm } or
+    // { kind: <sun event>, offsetMs (signed) }; null when invalid.
+    function parseAt(at) {
+        const v = String(at || '').trim().toLowerCase();
+        let m = /^(\d\d):(\d\d)$/.exec(v);
+        if (m) {
+            const hh = parseInt(m[1], 10), mm = parseInt(m[2], 10);
+            return hh < 24 && mm < 60 ? { kind: 'clock', hh: hh, mm: mm } : null;
+        }
+        m = /^(sunrise|sunset|dawn|dusk)(?:([+-])(.+))?$/.exec(v);
+        if (!m) return null;
+        if (!m[2]) return { kind: m[1], offsetMs: 0 };
+        const ms = parseGoDuration(m[3]);
+        if (ms === null || ms % 60000 || ms > MAX_SUN_OFFSET_MS) return null;
+        return { kind: m[1], offsetMs: m[2] === '-' ? -ms : ms };
+    }
+
+    // parseDateStr mirrors app.ParseScheduleDate: { y (null = every year), m, d } or null.
+    function parseDateStr(str) {
+        const v = String(str || '').trim();
+        let m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(v), y = null, mo, d;
+        if (m) { y = parseInt(m[1], 10); mo = parseInt(m[2], 10); d = parseInt(m[3], 10); if (y < 1) return null; }
+        else if ((m = /^(\d\d)-(\d\d)$/.exec(v))) { mo = parseInt(m[1], 10); d = parseInt(m[2], 10); }
+        else return null;
+        const t = new Date(Date.UTC(y === null ? 2000 : y, mo - 1, d));
+        if (mo < 1 || mo > 12 || d < 1 || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
+        return { y: y, m: mo, d: d };
+    }
+
+    function weekdayOf(y, m, d) { return WD_JS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]; }
+
+    function describeAt(at) {
+        const p = parseAt(at);
+        if (!p) return String(at);
+        if (p.kind === 'clock') return pad2(p.hh) + ':' + pad2(p.mm);
+        if (!p.offsetMs) return SUN_LABEL[p.kind];
+        return fmtDelayHuman(Math.abs(p.offsetMs)) + (p.offsetMs < 0 ? ' before ' : ' after ') + p.kind;
+    }
+
+    function describeDays(e) {
+        if (e.Date) {
+            const d = parseDateStr(e.Date);
+            if (!d) return 'on ' + e.Date;
+            if (d.y === null) return 'every year on ' + d.d + ' ' + MONTHS[d.m - 1];
+            return 'once, on ' + weekdayOf(d.y, d.m, d.d) + ' ' + d.d + ' ' + MONTHS[d.m - 1] + ' ' + d.y;
+        }
+        if (!Array.isArray(e.Days)) return 'every day';
+        const set = WEEKDAYS.filter(w => e.Days.some(x => String(x).trim().toLowerCase() === w.toLowerCase()));
+        if (set.length === 7) return 'every day';
+        if (set.join() === 'Mon,Tue,Wed,Thu,Fri') return 'on weekdays';
+        if (set.join() === 'Sat,Sun') return 'at weekends';
+        return 'on ' + set.join(', ');
+    }
+
+    function describeEntry(e) {
+        return describeAt(e.At) + ', ' + describeDays(e) + (e.OnlyFromOff ? ', only from off' : '');
+    }
+
+    // fmtWall prints an RFC 3339 instant as the controller's wall time, from
+    // the text (so a browser in another zone shows the controller's time):
+    // "Mon 30 Nov, 15:42", with the year when it is not this year.
+    function fmtWall(str) {
+        const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(str || '');
+        if (!m) return String(str);
+        const y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+        return weekdayOf(y, mo, d) + ' ' + d + ' ' + MONTHS[mo - 1] + (y !== new Date().getFullYear() ? ' ' + y : '') + ', ' + m[4] + ':' + m[5];
+    }
+
+    // fmtNextShort is the runtime next change as the control page shows it:
+    // "16:12", or "Mon 16:12" when more than 18 h away.
+    function fmtNextShort(local, inMs) {
+        const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(local || '');
+        if (!m) return '';
+        const t = m[4] + ':' + m[5];
+        return inMs > WEEKDAY_AFTER_MS ? weekdayOf(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)) + ' ' + t : t;
+    }
+
+    function forecastNote(note, e) {
+        const p = parseAt(e.At);
+        const sun = p && p.kind !== 'clock' ? p.kind : null;
+        switch (note) {
+            case 'expired': return 'Expired: that date has passed';
+            case 'no event on that date': return sun ? 'No ' + sun + ' on that date at this location' : 'That time does not exist on that date (clock change)';
+            case 'none in the next 366 days': return sun ? 'No ' + sun + ' within a year at this location' : 'Not within a year';
+            case 'none in the next 8 years': return 'Not within the next 8 years';
+            case 'no location': return 'Needs the controller’s location';
+            default: return note || 'No upcoming time';
+        }
+    }
+
+    // ---------- location ----------
+
+    function locationDirty() { return S.loaded && JSON.stringify(S.location) !== S.locationBaseline; }
+
+    function fmtCoord(v, pos, neg) {
+        return (Math.round(Math.abs(v) * 10000) / 10000) + '° ' + (v < 0 ? neg : pos);
+    }
+
+    function fmtLocation(l) {
+        if (!l || typeof l.Latitude !== 'number' || typeof l.Longitude !== 'number') return 'not set';
+        return fmtCoord(l.Latitude, 'N', 'S') + ', ' + fmtCoord(l.Longitude, 'E', 'W');
+    }
+
+    function hasLocation() { return !!(S.location && typeof S.location.Latitude === 'number' && typeof S.location.Longitude === 'number'); }
+
+    // ---------- forecasts ----------
+
+    const FC = new Map(); // query string -> { at, pending, res, err }
+
+    // forecastQuery is the preview query for an entry, or null when the
+    // answer is known locally (a sun time with no location at all).
+    function forecastQuery(e) {
+        const p = parseAt(e.At);
+        if (p && p.kind !== 'clock' && !hasLocation()) return null;
+        const q = new URLSearchParams();
+        q.set('at', e.At);
+        if (Array.isArray(e.Days)) q.set('days', e.Days.join(','));
+        if (e.Date) q.set('date', e.Date);
+        // An unsaved location is sent as a draft; otherwise the server
+        // uses the location the running config was set up with.
+        if (locationDirty() && hasLocation()) {
+            q.set('lat', String(S.location.Latitude));
+            q.set('lon', String(S.location.Longitude));
+        }
+        return q.toString();
+    }
+
+    function needsFetch(ent) {
+        if (!ent) return true;
+        if (ent.pending) return false;
+        if (Date.now() - ent.at > FORECAST_TTL_MS) return true;
+        const first = ent.res && ent.res.occurrences && ent.res.occurrences[0];
+        return !!first && Date.parse(first) <= Date.now();
+    }
+
+    async function fetchForecast(key) {
+        const ent = FC.get(key) || { at: 0, res: null, err: null };
+        ent.pending = true;
+        FC.set(key, ent);
+        try {
+            const resp = await fetch('/api/schedule/preview?' + key, { cache: 'no-store' });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok) { ent.res = data; ent.err = null; }
+            else { ent.res = null; ent.err = data.error || 'Preview failed (HTTP ' + resp.status + ').'; }
+        } catch (err) {
+            ent.res = null;
+            ent.err = "Couldn't reach swkit for a preview.";
+        }
+        ent.pending = false;
+        ent.at = Date.now();
+        paintForecasts();
+    }
+
+    // forecastView returns what to show for an entry: { tone, text, times }
+    // (times: up to three formatted instants), fetching when needed.
+    function forecastView(e) {
+        const key = forecastQuery(e);
+        if (key === null) return { tone: 'warn', text: 'Needs the controller’s location', times: [] };
+        let ent = FC.get(key);
+        if (needsFetch(ent)) { fetchForecast(key); ent = FC.get(key); }
+        if (!ent || !ent.at) return { tone: 'wait', text: 'Working out the next time…', times: [] };
+        if (ent.err) return { tone: 'err', text: ent.err, times: [] };
+        const occ = (ent.res && ent.res.occurrences) || [];
+        if (!occ.length) return { tone: ent.res && ent.res.note === 'expired' ? 'muted' : 'warn', text: forecastNote(ent.res && ent.res.note, e), times: [] };
+        return { tone: 'ok', text: 'Next: ' + fmtWall(occ[0]), times: occ.map(fmtWall), zone: ent.res.zone || '' };
+    }
+
+    function paintForecast(el) {
+        if (!el.ssEntry) return;
+        const v = forecastView(el.ssEntry);
+        el.setAttribute('data-tone', v.tone);
+        if (el.hasAttribute('data-fc-many')) {
+            el.textContent = '';
+            if (v.times.length) {
+                append(el, h('ul', { class: 'ss-fc-list' }, v.times.map(t => h('li', null, t))));
+                if (v.zone) append(el, h('span', { class: 'ss-muted' }, 'Times are the controller’s (' + v.zone + ').'));
+            } else {
+                el.textContent = v.text;
+            }
+            return;
+        }
+        if (el.textContent !== v.text) el.textContent = v.text;
+    }
+
+    function paintForecasts() {
+        [S.root, S.dialog].filter(Boolean).forEach(r => r.querySelectorAll('[data-fc]').forEach(paintForecast));
+    }
+
+    // updateLiveSchedule refreshes, after each poll, the saved scene's
+    // runtime next change, the scheduler status and the forecasts (which
+    // refetch once stale).
+    function updateLiveSchedule(all) {
+        all('[data-live-sched]').forEach(function (el) {
+            const sc = S.scenes.find(s => s.id === el.getAttribute('data-live-sched'));
+            const d = sc && sc.savedName && !sceneDirty(sc) ? liveDevice(sc.savedName) : null;
+            const ok = !!(d && d.schedule_next_local && d.schedule_next_state);
+            el.hidden = !ok;
+            if (ok) {
+                const txt = 'Next scheduled change: ' + d.schedule_next_state + ' at ' + fmtNextShort(d.schedule_next_local, d.schedule_next_in_ms || 0);
+                if (el.textContent !== txt) el.textContent = txt;
+            }
+        });
+        all('[data-live-sched-status]').forEach(function (el) {
+            const st = S.live && S.live.schedule_status;
+            el.hidden = !st;
+            if (st) el.textContent = 'Schedules: ' + st + '.' + (st.indexOf('clock') >= 0 ? ' Nothing is switched on schedule until the controller’s clock is right again.' : '');
+        });
+        paintForecasts();
+    }
+
+    function renderSchedule(sc, st) {
+        const list = st.schedules || (st.schedules = []);
+        const box = h('section', { class: 'ss-sched', 'aria-label': 'Schedule' });
+        box.appendChild(h('div', { class: 'ss-sec-head' },
+            h('h3', null, 'Schedule'),
+            h('span', { class: 'ss-muted' }, list.length
+                ? 'The scene switches to “' + (st.name || 'this state') + '” on its own at these times.'
+                : 'Switch the scene to “' + (st.name || 'this state') + '” on its own at set times.')));
+        box.appendChild(h('div', { class: 'ss-hint warn', 'data-live-sched-status': '1', hidden: true }));
+        if (list.length) {
+            const ul = h('ul', { class: 'ss-sched-list' });
+            list.forEach(function (e, i) {
+                const fc = h('span', { class: 'ss-sched-fc', 'data-fc': '1' });
+                fc.ssEntry = e;
+                ul.appendChild(h('li', { class: 'ss-sched-row' },
+                    h('button', {
+                        class: 'ss-sched-main', 'aria-label': 'Edit: ' + describeEntry(e),
+                        onclick: () => openScheduleDialog(sc, st, i, null),
+                    },
+                        icon(parseAt(e.At) && parseAt(e.At).kind !== 'clock' ? 'dimmable_light' : 'clock', 'sm'),
+                        h('span', { class: 'ss-sched-text' },
+                            h('span', { class: 'ss-sched-what' }, describeAt(e.At), h('span', { class: 'ss-sched-days' }, ' · ' + describeDays(e)),
+                                e.OnlyFromOff ? h('span', { class: 'ss-pill only' }, 'only from ' + (sc.states[0] ? sc.states[0].name : 'Off')) : null),
+                            fc)),
+                    h('button', {
+                        class: 'ss-icon-btn sm danger', 'aria-label': 'Delete scheduled time ' + describeEntry(e), title: 'Delete',
+                        onclick: () => { list.splice(i, 1); changed(); },
+                    }, icon('trash'))));
+            });
+            box.appendChild(ul);
+        }
+        box.appendChild(h('div', { class: 'ss-sched-foot' },
+            h('button', { class: 'ss-btn small', onclick: () => openScheduleDialog(sc, st, -1, null) }, icon('plus', 'sm'), list.length ? 'Add a time' : 'Add a scheduled time'),
+            h('button', { class: 'ss-btn small ghost', title: 'Used for sunrise, sunset, dawn and dusk', onclick: () => openLocationDialog(null) },
+                'Location: ' + fmtLocation(S.location), locationDirty() ? h('span', { class: 'ss-dot', title: 'Unsaved change' }) : null),
+            h('span', { class: 'ss-muted ss-sched-live', 'data-live-sched': sc.id, hidden: true })));
+        return box;
+    }
+
+    // ---------- schedule dialog ----------
+
+    function todayStr() {
+        const t = new Date();
+        return t.getFullYear() + '-' + pad2(t.getMonth() + 1) + '-' + pad2(t.getDate());
+    }
+
+    // draftFromEntry turns an entry into the dialog's form state.
+    function draftFromEntry(e) {
+        const today = todayStr();
+        const d = {
+            mode: 'clock', time: '18:00', dir: 'before', offsetMin: 30,
+            days: 'every', wd: WEEKDAYS.slice(0, 5), dateKind: 'once', once: today,
+            month: parseInt(today.slice(5, 7), 10), day: parseInt(today.slice(8, 10), 10),
+            onlyFromOff: false,
+        };
+        if (!e) return d;
+        const p = parseAt(e.At);
+        if (p && p.kind === 'clock') { d.time = pad2(p.hh) + ':' + pad2(p.mm); }
+        else if (p) {
+            d.mode = p.kind;
+            d.dir = p.offsetMs < 0 ? 'before' : p.offsetMs > 0 ? 'after' : 'at';
+            if (p.offsetMs) d.offsetMin = Math.abs(p.offsetMs) / 60000;
+        }
+        if (e.Date) {
+            const dt = parseDateStr(e.Date);
+            d.days = 'date';
+            if (dt && dt.y === null) { d.dateKind = 'yearly'; d.month = dt.m; d.day = dt.d; }
+            else if (dt) { d.dateKind = 'once'; d.once = e.Date; }
+        } else if (Array.isArray(e.Days)) {
+            d.days = 'weekdays';
+            d.wd = WEEKDAYS.filter(w => e.Days.some(x => String(x).trim().toLowerCase() === w.toLowerCase()));
+        }
+        d.onlyFromOff = !!e.OnlyFromOff;
+        return d;
+    }
+
+    // entryFromDraft builds the config entry, or { error }.
+    function entryFromDraft(d) {
+        const e = {};
+        if (d.mode === 'clock') {
+            if (!/^\d\d:\d\d$/.test(d.time || '') || !parseAt(d.time)) return { error: 'Choose a time of day.' };
+            e.At = d.time;
+        } else {
+            if (d.dir === 'at') e.At = d.mode;
+            else {
+                const ms = Math.round(d.offsetMin * 60000);
+                if (!Number.isInteger(d.offsetMin) || d.offsetMin < 1) return { error: 'The offset must be a whole number of minutes, at least 1.' };
+                if (ms > MAX_SUN_OFFSET_MS) return { error: 'The offset can be at most 12 h.' };
+                e.At = d.mode + (d.dir === 'before' ? '-' : '+') + fmtDelayGo(ms);
+            }
+        }
+        if (d.days === 'weekdays') {
+            if (!d.wd.length) return { error: 'Pick at least one weekday.' };
+            e.Days = WEEKDAYS.filter(w => d.wd.indexOf(w) >= 0);
+        } else if (d.days === 'date') {
+            const v = d.dateKind === 'once' ? d.once : pad2(d.month) + '-' + pad2(d.day);
+            if (!parseDateStr(v) || (d.dateKind === 'once' && !/^\d{4}-\d\d-\d\d$/.test(v))) return { error: d.dateKind === 'once' ? 'Choose a date.' : 'There is no such day.' };
+            e.Date = v;
+        }
+        if (d.onlyFromOff) e.OnlyFromOff = true;
+        return { entry: serializeEntry(e) };
+    }
+
+    function sameTrigger(a, b) {
+        const days = x => (Array.isArray(x.Days) ? WEEKDAYS.filter(w => x.Days.some(y => String(y).trim().toLowerCase() === w.toLowerCase())).join() : null);
+        const pa = parseAt(a.At), pb = parseAt(b.At);
+        const at = (p, raw) => (p ? JSON.stringify(p) : String(raw).trim().toLowerCase());
+        return at(pa, a.At) === at(pb, b.At) && days(a) === days(b) && (a.Date || '') === (b.Date || '');
+    }
+
+    // openScheduleDialog adds (idx -1) or edits the entry idx of state st.
+    // draft carries the form across a detour to the Location dialog.
+    function openScheduleDialog(sc, st, idx, draft) {
+        const list = st.schedules || (st.schedules = []);
+        const orig = idx >= 0 ? list[idx] : null;
+        const d = draft || draftFromEntry(orig);
+        const offName = sc.states[0] ? sc.states[0].name : 'Off';
+        openDialog((orig ? 'Edit scheduled time' : 'Add a scheduled time') + ' for “' + (st.name || 'this state') + '”', function (close) {
+            const modeSlot = h('div');
+            const dirSlot = h('div');
+            const daysSlot = h('div');
+            const dateKindSlot = h('div');
+            const wdSlot = h('div', { class: 'ss-chips', role: 'group', 'aria-label': 'Weekdays' });
+            const offChips = h('div', { class: 'ss-chips' });
+            const err = h('div', { class: 'ss-field-err', hidden: true });
+            const code = h('code', { class: 'ss-code' });
+            const preview = h('div', { class: 'ss-sched-preview', 'data-fc': '1', 'data-fc-many': '1' });
+            const ok = h('button', { class: 'ss-btn primary' }, orig ? 'Save' : 'Add');
+
+            const time = h('input', { class: 'ss-input', type: 'time', step: 60, value: d.time, 'aria-label': 'Time of day' });
+            const setTime = () => { d.time = time.value.slice(0, 5); refresh(); };
+            time.addEventListener('change', setTime);
+            time.addEventListener('input', setTime);
+
+            const offIn = h('input', { class: 'ss-input ss-delay-input', value: fmtDelayGo(d.offsetMin * 60000), placeholder: 'e.g. 45m', 'aria-label': 'Offset', autocomplete: 'off' });
+            const offErr = h('div', { class: 'ss-field-err', hidden: true });
+            offIn.addEventListener('change', function () {
+                const ms = parseDelayInput(offIn.value.trim().replace(/^(\d+)$/, '$1m'));
+                if (ms === null || ms % 60000 || ms < 60000) { offErr.textContent = 'Use whole minutes, like 20m or 1h15m.'; offErr.hidden = false; return; }
+                if (ms > MAX_SUN_OFFSET_MS) { offErr.textContent = 'The offset can be at most 12 h.'; offErr.hidden = false; return; }
+                offErr.hidden = true;
+                d.offsetMin = ms / 60000;
+                refresh();
+            });
+            offIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); offIn.dispatchEvent(new Event('change')); } });
+
+            const locLine = h('div', { class: 'ss-sched-loc' });
+
+            const once = h('input', { class: 'ss-input', type: 'date', value: d.once, 'aria-label': 'Date' });
+            once.addEventListener('change', () => { d.once = once.value; refresh(); });
+            const month = h('select', { class: 'ss-input', 'aria-label': 'Month' }, MONTHS.map((m, i) => h('option', { value: i + 1, selected: d.month === i + 1 }, m)));
+            const day = h('select', { class: 'ss-input', 'aria-label': 'Day' }, Array.from({ length: 31 }, (_, i) => h('option', { value: i + 1, selected: d.day === i + 1 }, i + 1)));
+            month.addEventListener('change', () => { d.month = parseInt(month.value, 10); refresh(); });
+            day.addEventListener('change', () => { d.day = parseInt(day.value, 10); refresh(); });
+
+            const only = h('input', { type: 'checkbox', checked: d.onlyFromOff });
+            only.addEventListener('change', () => { d.onlyFromOff = only.checked; refresh(); });
+
+            const clockRow = h('div', { class: 'ss-row' }, time);
+            const sunRow = h('div', { class: 'ss-row' }, dirSlot, h('div', { class: 'ss-sched-off' }, offChips, offIn), offErr, locLine);
+            const onceRow = h('div', { class: 'ss-row' }, once);
+            const yearlyRow = h('div', { class: 'ss-chips' }, day, month);
+            const dateRow = h('div', { class: 'ss-row' }, dateKindSlot, onceRow, yearlyRow);
+
+            let previewTimer = null;
+            function refresh() {
+                modeSlot.replaceChildren(segmented(
+                    [{ value: 'clock', label: 'Clock' }].concat(SUN_EVENTS.map(ev => ({ value: ev, label: SUN_LABEL[ev] }))),
+                    d.mode, v => { d.mode = v; refresh(); }, 'Time'));
+                clockRow.hidden = d.mode !== 'clock';
+                sunRow.hidden = d.mode === 'clock';
+                if (d.mode !== 'clock') {
+                    dirSlot.replaceChildren(segmented([
+                        { value: 'before', label: 'Before' }, { value: 'at', label: 'At ' + d.mode }, { value: 'after', label: 'After' },
+                    ], d.dir, v => { d.dir = v; refresh(); }, 'Offset'));
+                    offChips.parentElement.hidden = d.dir === 'at';
+                    offChips.replaceChildren.apply(offChips, SUN_OFFSET_PRESETS_MIN.map(mn => h('button', {
+                        class: 'ss-chipbtn' + (d.offsetMin === mn ? ' on' : ''), 'aria-pressed': d.offsetMin === mn ? 'true' : 'false',
+                        onclick: () => { d.offsetMin = mn; offIn.value = fmtDelayGo(mn * 60000); offErr.hidden = true; refresh(); },
+                    }, fmtDelayHuman(mn * 60000))));
+                    if (document.activeElement !== offIn) offIn.value = fmtDelayGo(d.offsetMin * 60000);
+                    locLine.replaceChildren(hasLocation()
+                        ? h('span', { class: 'ss-muted' }, 'At the controller’s location, ' + fmtLocation(S.location) + '. ',
+                            h('button', { class: 'ss-link', onclick: toLocation }, 'Change'))
+                        : h('span', { class: 'ss-hint warn' }, 'Sun times need the controller’s location. ',
+                            h('button', { class: 'ss-btn small', onclick: toLocation }, 'Set the location')));
+                }
+                daysSlot.replaceChildren(segmented([
+                    { value: 'every', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'date', label: 'Date' },
+                ], d.days, v => { d.days = v; refresh(); }, 'Days'));
+                wdSlot.hidden = d.days !== 'weekdays';
+                wdSlot.replaceChildren.apply(wdSlot, WEEKDAYS.map(w => h('button', {
+                    class: 'ss-chipbtn' + (d.wd.indexOf(w) >= 0 ? ' on' : ''), 'aria-pressed': d.wd.indexOf(w) >= 0 ? 'true' : 'false',
+                    onclick: () => { d.wd = d.wd.indexOf(w) >= 0 ? d.wd.filter(x => x !== w) : d.wd.concat([w]); refresh(); },
+                }, w)));
+                dateRow.hidden = d.days !== 'date';
+                dateKindSlot.replaceChildren(segmented([
+                    { value: 'once', label: 'Once' }, { value: 'yearly', label: 'Every year' },
+                ], d.dateKind, v => { d.dateKind = v; refresh(); }, 'Repeat'));
+                onceRow.hidden = d.dateKind !== 'once';
+                yearlyRow.hidden = d.dateKind !== 'yearly';
+
+                const res = entryFromDraft(d);
+                let problem = res.error || null;
+                if (!problem && list.some((x, i) => i !== idx && sameTrigger(x, res.entry))) {
+                    problem = 'This state already has a scheduled time with the same time and days.';
+                }
+                err.textContent = problem || '';
+                err.hidden = !problem;
+                ok.disabled = !!problem;
+                code.textContent = res.entry ? JSON.stringify(res.entry) : '';
+                clearTimeout(previewTimer);
+                if (res.entry && !res.error) {
+                    previewTimer = setTimeout(function () { preview.ssEntry = res.entry; paintForecast(preview); }, 250);
+                } else {
+                    preview.removeAttribute('data-tone');
+                    preview.textContent = '';
+                    preview.ssEntry = null;
+                }
+            }
+            // The dialog's own previews are painted by paintForecasts too.
+            preview.ssEntry = null;
+
+            function toLocation() {
+                openLocationDialog(function () { if (S.scenes.indexOf(sc) >= 0 && sc.states.indexOf(st) >= 0) openScheduleDialog(sc, st, idx, d); });
+            }
+
+            ok.addEventListener('click', function () {
+                const res = entryFromDraft(d);
+                if (res.error || ok.disabled) return;
+                if (orig) {
+                    // An entry saved unchanged stays the loaded object.
+                    if (JSON.stringify(serializeEntry(orig)) !== JSON.stringify(res.entry)) list[idx] = res.entry;
+                } else {
+                    list.push(res.entry);
+                }
+                close();
+                changed();
+            });
+            const del = orig ? h('button', {
+                class: 'ss-btn ghost danger', onclick: () => { list.splice(idx, 1); close(); changed(); },
+            }, icon('trash', 'sm'), 'Delete') : null;
+
+            refresh();
+            return {
+                body: [
+                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Time'), modeSlot, clockRow, sunRow),
+                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Days'), daysSlot, wdSlot, dateRow),
+                    h('label', { class: 'ss-check' }, only,
+                        h('span', null, h('b', null, 'Only when the scene is off'),
+                            h('span', { class: 'ss-muted' }, 'Skip this time unless “' + offName + '” is the active state then.'))),
+                    h('div', { class: 'ss-dlg-sec' }, h('span', { class: 'ss-label' }, 'Next times'), preview,
+                        h('span', { class: 'ss-muted' }, 'Saved as ', code)),
+                    err,
+                ],
+                foot: [del, h('span', { class: 'ss-dlg-gap' }), h('button', { class: 'ss-btn ghost', onclick: close }, 'Cancel'), ok],
+            };
+        });
+    }
+
+    // openLocationDialog edits the controller's location (Location in the
+    // config). after, when given, runs once the dialog closes, however it
+    // closes (it returns to the schedule dialog it was opened from).
+    function openLocationDialog(after) {
+        const dlg = openDialog('Controller location', function (close) {
+            const cur = hasLocation() ? S.location : null;
+            const lat = h('input', { class: 'ss-input', inputmode: 'decimal', value: cur ? String(cur.Latitude) : '', placeholder: 'e.g. 52.2297', 'aria-label': 'Latitude', autocomplete: 'off' });
+            const lon = h('input', { class: 'ss-input', inputmode: 'decimal', value: cur ? String(cur.Longitude) : '', placeholder: 'e.g. 21.0122', 'aria-label': 'Longitude', autocomplete: 'off' });
+            const err = h('div', { class: 'ss-field-err', hidden: true });
+            const coord = function (input, lim) {
+                const t = input.value.trim().replace(',', '.');
+                if (!/^[+-]?\d+(\.\d+)?$/.test(t)) return null;
+                const v = parseFloat(t);
+                return Math.abs(v) <= lim ? v : null;
+            };
+            const submit = function () {
+                const la = coord(lat, 90), lo = coord(lon, 180);
+                if (la === null) { err.textContent = 'Latitude: a number from -90 (south) to 90 (north).'; err.hidden = false; lat.focus(); return; }
+                if (lo === null) { err.textContent = 'Longitude: a number from -180 (west) to 180 (east).'; err.hidden = false; lon.focus(); return; }
+                S.location = { Latitude: la, Longitude: lo };
+                close();
+                changed();
+            };
+            [lat, lon].forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } }));
+            setTimeout(() => lat.focus(), 0);
+            const remove = cur ? h('button', {
+                class: 'ss-btn ghost danger',
+                onclick: () => { S.location = null; close(); changed(); },
+            }, 'Remove location') : null;
+            return {
+                body: [
+                    h('p', { class: 'ss-muted' }, 'Where the controller is, for sunrise, sunset, dawn and dusk. North and east are positive; Warsaw is 52.2297, 21.0122. Two decimals (about 1 km) are plenty.'),
+                    h('div', { class: 'ss-loc-grid' },
+                        h('label', { class: 'ss-label' }, 'Latitude', lat),
+                        h('label', { class: 'ss-label' }, 'Longitude', lon)),
+                    err,
+                    h('p', { class: 'ss-muted' }, 'Nothing changes on swkit until you save.'),
+                ],
+                foot: [remove, h('span', { class: 'ss-dlg-gap' }), h('button', { class: 'ss-btn ghost', onclick: close }, 'Cancel'),
+                    h('button', { class: 'ss-btn primary', onclick: submit }, 'Use this location')],
+            };
+        });
+        if (after) {
+            let done = false;
+            dlg.addEventListener('close', function () { if (!done) { done = true; setTimeout(after, 0); } });
+        }
+    }
+
     // ---------- page lifecycle (called by app.js) ----------
 
     function mount() {
@@ -1839,6 +2426,8 @@
         discardSilently: function () {
             S.loaded = false;
             S.scenes = [];
+            S.location = null;
+            S.locationBaseline = 'null';
             S.root = null;
             S.saveErrors = [];
             S.sel = { scene: null, state: null, device: null, moment: null };
