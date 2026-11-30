@@ -656,6 +656,11 @@ func (p *SwKitProvider) ToggleDevice(index int) app.ControlResult {
 			return app.ControlResult{DeviceName: scene.Name(), Action: "toggle"}
 		}
 		idx, err := scene.ToggleState()
+		if errors.Is(err, ErrSceneClosed) {
+			// Closed by a reload after the lookup (Q20): nothing was
+			// selected, so there is no state to acknowledge.
+			return app.ControlResult{DeviceName: scene.Name(), Action: "toggle", Error: err}
+		}
 		if err != nil {
 			// The state is still selected (see Scene.ToggleState); a
 			// partial step failure is logged, as Scene.Toggle does, not
@@ -712,7 +717,33 @@ func setDeviceValue(device Controllable, state bool) error {
 	if c, ok := device.(deviceCommander); ok {
 		return c.setValue(state)
 	}
+	if sc, ok := device.(*Scene); ok {
+		return setSceneValue(sc, state)
+	}
 	device.SetValue(state)
+	return nil
+}
+
+// setSceneValue is Scene.SetValue for the control provider: it returns
+// ErrSceneClosed when the scene was closed (by a reload) after it was looked
+// up, so that no state is acknowledged (Q20). A step error after the state
+// was selected is logged and not returned, as SetValue does: the selection
+// is acknowledged.
+func setSceneValue(sc *Scene, state bool) error {
+	target := 0
+	if state {
+		if len(sc.states) < 2 {
+			sc.logger.Debug("scene SetValue(true) ignored: no non-off state", "scene", sc.name)
+			return nil
+		}
+		target = 1
+	}
+	if err := sc.Activate(target); err != nil {
+		if errors.Is(err, ErrSceneClosed) {
+			return err
+		}
+		sc.logger.Error("scene SetValue failed", "scene", sc.name, "state", state, "err", err)
+	}
 	return nil
 }
 

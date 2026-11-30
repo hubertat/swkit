@@ -84,6 +84,94 @@ type SwKit struct {
 	// testHookSetupReturn, when set (tests only), runs at the very end of a
 	// successful Setup, after the buttons subscribed and observation started.
 	testHookSetupReturn func()
+
+	// scheduler runs this generation's scene schedules (CHG-002). Setup
+	// builds it, with immutable rules and location, in every program;
+	// only a SwKit on which EnableScheduler was called before Setup (the
+	// daemon, Q16) starts it. schedulerInherited is the previous
+	// generation's clock state, installed at construction.
+	scheduler          *sceneScheduler
+	schedulerEnabled   bool
+	schedulerInherited *scheduleClockState
+}
+
+// ScheduleHandover is the scene scheduler's clock state (its high-water mark
+// and whether it was waiting for a plausible clock), handed from a stopped
+// generation to the next one on reload. The zero value means "no previous
+// generation" (process start).
+type ScheduleHandover struct {
+	state scheduleClockState
+	ok    bool
+}
+
+// EnableScheduler makes this SwKit's scene scheduler startable and gives it
+// the clock state of the previous generation (the zero ScheduleHandover at
+// process start). Call it before Setup. Only the daemon calls it, on every
+// config it sets up (start and reload); the standalone TUI does not, so two
+// programs never fire the same schedule (Q16): there the schedules are shown
+// as forecasts.
+func (sw *SwKit) EnableScheduler(inherited ScheduleHandover) {
+	sw.schedulerEnabled = true
+	sw.schedulerInherited = nil
+	if inherited.ok {
+		st := inherited.state
+		sw.schedulerInherited = &st
+	}
+}
+
+// StartScheduler starts the scene scheduler built by Setup: it becomes
+// running once its first clock sample is recorded (before this returns).
+// Cancelling ctx stops it as StopScheduler does. It does nothing unless
+// EnableScheduler was called before Setup.
+func (sw *SwKit) StartScheduler(ctx context.Context) {
+	if !sw.schedulerEnabled || sw.scheduler == nil {
+		return
+	}
+	sw.scheduler.Start(ctx)
+}
+
+// StopScheduler stops the scene scheduler synchronously (nothing is selected
+// after it returns, and every occurrence not yet selected is logged as
+// dropped) and returns its clock state for the next generation. It is
+// idempotent. Reload and every shutdown path call it first, before
+// cancelling the services. A SwKit whose Setup did not build a scheduler
+// hands on the state it inherited.
+func (sw *SwKit) StopScheduler() ScheduleHandover {
+	if sw.scheduler == nil {
+		if sw.schedulerInherited != nil {
+			return ScheduleHandover{state: *sw.schedulerInherited, ok: true}
+		}
+		return ScheduleHandover{}
+	}
+	return ScheduleHandover{state: sw.scheduler.Stop(), ok: true}
+}
+
+// SchedulerDone is closed once the scheduler's loop goroutine has exited
+// (immediately after StopScheduler; the loop does no device I/O). It is
+// closed already when there is no loop.
+func (sw *SwKit) SchedulerDone() <-chan struct{} {
+	if sw.scheduler == nil {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	return sw.scheduler.Done()
+}
+
+// SchedulerStatus is the scheduler-wide status shown in the UIs: "" when
+// there are no schedules or all is normal; ScheduleStatusNotInThisProgram
+// in a program that does not run schedules; otherwise the running
+// scheduler's status (ScheduleStatusNotRunning, …WaitingForClock,
+// …ClockWentBack or "").
+func (sw *SwKit) SchedulerStatus() string {
+	s := sw.scheduler
+	if s == nil || len(s.rules) == 0 {
+		return ""
+	}
+	if !sw.schedulerEnabled {
+		return ScheduleStatusNotInThisProgram
+	}
+	return s.Status()
 }
 
 // swkitClockHooks is a test clock for the auto-off and timed controllers.
@@ -560,6 +648,13 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 		sw.scenes = append(sw.scenes, scene)
 	}
 
+	// The scheduler's immutable rules and location (CHG-002), built from
+	// the config Preflight validated. It is started only by the daemon
+	// (StartScheduler after EnableScheduler).
+	if err := sw.buildScheduler(logger); err != nil {
+		return err
+	}
+
 	for _, button := range sw.Buttons {
 		ioName, driver, err := sw.getDriverAndNameForIo(button.EventInputName, drivers.IoTypePushEventEmitter)
 		if err != nil {
@@ -658,6 +753,30 @@ func (sw *SwKit) resolveDimmableOutputs() ([]dimmableOutputs, error) {
 	return out, nil
 }
 
+// buildScheduler turns the validated schedule entries into immutable rules
+// bound to the scenes just built and creates this generation's scheduler,
+// with a copy of the Location and the clock state inherited through
+// EnableScheduler. Nothing reads the mutable config fields afterwards.
+func (sw *SwKit) buildScheduler(logger *log.Logger) error {
+	var rules []sceneScheduleRule
+	for i, sc := range sw.Scenes {
+		for j, st := range sc.States {
+			for k, e := range st.Schedules {
+				r, err := app.ParseScheduleEntry(e)
+				if err != nil {
+					return fmt.Errorf("%s: %w", app.ScheduleEntryLabel(sc.Name, st.Name, k, e.At), err)
+				}
+				rules = append(rules, newSceneScheduleRule(sw.scenes[i], j, k, r))
+			}
+		}
+	}
+	sw.scheduler = newSceneScheduler(rules, nil, sw.Location.Clone(), logger, sw.schedulerInherited)
+	if h := sw.clockHooks; h != nil {
+		sw.scheduler.now, sw.scheduler.afterFunc = h.now, h.afterFunc
+	}
+	return nil
+}
+
 // mixedRoleAnalogOutputs finds every dimmable light with a digital power
 // output whose analog (brightness) output is the power output of an
 // analog-only dimmable light with a period (Q11), comparing the resolved
@@ -728,9 +847,13 @@ func (sw *SwKit) SetDeviceValueFor(dev Controllable, state bool, d time.Duration
 	return sw.timed.SetValueFor(dev, state, d)
 }
 
-// Close stops auto-off (bounded wait for driver calls in flight, Q13), timed
-// control and scenes, then closes the drivers.
+// Close stops the scene scheduler (normally already stopped by
+// StopScheduler; idempotent), auto-off (bounded wait for driver calls in
+// flight, Q13), timed control and scenes, then closes the drivers.
 func (sw *SwKit) Close() (err error) {
+	if sw.scheduler != nil {
+		sw.scheduler.Stop()
+	}
 	sw.autoOff.Close()
 	if sw.timed != nil {
 		sw.timed.Close()
