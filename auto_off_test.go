@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -276,11 +277,17 @@ func TestAutoOffAC4_AnalogLevelIsPower(t *testing.T) {
 	}
 }
 
+// A wall switch-off and an off reading overlapping a positive level write:
+// the reading is discarded and the deadline from the write stands. A read
+// that started before an accepted write is discarded by two rules at once:
+// writeSeq changed, and the read did not start after the write's trust
+// window (it started before the write, so before trustUntil whatever the
+// window's length). The writeSeq rule on its own is pinned by
+// TestAutoOffAC5_WriteSeq*, with writes that set no trust window.
 func TestAutoOffAC4_ReadingOverlappingLevelWriteDiscarded(t *testing.T) {
 	h := newAOHarness(t, true)
 	m := h.analog("Lamp", "fake|a_out|1", 60)
 	h.setEntries(aspec(m, 10*sec))
-	h.entry(m).trust = time.Nanosecond // isolate the writeSeq rule from the trust window
 
 	m.out.SetHardware(0) // wall switch-off
 	gate := m.out.BlockNextRead()
@@ -389,10 +396,11 @@ func TestAutoOffAC5_RejectedCommandKeepsDeadline(t *testing.T) {
 
 func TestAutoOffAC5_ReadSpanningWriteDiscarded(t *testing.T) {
 	t.Run("read starts before the write", func(t *testing.T) {
+		// Discarded by both the writeSeq and the trust rule (see
+		// TestAutoOffAC4_ReadingOverlappingLevelWriteDiscarded).
 		h := newAOHarness(t, true)
 		m := h.digital("Fan", "fake|d_out|1", false)
 		h.setEntries(dspec(m, 10*sec))
-		h.entry(m).trust = time.Nanosecond
 
 		m.out.SetHardware(true) // outside on, sampled by the read
 		gate := m.out.BlockNextRead()
@@ -978,17 +986,17 @@ func TestAutoOffAC10_BlockedReadOnOneDriverIndependent(t *testing.T) {
 		t.Fatal("expiry on the other driver did not run")
 	}
 
+	// The blocked read is counted in flight: Close waits for it, and returns
+	// at its bound, not before.
 	closed := make(chan struct{})
+	bound := h.clk.Now().Add(autoOffCloseWait)
 	go func() { h.c.Close(); close(closed) }()
-	waitFor(t, "close wait timer", func() bool {
-		select {
-		case <-closed:
-			return true
-		default:
-		}
-		h.clk.Advance(autoOffCloseWait)
-		return false
-	})
+	waitFor(t, "close wait timer", func() bool { return h.isClosed() && h.clk.HasTimerAt(bound) })
+	notReturned(t, "Close", closed)
+	h.clk.Advance(autoOffCloseWait - time.Millisecond)
+	notReturned(t, "Close before its bound", closed)
+	h.clk.Advance(time.Millisecond)
+	recv(t, "Close at its bound", closed)
 	gate.Release()
 }
 
@@ -1002,12 +1010,23 @@ func TestAutoOffAC10_SameDriverReadOneAtATime(t *testing.T) {
 		specs = append(specs, dspec(m, 10*sec))
 	}
 	h.setEntries(specs...)
+	// One counter across the members: two devices of the driver read at the
+	// same time show up as 2.
+	shared := &readConcurrency{}
+	for _, m := range ms {
+		m.shared = shared
+	}
 	// Hold A's read so B and C would overlap with it if read concurrently.
 	gate := ms[0].out.BlockNextRead()
 	h.c.Start(t.Context())
-	<-gate.Entered()
-	if ms[1].out.Reads() != 0 || ms[2].out.Reads() != 0 {
-		t.Fatal("another device on the same driver was read while one read was in progress")
+	recv(t, "A's read", gate.Entered())
+	// A reader per entry would read B and C right away; give it the chance.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ms[1].out.Reads() != 0 || ms[2].out.Reads() != 0 || shared.max.Load() > 1 {
+			t.Fatal("another device on the same driver was read while one read was in progress")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	gate.Release()
 	waitFor(t, "several passes", func() bool {
@@ -1021,6 +1040,9 @@ func TestAutoOffAC10_SameDriverReadOneAtATime(t *testing.T) {
 		if n := m.maxReading.Load(); n > 1 {
 			t.Fatalf("%s read %d at a time", m.name, n)
 		}
+	}
+	if n := shared.max.Load(); n > 1 {
+		t.Fatalf("%d reads on one driver at a time", n)
 	}
 	h.c.Close()
 }
@@ -1291,4 +1313,279 @@ func TestAutoOffAnalogExpiryRemembersLevel(t *testing.T) {
 			t.Fatal("a superseded expiry read the level")
 		}
 	})
+}
+
+// ---- review: rules each pinned by a focused test ----
+
+func TestAutoOffAC3_OffBeforeExpiryCancelsAnalog(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 0)
+	h.setEntries(aspec(m, 10*sec))
+
+	m.SetValue(true)
+	h.clk.Advance(4 * sec)
+	m.SetValue(false)
+	h.wantDeadline(m, -1)
+	h.clk.Advance(time.Minute)
+	if got, want := h.ahist(m), "100@0s 0@4s"; got != want {
+		t.Fatalf("writes = %q, want %q (nothing at the old deadline)", got, want)
+	}
+	if n := h.clk.Pending(); n != 0 {
+		t.Fatalf("%d timers left", n)
+	}
+}
+
+// writeSeq rule on its own: a rejected command sets no trust window, so only
+// writeSeq can keep out a reading whose read started before it. Deadline
+// from a first sighting (no trust window); a read samples "off" and is held;
+// the light is switched on from outside; a command is rejected; the held
+// "off" reading must not clear the deadline.
+func TestAutoOffAC5_WriteSeqRejectedCommandInvalidatesRead(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", true)
+	h.setEntries(dspec(m, 10*sec))
+	h.observe(m)
+	h.wantDeadline(m, 10*sec)
+
+	m.out.SetHardware(false)
+	gate := m.out.BlockNextRead()
+	done := make(chan struct{})
+	go func() { h.observe(m); close(done) }()
+	recv(t, "read", gate.Entered()) // sampled "off"
+	m.out.SetHardware(true)
+	m.out.SetWriteError(errors.New("rejected"))
+	if _, err := h.c.setPower(m, true); err == nil {
+		t.Fatal("command not rejected")
+	}
+	gate.Release()
+	recv(t, "observe", done)
+	h.wantDeadline(m, 10*sec)
+}
+
+// AC5: a read that started before a write and returns while the write is
+// still inside the driver is discarded.
+func TestAutoOffAC5_ReadReturningDuringWriteDiscarded(t *testing.T) {
+	t.Run("rejected write", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.digital("Fan", "fake|d_out|1", true)
+		h.setEntries(dspec(m, 10*sec))
+		h.observe(m) // deadline 10, no trust window
+		m.out.SetHardware(false)
+
+		rg := m.out.BlockNextRead()
+		done := make(chan struct{})
+		go func() { h.observe(m); close(done) }()
+		recv(t, "read", rg.Entered()) // sampled "off"
+		m.out.SetWriteError(errors.New("rejected"))
+		wg := m.out.BlockNextWrite()
+		cmd := make(chan error, 1)
+		go func() { _, err := h.c.setPower(m, true); cmd <- err }()
+		recv(t, "write", wg.Entered())
+		rg.Release()
+		recv(t, "observe", done) // returned during the write
+		h.wantDeadline(m, 10*sec)
+		wg.Release()
+		if err := recv(t, "command", cmd); err == nil {
+			t.Fatal("command not rejected")
+		}
+		h.wantDeadline(m, 10*sec)
+	})
+	t.Run("accepted write", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.digital("Fan", "fake|d_out|1", true) // on, not yet observed
+
+		h.setEntries(dspec(m, 10*sec))
+		rg := m.out.BlockNextRead()
+		done := make(chan struct{})
+		go func() { h.observe(m); close(done) }()
+		recv(t, "read", rg.Entered()) // sampled "on"
+		wg := m.out.BlockNextWrite()
+		cmd := make(chan error, 1)
+		go func() { _, err := h.c.setPower(m, false); cmd <- err }()
+		recv(t, "write", wg.Entered())
+		rg.Release()
+		recv(t, "observe", done)
+		h.wantDeadline(m, -1) // the "on" reading armed nothing
+		wg.Release()
+		if err := recv(t, "command", cmd); err != nil {
+			t.Fatal(err)
+		}
+		h.wantDeadline(m, -1)
+		if n := h.clk.Pending(); n != 0 {
+			t.Fatalf("%d timers", n)
+		}
+	})
+}
+
+func TestAutoOffObserveDiscardsReadAfterCancel(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", true) // on, no deadline yet
+	h.setEntries(dspec(m, 10*sec))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	gate := m.out.BlockNextRead()
+	done := make(chan struct{})
+	go func() { h.c.observe(ctx, h.entry(m)); close(done) }()
+	recv(t, "read", gate.Entered())
+	cancel()
+	gate.Release()
+	recv(t, "observe", done)
+	h.wantDeadline(m, -1)
+	if n := h.clk.Pending(); n != 0 {
+		t.Fatalf("%d timers from a cancelled read", n)
+	}
+}
+
+// The no-op path of an analog-only "on" checks closed after its
+// preliminary read: Close during that read arms no timer.
+func TestAutoOffAC9_AnalogNoopOnAfterCloseArmsNothing(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 60) // already on: the on is a no-op
+	h.setEntries(aspec(m, 10*sec))
+
+	gate := m.out.BlockNextRead()
+	res := make(chan error, 1)
+	go func() { _, err := h.c.setPower(m, true); res <- err }()
+	recv(t, "preliminary read", gate.Entered())
+	closed := make(chan struct{})
+	go func() { h.c.Close(); close(closed) }()
+	waitFor(t, "closed", h.isClosed)
+	gate.Release()
+	if err := recv(t, "command", res); !errors.Is(err, errAutoOffClosed) {
+		t.Fatalf("command: %v, want errAutoOffClosed", err)
+	}
+	recv(t, "Close", closed)
+	h.wantDeadline(m, -1)
+	if n := h.clk.Pending(); n != 0 {
+		t.Fatalf("%d timers armed after Close", n)
+	}
+}
+
+// Relative brightness inside the trust window of an accepted off starts
+// from off, although the reading still shows the old level.
+func TestAutoOffAC4_RelativeBrightnessFromTrustedOff(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 60)
+	m.out.SetLag(time.Minute) // still reads 60 after the off
+	h.setEntries(aspec(m, time.Minute))
+
+	m.SetValue(false)
+	h.clk.Advance(5 * sec) // past the pending-level window, inside the trust window
+	if _, err := h.c.adjustLevelPct(m, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := h.ahist(m), "0@0s 10@5s"; got != want {
+		t.Fatalf("writes = %q, want %q (starts from off)", got, want)
+	}
+}
+
+// Relative brightness starts from the entry's pending level while the
+// driver has not read it back yet.
+func TestAutoOffAC4_RelativeBrightnessFromPendingLevel(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 0)
+	m.out.SetLag(time.Minute) // still reads 0
+	h.setEntries(aspec(m, time.Minute))
+
+	h.c.setLevelPct(m, 40)
+	h.clk.Advance(1 * sec)
+	if _, err := h.c.adjustLevelPct(m, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := h.ahist(m), "40@0s 50@1s"; got != want {
+		t.Fatalf("writes = %q, want %q (starts from the pending 40)", got, want)
+	}
+}
+
+func TestAutoOffToggleUnknownStateDoesNothing(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", false)
+	h.setEntries(dspec(m, 10*sec))
+	m.out.SetReadError(errors.New("unreadable"))
+	if handled, err := h.c.toggle(m); !handled || err == nil {
+		t.Fatalf("toggle = %v, %v; want the read error", handled, err)
+	}
+	if n := m.out.Calls(); n != 0 {
+		t.Fatalf("%d writes on an unknown state", n)
+	}
+	h.wantDeadline(m, -1)
+}
+
+// The pending-level window (analogPendingTimeout) starts when the level
+// write returns, not when it was admitted.
+func TestAutoOffAC4_PendingLevelWindowStartsAtResult(t *testing.T) {
+	h := newAOHarness(t, true)
+	a := h.analog("A", "fake|a_out|1", 0)
+	b := h.analogOn("B", a.out)
+	a.out.SetLag(time.Minute) // the reading stays at 0
+	h.setEntries(aspec(a, time.Minute), aspec(b, 0))
+
+	gate := a.out.BlockNextWrite()
+	res := make(chan error, 1)
+	go func() { _, err := h.c.setLevelPct(a, 40); res <- err }()
+	recv(t, "write", gate.Entered())
+	h.clk.Advance(5 * sec) // the write takes 5 s
+	gate.Release()
+	if err := recv(t, "level write", res); err != nil {
+		t.Fatal(err)
+	}
+	h.clk.Advance(2 * sec) // 7 s after admission, 2 s after the result
+	b.SetValue(true)
+	if got, want := h.ahist(a), "40@5s"; got != want {
+		t.Fatalf("writes = %q, want %q (the pending 40 still decides)", got, want)
+	}
+}
+
+// A rejected level write rolls the entry's pending level back.
+func TestAutoOffAC4_RejectedLevelWriteRollsBackPending(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 0)
+	h.setEntries(aspec(m, time.Minute))
+
+	m.out.SetWriteError(errors.New("rejected"))
+	if _, err := h.c.setLevelPct(m, 70); err == nil {
+		t.Fatal("level write not rejected")
+	}
+	m.out.SetWriteError(nil)
+	m.SetValue(true) // reads 0, nothing pending: written
+	if n := m.out.Calls(); n != 2 || m.out.Hardware() == 0 {
+		t.Fatalf("setter calls = %d, hardware %d; want the on written", n, m.out.Hardware())
+	}
+}
+
+// Each reader pauses 500 ms between passes.
+func TestAutoOffObservationInterval(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", false)
+	h.setEntries(dspec(m, 10*sec))
+	h.c.Start(t.Context())
+	defer h.c.Close()
+
+	waitFor(t, "first pass", func() bool { return m.out.Reads() == 1 && h.clk.Pending() == 1 })
+	at, _ := h.clk.NextDue()
+	if d := at.Sub(h.clk.Now()); d != 500*time.Millisecond {
+		t.Fatalf("next pass in %v, want 500ms", d)
+	}
+	h.clk.Advance(500 * time.Millisecond)
+	waitFor(t, "second pass", func() bool { return m.out.Reads() == 2 })
+}
+
+// Close stops the readers: once Start ran, no timer is left after Close.
+func TestAutoOffCloseStopsReaders(t *testing.T) {
+	h := newAOHarness(t, true)
+	a := h.digital("A", "fake|d_out|1", false)
+	b := h.digital("B", "shelly|d_out|1", false)
+	sa, sb := dspec(a, 10*sec), dspec(b, 10*sec)
+	sb.Driver = "shelly"
+	h.setEntries(sa, sb)
+	h.c.Start(t.Context())
+	waitFor(t, "readers waiting", func() bool { return h.clk.Pending() == 2 })
+	h.c.Close()
+	waitFor(t, "readers stopped", func() bool { return h.clk.Pending() == 0 })
+	reads := a.out.Reads() + b.out.Reads()
+	h.clk.Advance(time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	if n := a.out.Reads() + b.out.Reads(); n != reads {
+		t.Fatalf("%d reads after Close", n-reads)
+	}
 }

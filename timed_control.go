@@ -48,6 +48,9 @@ type timedController struct {
 	// testHookBeforeRegister, when set, runs after the write result is
 	// published and before the revert is registered.
 	testHookBeforeRegister func()
+	// testHookBeforeDeviceLock, when set, runs in the unmanaged path just
+	// before the per-device lock is taken.
+	testHookBeforeDeviceLock func()
 }
 
 type pendingRevert struct {
@@ -154,6 +157,9 @@ func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
 func (tc *timedController) setValueForDevice(dev Controllable, state bool, d time.Duration) {
 	name := dev.Name()
 	dm := tc.deviceLock(dev)
+	if hook := tc.testHookBeforeDeviceLock; hook != nil {
+		hook()
+	}
 	dm.Lock()
 	defer dm.Unlock()
 

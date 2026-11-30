@@ -268,13 +268,26 @@ func TestAutoOffAC8_UnmanagedOverlapWaitsAndInherits(t *testing.T) {
 			gate := m.out.BlockNextWrite()
 			first := make(chan error, 1)
 			go func() { first <- h.tc.SetValueFor(m, true, 10*sec) }()
-			<-gate.Entered()
+			recv(t, "first write", gate.Entered())
+			// Barrier: the second request has reached the device lock.
+			atLock := make(chan struct{})
+			h.tc.testHookBeforeDeviceLock = func() { close(atLock) }
+			readGate := m.out.BlockNextRead()
 			second := make(chan error, 1)
 			go func() { second <- h.tc.SetValueFor(m, false, 10*sec) }()
-			// The second cannot pass the device lock while the first writes.
+			recv(t, "second at the device lock", atLock)
+			// The second cannot pass the device lock while the first writes:
+			// past it, it would read the prior state (no revert registered
+			// yet) and write.
+			select {
+			case <-readGate.Entered():
+				t.Fatal("the second request read the state while the first was writing")
+			case <-time.After(50 * time.Millisecond):
+			}
 			if n := m.out.Calls(); n != 1 {
 				t.Fatalf("%d setter calls while the first write is held", n)
 			}
+			readGate.Release()
 			gate.Release()
 			recv(t, "first", first)
 			recv(t, "second", second)
@@ -352,4 +365,182 @@ func TestAutoOffAC9_UnmanagedTimedHeldInWriteRegistersNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A set_for paused after its write result and before revert registration,
+// with only one of the two controllers closed in between: registration
+// checks both closed flags, so neither alone lets a revert through. The
+// write stands, and the refusal is logged at Warn.
+func TestAutoOffAC9_SetForPausedBeforeRegisterCloseOne(t *testing.T) {
+	for _, closeController := range []bool{true, false} {
+		name := "timed controller only"
+		if closeController {
+			name = "auto-off controller only"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newAOHarness(t, true)
+			m := h.digital("Fan", "fake|d_out|1", false)
+			h.setEntries(dspec(m, time.Minute))
+
+			paused := make(chan struct{})
+			proceed := make(chan struct{})
+			h.tc.testHookBeforeRegister = func() {
+				close(paused)
+				<-proceed
+			}
+			res := make(chan error, 1)
+			go func() { res <- h.tc.SetValueFor(m, true, 10*sec) }()
+			recv(t, "paused", paused)
+			closed := make(chan struct{})
+			if closeController {
+				go func() { h.c.Close(); close(closed) }() // waits for the slot holder
+				waitFor(t, "closed", h.isClosed)
+			} else {
+				h.tc.Close()
+				close(closed)
+			}
+			close(proceed)
+			if err := recv(t, "set_for", res); err != nil {
+				t.Fatalf("set_for: %v (the write landed)", err)
+			}
+			recv(t, "Close", closed)
+			if h.c.pendingRevertOf(h.entry(m)) != nil {
+				t.Fatal("revert registered after Close")
+			}
+			if n := h.warnCount("no revert registered"); n != 1 {
+				t.Fatalf("%d warnings, want 1", n)
+			}
+			if closeController {
+				if n := h.clk.Pending(); n != 0 {
+					t.Fatalf("%d timers left", n)
+				}
+				return
+			}
+			// Only the deadline of the accepted on remains; nothing at T.
+			if n := h.clk.Pending(); n != 1 {
+				t.Fatalf("%d timers, want only the auto-off deadline", n)
+			}
+			h.clk.Advance(30 * sec)
+			if got, want := h.dhist(m), "on@0s"; got != want {
+				t.Fatalf("writes = %q, want %q (no revert)", got, want)
+			}
+		})
+	}
+}
+
+// Closing either controller cancels an already registered managed revert.
+func TestAutoOffAC9_CloseCancelsRegisteredRevert(t *testing.T) {
+	for _, closeController := range []bool{true, false} {
+		name := "timed controller only"
+		if closeController {
+			name = "auto-off controller only"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newAOHarness(t, true)
+			m := h.digital("Fan", "fake|d_out|1", false)
+			h.setEntries(dspec(m, time.Minute))
+			if err := h.tc.SetValueFor(m, true, 10*sec); err != nil {
+				t.Fatal(err)
+			}
+			if closeController {
+				h.c.Close()
+			} else {
+				h.tc.Close()
+			}
+			if h.c.pendingRevertOf(h.entry(m)) != nil {
+				t.Fatal("revert kept after Close")
+			}
+			want := 1 // the auto-off deadline
+			if closeController {
+				want = 0
+			}
+			if n := h.clk.Pending(); n != want {
+				t.Fatalf("%d timers, want %d", n, want)
+			}
+			h.clk.Advance(30 * sec)
+			if got, want := h.dhist(m), "on@0s"; got != want {
+				t.Fatalf("writes = %q, want %q (no revert)", got, want)
+			}
+		})
+	}
+}
+
+// A plain off command keeps the pending timed revert (only an expiry's
+// accepted off removes it).
+func TestAutoOffAC8_PlainOffKeepsRevert(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.digital("Fan", "fake|d_out|1", false)
+	h.setEntries(dspec(m, time.Minute))
+	if err := h.tc.SetValueFor(m, true, 10*sec); err != nil {
+		t.Fatal(err)
+	}
+	h.clk.Advance(2 * sec)
+	m.SetValue(false)
+	if h.c.pendingRevertOf(h.entry(m)) == nil {
+		t.Fatal("off command removed the revert")
+	}
+	h.clk.Advance(8 * sec)
+	if got, want := h.dhist(m), "on@0s off@2s off@10s"; got != want {
+		t.Fatalf("writes = %q, want %q", got, want)
+	}
+}
+
+// A revert callback whose token was replaced writes nothing. The fake clock
+// removes cancelled timers, so the stale callback is driven explicitly.
+func TestAutoOffAC8_StaleRevertTokenWritesNothing(t *testing.T) {
+	t.Run("managed", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.digital("Fan", "fake|d_out|1", false)
+		h.setEntries(dspec(m, time.Minute))
+		e := h.entry(m)
+		if err := h.tc.SetValueFor(m, true, 10*sec); err != nil {
+			t.Fatal(err)
+		}
+		stale := h.c.pendingRevertOf(e).token
+		h.clk.Advance(2 * sec)
+		if err := h.tc.SetValueFor(m, true, 10*sec); err != nil {
+			t.Fatal(err)
+		}
+		calls := m.out.Calls()
+		h.tc.fireManagedRevert(e, stale)
+		if m.out.Calls() != calls {
+			t.Fatal("a stale revert wrote")
+		}
+		if r := h.c.pendingRevertOf(e); r == nil || r.token == stale {
+			t.Fatal("a stale revert removed the current one")
+		}
+		h.clk.Advance(10 * sec)
+		if got, want := h.dhist(m), "on@0s on@2s off@12s"; got != want {
+			t.Fatalf("writes = %q, want %q", got, want)
+		}
+	})
+	t.Run("unmanaged", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.digital("Fan", "fake|d_out|1", false)
+		h.setEntries(dspec(m, 0)) // no entry
+		pendingToken := func() uint64 {
+			h.tc.mu.Lock()
+			defer h.tc.mu.Unlock()
+			if p := h.tc.pending[m]; p != nil {
+				return p.token
+			}
+			return 0
+		}
+		h.tc.SetValueFor(m, true, 10*sec)
+		stale := pendingToken()
+		h.clk.Advance(2 * sec)
+		h.tc.SetValueFor(m, true, 10*sec)
+		calls := m.out.Calls()
+		h.tc.fireDeviceRevert(m, stale)
+		if m.out.Calls() != calls {
+			t.Fatal("a stale revert wrote")
+		}
+		if tok := pendingToken(); tok == 0 || tok == stale {
+			t.Fatal("a stale revert removed the current one")
+		}
+		h.clk.Advance(10 * sec)
+		if got, want := h.dhist(m), "on@0s on@2s off@12s"; got != want {
+			t.Fatalf("writes = %q, want %q", got, want)
+		}
+	})
 }

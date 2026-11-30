@@ -129,6 +129,31 @@ func (c *aoClock) TakeDue(d time.Duration) []func() {
 	return fs
 }
 
+// NextDue is the due time of the earliest scheduled timer (false if none).
+func (c *aoClock) NextDue() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var best time.Time
+	for i, x := range c.timers {
+		if i == 0 || x.at.Before(best) {
+			best = x.at
+		}
+	}
+	return best, len(c.timers) > 0
+}
+
+// HasTimerAt reports whether a timer is scheduled exactly at t.
+func (c *aoClock) HasTimerAt(t time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, x := range c.timers {
+		if x.at.Equal(t) {
+			return true
+		}
+	}
+	return false
+}
+
 // Pending counts scheduled timers.
 func (c *aoClock) Pending() int {
 	c.mu.Lock()
@@ -159,6 +184,18 @@ func recv[T any](t *testing.T, what string, ch <-chan T) T {
 		t.Fatalf("timed out waiting for %s", what)
 		var zero T
 		return zero
+	}
+}
+
+// notReturned fails the test if ch is closed within a short real-time wait.
+// It shows that a call is blocked; it cannot make a passing test fail by
+// timing, only miss a bug on a heavily loaded machine.
+func notReturned(t *testing.T, what string, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+		t.Fatalf("%s returned early", what)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
@@ -322,7 +359,27 @@ type testPowerMember struct {
 
 	reading    atomic.Int32 // concurrent rawPowerState calls in progress
 	maxReading atomic.Int32
+	// shared, when set, also counts rawPowerState calls across members (to
+	// see two devices of one driver read at the same time).
+	shared *readConcurrency
 }
+
+// readConcurrency counts concurrent reads and their maximum.
+type readConcurrency struct {
+	cur, max atomic.Int32
+}
+
+func (r *readConcurrency) enter() {
+	n := r.cur.Add(1)
+	for {
+		mx := r.max.Load()
+		if n <= mx || r.max.CompareAndSwap(mx, n) {
+			return
+		}
+	}
+}
+
+func (r *readConcurrency) leave() { r.cur.Add(-1) }
 
 var (
 	_ autoOffMember = (*testPowerMember)(nil)
@@ -341,6 +398,10 @@ func (m *testPowerMember) rawPowerState() (bool, error) {
 		}
 	}
 	defer m.reading.Add(-1)
+	if m.shared != nil {
+		m.shared.enter()
+		defer m.shared.leave()
+	}
 	return m.out.GetState()
 }
 func (m *testPowerMember) GetState() (bool, error) { return m.out.GetState() }
