@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync"
@@ -489,6 +490,22 @@ func (r scheduleResolver) mayReach(rule app.ScheduleRule, d civilDate, lo, hi ti
 // the offset on both sides), and the instants found are then filtered. A sun
 // rule without a site gives noteNoLocation. OnlyFromOff plays no part.
 func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int) ([]time.Time, string) {
+	out, note, _ := r.forecastCtx(context.Background(), rule, after, n)
+	return out, note
+}
+
+// forecastCtx is forecast that checks ctx before each anchor date it
+// resolves and stops with ctx's error once it is done (the preview endpoint
+// passes the request's context, so an abandoned request stops computing).
+func (r scheduleResolver) forecastCtx(ctx context.Context, rule app.ScheduleRule, after time.Time, n int) ([]time.Time, string, error) {
+	out, note := r.forecastLoop(ctx, rule, after, n)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return out, note, nil
+}
+
+func (r scheduleResolver) forecastLoop(ctx context.Context, rule app.ScheduleRule, after time.Time, n int) ([]time.Time, string) {
 	if n <= 0 {
 		return nil, ""
 	}
@@ -518,6 +535,9 @@ func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int
 	var out []time.Time
 	if rule.Date.Yearly() {
 		for y := first.year; y <= last.year && len(out) < n; y++ {
+			if ctx.Err() != nil {
+				return nil, ""
+			}
 			d := civilDate{y, rule.Date.Month, rule.Date.Day}
 			if d.before(first) || last.before(d) {
 				continue
@@ -532,6 +552,9 @@ func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int
 		return out, ""
 	}
 	for d := first; !last.before(d) && len(out) < n; d = d.addDays(1) {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
 		if at, ok, _ := r.occurrence(rule, d); ok && in(at) {
 			out = append(out, at)
 		}

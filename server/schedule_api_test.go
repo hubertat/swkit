@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -119,7 +120,7 @@ type previewProvider struct {
 	err   error
 }
 
-func (p *previewProvider) PreviewSchedule(e app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
+func (p *previewProvider) PreviewSchedule(_ context.Context, e app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
 	p.calls++
 	p.entry, p.draft = e, draft
 	return p.res, p.err
@@ -212,5 +213,36 @@ func TestScheduleAC12_PreviewHandler(t *testing.T) {
 	plain, _ := NewWebServerWithConfig(&fakeStateProvider{}, 0, log.New(nil), WebServerOptions{})
 	if code, _ := getPreview(t, plain, "at=08:00"); code != 503 {
 		t.Errorf("without the capability: status %d, want 503", code)
+	}
+}
+
+// Review finding 11: a query that does not decode is a 400, never a
+// forecast of what was left of it (here the date filter would be lost).
+// Review findings 3 and 4: the response carries the controller's "now",
+// and a busy or cancelled forecast is a 503.
+func TestSchedulePreviewHandler_MalformedQueryNowAndBusy(t *testing.T) {
+	p := &previewProvider{res: app.SchedulePreview{Zone: "CET", Now: time.Date(2026, 11, 30, 9, 15, 30, 0, cet)}}
+	ws, err := NewWebServerWithConfig(p, 0, log.New(nil), WebServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := getPreview(t, ws, "at=08:00&date=12-2%zz")
+	if msg, _ := body["error"].(string); code != 400 || !strings.Contains(msg, "malformed query") {
+		t.Errorf("malformed escape: status %d body %v, want 400", code, body)
+	}
+	if p.calls != 0 {
+		t.Errorf("the provider was called for a malformed query (entry %+v)", p.entry)
+	}
+
+	code, body = getPreview(t, ws, "at=08:00")
+	if code != 200 || body["now"] != "2026-11-30T09:15:30+01:00" {
+		t.Errorf("status %d now %v, want the controller's now", code, body["now"])
+	}
+
+	for _, e := range []error{app.ErrSchedulePreviewBusy, context.Canceled} {
+		p.err = e
+		if code, body := getPreview(t, ws, "at=08:00"); code != 503 || body["error"] != e.Error() {
+			t.Errorf("%v: status %d body %v, want 503", e, code, body)
+		}
 	}
 }

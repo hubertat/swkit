@@ -31,7 +31,38 @@ type SwKitProvider struct {
 	// hookResolved, when set (tests only), runs in GetState and
 	// PreviewSchedule right after the SwKit was resolved and p.mu released.
 	hookResolved func()
+	// hookPreviewSlot, when set (tests only), runs in PreviewSchedule while
+	// it holds a forecast slot, before the forecast.
+	hookPreviewSlot func()
+
+	// The preview's work budget (see PreviewSchedule): at most
+	// previewSlots forecasts run at once, and draft sites share a small
+	// bounded set of resolvers (with their sun caches).
+	previewOnce   sync.Once
+	previewSem    chan struct{}
+	previewMu     sync.Mutex
+	previewDrafts []previewDraft // oldest first, at most previewDraftCap
 }
+
+// previewDraft is a resolver for one draft site, kept across requests.
+type previewDraft struct {
+	loc      *time.Location
+	lat, lon float64
+	res      scheduleResolver
+}
+
+const (
+	// previewSlots bounds concurrent preview forecasts. A cold sun
+	// forecast at a polar site can compute a year of crossings; the
+	// endpoint is unauthenticated, so requests beyond this wait.
+	previewSlots = 2
+	// previewDraftCap bounds the draft-site resolvers kept for reuse.
+	previewDraftCap = 4
+)
+
+// previewSlotWait is how long a preview waits for a forecast slot before
+// it gives up with app.ErrSchedulePreviewBusy (a var for tests).
+var previewSlotWait = 2 * time.Second
 
 // NewStateProvider creates a new state provider for the given SwKit instance
 func NewStateProvider(sw *SwKit) *SwKitProvider {
@@ -655,7 +686,7 @@ func fillSceneSchedule(ds *app.DeviceState, sw *SwKit, sc *Scene) {
 // running generation was set up with (not the config the provider may have
 // saved since). The SwKit is resolved once, so a preview during a reload
 // sees one generation. Errors are the shared validators' messages.
-func (p *SwKitProvider) PreviewSchedule(entry app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
+func (p *SwKitProvider) PreviewSchedule(ctx context.Context, entry app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
 	p.mu.RLock()
 	sw := p.sw
 	p.mu.RUnlock()
@@ -672,7 +703,7 @@ func (p *SwKitProvider) PreviewSchedule(entry app.ScheduleEntry, draft *app.Loca
 		if errs := app.ValidateLocation(draft); len(errs) > 0 {
 			return app.SchedulePreview{}, errors.Join(errs...)
 		}
-		res = newScheduleResolver(res.loc, draft)
+		res = p.draftResolver(res, draft)
 	}
 	rule, err := app.ParseScheduleEntry(app.NormalizeScheduleEntry(entry))
 	if err != nil {
@@ -687,14 +718,72 @@ func (p *SwKitProvider) PreviewSchedule(entry app.ScheduleEntry, draft *app.Loca
 		return app.SchedulePreview{}, err
 	}
 
+	release, err := p.acquirePreviewSlot(ctx)
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	defer release()
+	if p.hookPreviewSlot != nil {
+		p.hookPreviewSlot()
+	}
+
 	t := now().Round(0)
-	occ, note := res.forecast(rule, t, 3)
-	out := app.SchedulePreview{Occurrences: make([]time.Time, 0, len(occ)), Note: note}
+	occ, note, err := res.forecastCtx(ctx, rule, t, 3)
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	out := app.SchedulePreview{Occurrences: make([]time.Time, 0, len(occ)), Note: note, Now: t.In(res.loc)}
 	for _, o := range occ {
 		out.Occurrences = append(out.Occurrences, o.In(res.loc))
 	}
 	out.Zone, _ = t.In(res.loc).Zone()
 	return out, nil
+}
+
+// acquirePreviewSlot waits for one of the previewSlots forecast slots: it
+// gives up with ctx's error when the request is cancelled and with
+// app.ErrSchedulePreviewBusy after previewSlotWait. release frees the slot.
+func (p *SwKitProvider) acquirePreviewSlot(ctx context.Context) (release func(), err error) {
+	p.previewOnce.Do(func() { p.previewSem = make(chan struct{}, previewSlots) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(previewSlotWait)
+	defer timer.Stop()
+	select {
+	case p.previewSem <- struct{}{}:
+		return func() { <-p.previewSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, app.ErrSchedulePreviewBusy
+	}
+}
+
+// draftResolver returns the resolver for a draft site in active's zone:
+// active itself when the draft is the active site, otherwise one of the
+// previewDraftCap resolvers kept for recent drafts (keyed by zone and
+// coordinates, -0 read as 0), so repeated previews of one draft share a sun
+// cache instead of recomputing it per request. The oldest is dropped.
+func (p *SwKitProvider) draftResolver(active scheduleResolver, draft *app.Location) scheduleResolver {
+	lat, lon, _ := draft.Coordinates()
+	lat, lon = lat+0, lon+0 // -0 -> 0
+	if active.hasSite && active.lat == lat && active.lon == lon {
+		return active
+	}
+	p.previewMu.Lock()
+	defer p.previewMu.Unlock()
+	for _, d := range p.previewDrafts {
+		if d.loc == active.loc && d.lat == lat && d.lon == lon {
+			return d.res
+		}
+	}
+	res := newScheduleResolver(active.loc, &app.Location{Latitude: &lat, Longitude: &lon})
+	if len(p.previewDrafts) >= previewDraftCap {
+		p.previewDrafts = append(p.previewDrafts[:0:0], p.previewDrafts[1:]...)
+	}
+	p.previewDrafts = append(p.previewDrafts, previewDraft{loc: active.loc, lat: lat, lon: lon, res: res})
+	return res
 }
 
 func isOutputHealthy(output drivers.DigitalOutput) bool {

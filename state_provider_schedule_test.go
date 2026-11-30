@@ -170,7 +170,7 @@ func TestScheduleAC12_StateReadAndPreviewSeeOneGeneration(t *testing.T) {
 			if kind == "state" {
 				r.st = p.GetState()
 			} else {
-				r.pre, r.err = p.PreviewSchedule(sunset, nil)
+				r.pre, r.err = p.PreviewSchedule(context.Background(), sunset, nil)
 			}
 			done <- r
 		}()
@@ -200,7 +200,7 @@ func TestScheduleAC12_StateReadAndPreviewSeeOneGeneration(t *testing.T) {
 		if r.err != nil || !reflect.DeepEqual(r.pre.Occurrences, wantA) {
 			t.Errorf("preview during the reload = %v %v, want generation A's %v", r.pre.Occurrences, r.err, wantA)
 		}
-		if after, _ := p.PreviewSchedule(sunset, nil); !reflect.DeepEqual(after.Occurrences, wantB) {
+		if after, _ := p.PreviewSchedule(context.Background(), sunset, nil); !reflect.DeepEqual(after.Occurrences, wantB) {
 			t.Errorf("preview after the reload = %v, want generation B's %v", after.Occurrences, wantB)
 		}
 	}
@@ -224,7 +224,7 @@ func TestScheduleAC12_PreviewDraftActiveNotesAndErrors(t *testing.T) {
 	p := NewStateProvider(sw)
 
 	sunset := app.ScheduleEntry{At: "sunset-30m"}
-	got, err := p.PreviewSchedule(sunset, nil)
+	got, err := p.PreviewSchedule(context.Background(), sunset, nil)
 	want, _ := scheduleForecast(time.Local, active, mustRule(t, sunset), now, 3)
 	if err != nil || len(got.Occurrences) != 3 || !reflect.DeepEqual(got.Occurrences, want) {
 		t.Fatalf("active location: %v %v, want %v", got.Occurrences, err, want)
@@ -239,7 +239,7 @@ func TestScheduleAC12_PreviewDraftActiveNotesAndErrors(t *testing.T) {
 	}
 
 	madrid := &app.Location{Latitude: fptr(40.4168), Longitude: fptr(-3.7038)}
-	got, _ = p.PreviewSchedule(sunset, madrid)
+	got, _ = p.PreviewSchedule(context.Background(), sunset, madrid)
 	want, _ = scheduleForecast(time.Local, madrid, mustRule(t, sunset), now, 3)
 	if !reflect.DeepEqual(got.Occurrences, want) {
 		t.Errorf("draft location: %v, want %v", got.Occurrences, want)
@@ -273,7 +273,7 @@ func TestScheduleAC12_PreviewDraftActiveNotesAndErrors(t *testing.T) {
 		{"polar yearly, none in 8 years", app.ScheduleEntry{At: "sunset", Date: "06-21"}, pole, time.Time{}, "none in the next 8 years"},
 		{"OnlyFromOff still forecast", app.ScheduleEntry{At: "08:00", OnlyFromOff: true}, nil, localAt(8, 0, 0), ""},
 	} {
-		got, err := p.PreviewSchedule(tc.entry, tc.draft)
+		got, err := p.PreviewSchedule(context.Background(), tc.entry, tc.draft)
 		if err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
@@ -304,12 +304,12 @@ func TestScheduleAC12_PreviewDraftActiveNotesAndErrors(t *testing.T) {
 		{p, app.ScheduleEntry{At: "sunset"}, &app.Location{Latitude: fptr(91), Longitude: fptr(0)}, "Location.Latitude 91 out of range"},
 		{pNoLoc, app.ScheduleEntry{At: "sunset"}, nil, "needs the controller's Location"},
 	} {
-		if _, err := tc.p.PreviewSchedule(tc.entry, tc.draft); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := tc.p.PreviewSchedule(context.Background(), tc.entry, tc.draft); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%+v: error %v, want %q", tc.entry, err, tc.want)
 		}
 	}
 	// A clock rule needs no location.
-	if got, err := pNoLoc.PreviewSchedule(app.ScheduleEntry{At: "08:00"}, nil); err != nil || len(got.Occurrences) != 3 {
+	if got, err := pNoLoc.PreviewSchedule(context.Background(), app.ScheduleEntry{At: "08:00"}, nil); err != nil || len(got.Occurrences) != 3 {
 		t.Errorf("clock rule without a location: %v %v", got.Occurrences, err)
 	}
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -50,12 +51,23 @@ type SchedulePreview struct {
 	Occurrences []time.Time
 	Zone        string
 	Note        string
+	// Now is the controller's clock reading the forecast was made from, in
+	// its zone: the reference a client uses to tell when the first
+	// occurrence has passed, independent of its own clock.
+	Now time.Time
 }
+
+// ErrSchedulePreviewBusy is returned by PreviewSchedule when no forecast
+// slot became free within the provider's short wait (the preview endpoint
+// answers 503).
+var ErrSchedulePreviewBusy = errors.New("schedule preview is busy, try again")
 
 // SchedulePreviewer is the optional provider capability behind GET
 // /api/schedule/preview. draft, when non-nil, is a location being edited
 // (both coordinates); nil uses the active runtime location. An error is an
-// invalid entry or location, with the shared validator's message.
+// invalid entry or location, with the shared validator's message, or, for a
+// valid request, ErrSchedulePreviewBusy or ctx's error when the forecast
+// could not run or was cancelled.
 type SchedulePreviewer interface {
-	PreviewSchedule(entry ScheduleEntry, draft *Location) (SchedulePreview, error)
+	PreviewSchedule(ctx context.Context, entry ScheduleEntry, draft *Location) (SchedulePreview, error)
 }
