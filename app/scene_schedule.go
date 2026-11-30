@@ -428,6 +428,32 @@ func NormalizeScheduleEntry(e ScheduleEntry) ScheduleEntry {
 	return out
 }
 
+// CloneScheduleEntries returns a deep copy of entries: the list and every
+// Days slice. nil stays nil, and an empty non-nil Days stays empty and
+// non-nil (it is an error, not "every day", see ParseScheduleDays).
+func CloneScheduleEntries(entries []ScheduleEntry) []ScheduleEntry {
+	if entries == nil {
+		return nil
+	}
+	out := make([]ScheduleEntry, len(entries))
+	for i, e := range entries {
+		out[i] = e
+		if e.Days != nil {
+			out[i].Days = append(make([]string, 0, len(e.Days)), e.Days...)
+		}
+	}
+	return out
+}
+
+// NormalizeLocation returns nil for a Location with neither coordinate (an
+// editor that cleared both fields), otherwise a copy of l.
+func NormalizeLocation(l *Location) *Location {
+	if l == nil || (l.Latitude == nil && l.Longitude == nil) {
+		return nil
+	}
+	return l.Clone()
+}
+
 // ScheduleScene is the schedule-relevant view of a scene, so ValidateSchedules
 // can check both the runtime config and the editable config.
 type ScheduleScene struct {
@@ -474,6 +500,17 @@ func ScheduleEntryLabel(scene, state string, entry int, at string) string {
 	return fmt.Sprintf("scene %q state %q schedule #%d (%q)", scene, state, entry+1, at)
 }
 
+// ScheduleLocationError reports a sun-relative rule without a Location. Only
+// a wholly absent Location is reported here: an incomplete one is reported by
+// ValidateLocation, by field. The message carries no entry label.
+func ScheduleLocationError(r ScheduleRule, loc *Location) error {
+	locationGiven := loc != nil && (loc.Latitude != nil || loc.Longitude != nil)
+	if r.At.IsSun() && !locationGiven {
+		return fmt.Errorf("a sun-relative time needs the controller's Location (Latitude and Longitude)")
+	}
+	return nil
+}
+
 // ValidateSchedules checks every schedule entry of every scene state and the
 // Location: each entry parses (ParseScheduleEntry), a sun-relative entry has
 // a Location, no two entries of one state have the same At, Days and Date,
@@ -482,8 +519,6 @@ func ScheduleEntryLabel(scene, state string, entry int, at string) string {
 // state, state 0 included.
 func ValidateSchedules(scenes []ScheduleScene, loc *Location) []error {
 	errs := ValidateLocation(loc)
-	locationGiven := loc != nil && (loc.Latitude != nil || loc.Longitude != nil)
-	_, _, haveCoords := loc.Coordinates()
 	for _, sc := range scenes {
 		for _, st := range sc.States {
 			parsed := make([]ScheduleRule, len(st.Schedules))
@@ -495,10 +530,8 @@ func ValidateSchedules(scenes []ScheduleScene, loc *Location) []error {
 					errs = append(errs, fmt.Errorf("%s: %w", label, err))
 					continue
 				}
-				// An incomplete Location is already reported by field;
-				// only a wholly absent one is reported per entry.
-				if r.At.IsSun() && !haveCoords && !locationGiven {
-					errs = append(errs, fmt.Errorf("%s: a sun-relative time needs the controller's Location (Latitude and Longitude)", label))
+				if err := ScheduleLocationError(r, loc); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", label, err))
 				}
 				for j := 0; j < i; j++ {
 					if ok[j] && parsed[j].sameTrigger(r) {

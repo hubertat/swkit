@@ -38,9 +38,14 @@ type SceneConfig struct {
 //
 // Any of these may be prefixed with "after:<duration>:" to run that long after
 // the state is activated, e.g. "after:10m:off:Porch".
+//
+// Schedules (CHG-002) are the times the scene switches to this state on its
+// own; see app.ScheduleEntry and sceneScheduler. Omitted from the file when
+// empty.
 type SceneStateConfig struct {
-	Name    string
-	Actions []string
+	Name      string
+	Actions   []string
+	Schedules []app.ScheduleEntry `json:",omitempty"`
 }
 
 // Scene drives Controllable devices directly, as an alternative to HomeKit

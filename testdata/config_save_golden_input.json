@@ -1,0 +1,41 @@
+{
+  "Name": "Golden home",
+  "HkPin": "12344321",
+  "HkDirectory": "./hk",
+  "FakeDriver": {},
+  "Shelly": {"MqttBroker": "mqtt://192.168.1.10:1883", "MqttClientId": "swkit-golden"},
+  "Lights": [
+    {"Name": "Hall", "DigitalOutName": "mock_driver|d_out|1"},
+    {"Name": "Porch lamp", "DigitalOutName": "mock_driver|d_out|2", "DisableHomekit": true}
+  ],
+  "ColorLights": [
+    {"Name": "Strip", "DigitalOutName": "mock_driver|d_out|7", "RgbwOutName": "mock_driver|rgbw_out|8"}
+  ],
+  "DimmableLights": [
+    {"Name": "Desk", "DigitalOutName": "mock_driver|d_out|3", "AnalogOutName": "mock_driver|a_out|4", "DefaultSetpoint": 40},
+    {"Name": "Spot", "AnalogOutName": "mock_driver|a_out|9"}
+  ],
+  "Outlets": [
+    {"Name": "Fan", "DigitalOutName": "mock_driver|d_out|5"}
+  ],
+  "Buttons": [
+    {"Name": "Wall", "EventInputName": "mock_driver|d_in|6",
+     "ControlDevices": ["single_press:toggle:Hall", "double_press:on:Fan", "long_press:brightness_up:10:Desk", "triple_press:Evening"]}
+  ],
+  "Scenes": [
+    {"Name": "Evening", "Devices": ["Hall", "Desk", "Porch lamp"], "ToggleTimeoutSeconds": 3600,
+     "States": [
+       {"Name": "Off", "Actions": ["off:Hall", "off:Desk", "off:Porch lamp"]},
+       {"Name": "On", "Actions": ["on:Hall", "brightness:60:Desk", "on:Desk", "after:10m:off:Porch lamp"]}
+     ]},
+    {"Name": "Night", "Devices": ["Evening", "Fan"],
+     "States": [
+       {"Name": "Off", "Actions": ["off:Fan"]},
+       {"Name": "Sleep", "Actions": ["off:Evening", "on:Fan", "after:30m:off:Fan"]}
+     ]}
+  ],
+  "WebServer": {"Enabled": true, "Port": 8080},
+  "ControlServer": {"Enabled": true, "Endpoint": "/control", "Advertise": true},
+  "SshServer": {"Enabled": true, "Port": 2222, "MaxSessions": 4},
+  "Agent": {"Model": "some-model"}
+}

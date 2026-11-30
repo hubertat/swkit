@@ -16,6 +16,7 @@ import (
 	"github.com/brutella/hap/accessory"
 	hklog "github.com/brutella/hap/log"
 
+	"github.com/hubertat/swkit/app"
 	"github.com/hubertat/swkit/drivers"
 	"github.com/hubertat/swkit/mqtt"
 )
@@ -33,6 +34,10 @@ type SwKit struct {
 	Outlets        []OutletConfig
 	Buttons        []ButtonConfig
 	Scenes         []SceneConfig
+
+	// Location is the controller's site, needed by sun-relative scene
+	// schedules (CHG-002). Omitted from the file when nil.
+	Location *app.Location `json:",omitempty"`
 
 	lights         []*Light
 	colorLights    []*ColorLight
