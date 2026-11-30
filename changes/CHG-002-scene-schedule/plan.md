@@ -1,7 +1,7 @@
 # CHG-002 — Fire a scene state at a scheduled time
-Status: Ready for approval
+Status: Implementing
 Revision: r15
-Approved: None
+Approved: r15 @ 57b3b88 (D5)
 Related: None
 Blocked on: None
 Planner: Claude Fable 5.2 (claude-fable-5-2)

@@ -1,7 +1,7 @@
 # CHG-001 — Auto off for switchable devices
-Status: Ready for approval
+Status: Implementing
 Revision: r13
-Approved: None
+Approved: r13 @ 57b3b88 (D4)
 Related: None
 Blocked on: None
 Planner: Claude Fable 5.2 (claude-fable-5-2)
