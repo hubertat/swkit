@@ -33,8 +33,6 @@ type Outlet struct {
 
 	hk    *accessory.Outlet
 	fault *characteristic.StatusFault
-	// hkFence serialises the updates of hk's characteristics (see hkFence).
-	hkFence hkFence
 
 	lock sync.Mutex
 
@@ -80,29 +78,12 @@ func (ou *Outlet) InitHk() *accessory.A {
 	ou.fault.SetValue(characteristic.StatusFaultNoFault)
 	ou.hk.Outlet.AddC(ou.fault.C)
 
-	ou.hkFence.remote(ou.hk.Outlet.On.C, func(v any) {
-		if on, ok := v.(bool); ok {
-			ou.SetValue(on)
-		}
-	})
+	ou.hk.Outlet.On.OnValueRemoteUpdate(ou.SetValue)
 
-	ou.withCallback = ou.output.SetOnStateUpdate(ou.setHkOn) == nil
+	ou.withCallback = ou.output.SetOnStateUpdate(ou.hk.Outlet.On.SetValue) == nil
 
 	ou.logger.Debug("homekit accessory initialized", "outlet", ou.name, "withCallback", ou.withCallback)
 	return ou.hk.A
-}
-
-// setHkOn updates HomeKit's On from the hardware (driver state callback,
-// Sync), inside the characteristic fence.
-func (ou *Outlet) setHkOn(on bool) {
-	ou.hkFence.local(func() { ou.hk.Outlet.On.SetValue(on) })
-}
-
-// armHkFence: see hkFenced.
-func (ou *Outlet) armHkFence() {
-	if ou.hk != nil {
-		ou.hkFence.arm(ou.hk.Outlet.On.C)
-	}
 }
 
 // Sync reconciles HomeKit with the output. Without an initialised accessory
@@ -146,7 +127,7 @@ func (ou *Outlet) Sync(force bool) error {
 
 	if onState != ou.hk.Outlet.On.Value() {
 		ou.logger.Debug("sync detected state mismatch, updating homekit", "outlet", ou.name, "hwState", onState, "hkState", ou.hk.Outlet.On.Value())
-		ou.setHkOn(onState)
+		ou.hk.Outlet.On.SetValue(onState)
 	}
 
 	return nil

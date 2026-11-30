@@ -776,44 +776,6 @@ func (sw *SwKit) PrintIoStatus(writer io.Writer) {
 	fmt.Fprintln(writer)
 }
 
-// newHkServer initialises every HomeKit accessory and builds the HAP server
-// on store. The characteristic fences of the devices are armed only after
-// hap.NewServer registered its notification callbacks, and before the
-// server serves anything (see hkFence).
-func (sw *SwKit) newHkServer(store hap.Store, firmwareVersion string) (*hap.Server, error) {
-	hkName := sw.Name
-	if len(hkName) < 1 {
-		hkName = homeKitBridgeName
-	}
-	bridge := accessory.NewBridge(accessory.Info{
-		Name:         hkName,
-		Manufacturer: homeKitBridgeAuthor,
-		Firmware:     firmwareVersion,
-	})
-
-	acc := []*accessory.A{}
-	var fenced []hkFenced
-	for _, th := range sw.getHkThings() {
-		accessory := th.InitHk()
-		if accessory != nil {
-			accessory.Id = th.GetUniqueId()
-			acc = append(acc, accessory)
-			if f, ok := th.(hkFenced); ok {
-				fenced = append(fenced, f)
-			}
-		}
-	}
-
-	hkServer, err := hap.NewServer(store, bridge.A, acc...)
-	if err != nil {
-		return nil, errors.Join(err, errors.New("failed to create HomeKit server"))
-	}
-	for _, f := range fenced {
-		f.armHkFence()
-	}
-	return hkServer, nil
-}
-
 // DriverStatusProvider is an optional interface for drivers to provide status info
 type DriverStatusProvider interface {
 	Status() string
@@ -825,15 +787,35 @@ type DriverDetailProvider interface {
 }
 
 func (sw *SwKit) StartHomeKit(ctx context.Context, firmwareVersion string) (cancel func(), errCh <-chan error, err error) {
+	hkName := sw.Name
+	if len(hkName) < 1 {
+		hkName = homeKitBridgeName
+	}
+	bridge := accessory.NewBridge(accessory.Info{
+		Name:         hkName,
+		Manufacturer: homeKitBridgeAuthor,
+		Firmware:     firmwareVersion,
+	})
+
 	var store hap.Store
+	acc := []*accessory.A{}
+
+	for _, th := range sw.getHkThings() {
+		accessory := th.InitHk()
+		if accessory != nil {
+			accessory.Id = th.GetUniqueId()
+			acc = append(acc, accessory)
+		}
+	}
+
 	if len(sw.HkDirectory) > 1 {
 		store = hap.NewFsStore(sw.HkDirectory)
 	} else {
 		store = hap.NewFsStore(defaultHomeKitDirectory)
 	}
-	hkServer, err := sw.newHkServer(store, firmwareVersion)
+	hkServer, err := hap.NewServer(store, bridge.A, acc...)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(err, errors.New("failed to create HomeKit server"))
 	}
 	hkServer.Pin = sw.HkPin
 	if len(sw.HkAddress) > 0 {

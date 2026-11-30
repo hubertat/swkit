@@ -126,13 +126,13 @@ golangci-lint run
 - Config order is execution order, so editors must not reorder steps: the Scene Studio merges only adjacent steps into a "moment", writes them back in list order, and returns untouched states verbatim.
 - On a dimmable light, power and brightness are separate outputs: "on at 60%" is two steps, `brightness:60:X` then `on:X`.
 
-**Auto off (`auto_off.go`, `preflight.go`, `hk_fence.go`)** - Switches a device off `AutoOffSeconds` after it was switched on. Level-based rule: a managed power output that is on has a deadline, one that is off has none (no "off pending" or retry state).
+**Auto off (`auto_off.go`, `preflight.go`)** - Switches a device off `AutoOffSeconds` after it was switched on. Level-based rule: a managed power output that is on has a deadline, one that is off has none (no "off pending" or retry state).
 - One entry per power output (digital output, or the analog output of an analog-only light), compared by the driver's `String()`, not by device name. Devices sharing an output share one timer with the shortest period; `Setup` warns. Outputs for one physical load that the drivers do not report as the same output are independent. All power writes of a member go through the entry's `slot`; it is the only lock held across a driver call. Order: `entry.slot` -> `DimmableLight.cmdMu` -> leaves (controller mutex, `timedController.mu`, never held across a driver call). Do not add a power write that bypasses `powerWrite`/the entry.
 - Armed by an accepted on command (including on again; a brightness or colour change restarts a running period) and by the observer, which reads outputs every 500 ms (one reader per driver) and notices switch-ons made outside swkit. A swkit write to an output keeps readings out for a trust window (30 s, longer for a slow Wago). Timers are not persisted.
 - Daemon only: `cmd/app` calls `sk.EnableAutoOff()` before `Setup` (startup and `performReload`); `cmd/tui` does not, so it shows the period and says timers are not running. Not enabled means plain pass-through commands.
 - `set_for` interplay (`timed_control.go`): for a member device the timed operations run inside the entry slot, and an accepted auto-off cancels the entry's pending revert. Devices without an entry keep the per-device path.
 - `(*SwKit).Preflight()` is the hardware-free config check (today the range of `AutoOffSeconds`). It runs before any teardown in `performReload`, so an invalid hand edit keeps the old instance and its timers; also in `loadSwKit`, `cmd/tui` and at the top of `Setup`. Editors share `app.ParseAutoOff` (and its twin in `schema.js`; `30m`, `1h30m`, plain seconds) and `config_provider.go` maps the field both ways, otherwise an editor save would erase it.
-- Prerequisites that code must keep: `Setup` only builds buttons and subscribes them (`Button.start()`) after its last fallible step, so no button acts on hardware from a candidate that then fails; `Setup` closes the controller on every error return. Light, Outlet and DimmableLight `Sync` and `Button.HandlePushEvent` tolerate a missing HomeKit accessory, and `startServices` starts the sync ticker only after `StartHomeKit`. HomeKit characteristic updates go through the per-device fence in `hk_fence.go`, which works around a race inside `github.com/brutella/hap` v0.0.35 (the notification callback reads the value without the characteristic's mutex) and relies on that version's `SetValueRequestFunc` and callback order, so re-check it when upgrading the library. The GPIO driver refuses pin access after `Close` (lifetime fence).
+- Prerequisites that code must keep: `Setup` only builds buttons and subscribes them (`Button.start()`) after its last fallible step, so no button acts on hardware from a candidate that then fails; `Setup` closes the controller on every error return. Light, Outlet and DimmableLight `Sync` and `Button.HandlePushEvent` tolerate a missing HomeKit accessory, and `startServices` starts the sync ticker only after `StartHomeKit`. The GPIO driver refuses pin access after `Close` (lifetime fence).
 - Shutdown: `Close` marks the controller closed, then waits up to `autoOffCloseWait` (10 s) for writes and reads already inside a driver. Everything admitted after that is refused with `errAutoOffClosed` (device commands) or `errTimedClosed` (timed requests on devices without an entry); the provider reports a failed result without a driver call. A new code path that takes the slot must check `closed` first and make no driver call when it is set.
 - Not in the standalone TUI, not for scenes or buttons, no HomeKit representation, no editor support for ColorLights (edit `config.json`).
 
@@ -306,7 +306,7 @@ the defaults are permissive. Read this before exposing the port:
 
 ## Accepted Open Issues (Known — Do Not Re-report as New)
 
-Both of these have been reviewed and deliberately left open. They are recorded
+These have been reviewed and deliberately left open. They are recorded
 here so they are not repeatedly rediscovered.
 
 1. **SSH may run unauthenticated (accepted configuration risk).** With no
@@ -336,3 +336,20 @@ here so they are not repeatedly rediscovered.
    lock, and a wedged call would block config hot reload process-wide. The real
    fix for the residual leak is deadlines pushed down into the driver and
    controller interfaces themselves, which do not currently take a context.
+
+3. **HomeKit characteristic data race inside `github.com/brutella/hap`
+   (pre-existing, dependency).** In hap v0.0.35 (latest release) the server's
+   notification callback (`notification.go`, `sendNotification`) reads a
+   characteristic's `c.Val` without the characteristic's lock, after the
+   update that set it released that lock. Two updates of one characteristic
+   from different goroutines therefore race: a HomeKit remote write against a
+   local update, or two local updaters (driver state callback, forced `Sync`,
+   and with auto-off an expiry, which reaches HomeKit through the same state
+   callback or the next `Sync`). It exists on `main` independently of auto-off
+   and is not fixed upstream. swkit does not work around it: a per-device lock
+   around the updates (tried in CHG-001) broke HomeKit restarts and reordered
+   HAP's commit against device writes. Fix it in the dependency. The
+   reproduction is kept, skipped by default:
+   `SWKIT_HAP_RACE=1 go test -race -run TestHapRace .` (it must pass once
+   hap reads the value under its lock). Tests that drive a remote write must
+   not run it concurrently with a local update of the same characteristic.

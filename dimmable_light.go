@@ -94,9 +94,6 @@ type DimmableLight struct {
 	hk         *accessory.Lightbulb
 	brightness *characteristic.Brightness
 	fault      *characteristic.StatusFault
-	// hkFence serialises the updates of the HomeKit characteristics (see
-	// hkFence).
-	hkFence hkFence
 
 	lock sync.Mutex
 
@@ -207,26 +204,11 @@ func (dl *DimmableLight) InitHk() *accessory.A {
 	dl.fault.SetValue(characteristic.StatusFaultNoFault)
 	dl.hk.Lightbulb.AddC(dl.fault.C)
 
-	dl.hkFence.remote(dl.hk.Lightbulb.On.C, func(v any) {
-		if on, ok := v.(bool); ok {
-			dl.SetValue(on)
-		}
-	})
-	dl.hkFence.remote(dl.brightness.C, func(v any) {
-		if pct, ok := v.(int); ok {
-			dl.updateBrightness(pct)
-		}
-	})
+	dl.hk.Lightbulb.On.OnValueRemoteUpdate(dl.SetValue)
+	dl.brightness.OnValueRemoteUpdate(dl.updateBrightness)
 
 	dl.logger.Debug("homekit accessory initialized", "dimmableLight", dl.name)
 	return dl.hk.A
-}
-
-// armHkFence: see hkFenced.
-func (dl *DimmableLight) armHkFence() {
-	if dl.hk != nil {
-		dl.hkFence.arm(dl.hk.Lightbulb.On.C, dl.brightness.C)
-	}
 }
 
 // updateBrightness is the HomeKit callback for Brightness changes; it delegates
@@ -480,12 +462,11 @@ func (dl *DimmableLight) Sync(force bool) (err error) {
 	dl.isFaulty.Store(false)
 	dl.fault.SetValue(characteristic.StatusFaultNoFault)
 
+	dl.hk.Lightbulb.On.SetValue(onState)
+
 	min, max := dl.briOut.GetMinMax()
 	brightness := convertIntRange(native, min, max, 0, 100)
-	dl.hkFence.local(func() {
-		dl.hk.Lightbulb.On.SetValue(onState)
-		dl.brightness.SetValue(brightness)
-	})
+	dl.brightness.SetValue(brightness)
 
 	return nil
 }
