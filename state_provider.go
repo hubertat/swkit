@@ -699,18 +699,20 @@ func (p *SwKitProvider) PreviewSchedule(ctx context.Context, entry app.ScheduleE
 	if s := sw.scheduler; s != nil {
 		res, now = s.Resolver(), s.now
 	}
+	// Validate first, then wait for a slot, then check the request is still
+	// wanted, and only then touch the shared draft resolvers: a rejected or
+	// cancelled request never creates or evicts one (review 2, finding 3).
 	if draft != nil {
 		if errs := app.ValidateLocation(draft); len(errs) > 0 {
 			return app.SchedulePreview{}, errors.Join(errs...)
 		}
-		res = p.draftResolver(res, draft)
 	}
 	rule, err := app.ParseScheduleEntry(app.NormalizeScheduleEntry(entry))
 	if err != nil {
 		return app.SchedulePreview{}, err
 	}
-	var site *app.Location
-	if res.hasSite {
+	site := draft
+	if site == nil && res.hasSite {
 		lat, lon := res.lat, res.lon
 		site = &app.Location{Latitude: &lat, Longitude: &lon}
 	}
@@ -723,8 +725,16 @@ func (p *SwKitProvider) PreviewSchedule(ctx context.Context, entry app.ScheduleE
 		return app.SchedulePreview{}, err
 	}
 	defer release()
+	if err := ctx.Err(); err != nil {
+		return app.SchedulePreview{}, err
+	}
 	if p.hookPreviewSlot != nil {
 		p.hookPreviewSlot()
+	}
+	// A clock time needs only the zone, which a draft shares with the
+	// active resolver: no draft sun cache for it.
+	if draft != nil && rule.At.IsSun() {
+		res = p.draftResolver(res, draft)
 	}
 
 	t := now().Round(0)

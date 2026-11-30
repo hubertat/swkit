@@ -185,3 +185,56 @@ func TestSchedulePreview_CarriesControllerNow(t *testing.T) {
 		t.Errorf("Now = %v, want %v in the controller's zone", got.Now, localAt(9, 15, 30))
 	}
 }
+
+// Review 2, finding 3: a request that is rejected (invalid input) or
+// cancelled before it gets a slot never creates or evicts a draft
+// resolver, and a clock time never allocates one: after warming one draft,
+// four cancelled requests with other drafts leave it cached with its warm
+// sun cache.
+func TestSchedulePreview_RejectedRequestsKeepDraftCache(t *testing.T) {
+	p, _ := previewBudgetProvider(t)
+	draft := func(lat, lon float64) *app.Location { return &app.Location{Latitude: fptr(lat), Longitude: fptr(lon)} }
+	polar := app.ScheduleEntry{At: "sunrise", Days: []string{"Mon"}}
+	if _, err := p.PreviewSchedule(context.Background(), polar, draft(89, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.previewDrafts) != 1 {
+		t.Fatalf("%d draft resolvers after warming, want 1", len(p.previewDrafts))
+	}
+	warm := p.previewDrafts[0].res.cache
+	filled := warm.len()
+	if filled == 0 {
+		t.Fatal("the warmed draft's sun cache is empty")
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < previewDraftCap; i++ {
+		if _, err := p.PreviewSchedule(cancelled, polar, draft(float64(10+i), 0)); !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled preview %d: %v, want context.Canceled", i, err)
+		}
+	}
+	// Invalid entries, a missing coordinate and an out-of-range draft are
+	// answered before any resolver is looked up.
+	for _, c := range []struct {
+		e app.ScheduleEntry
+		d *app.Location
+	}{
+		{app.ScheduleEntry{At: "sunset+1constructor"}, draft(20, 0)},
+		{app.ScheduleEntry{At: "sunset", Days: []string{}}, draft(21, 0)},
+		{app.ScheduleEntry{At: "sunset"}, &app.Location{Latitude: fptr(22)}},
+		{app.ScheduleEntry{At: "sunset"}, draft(91, 0)},
+	} {
+		if _, err := p.PreviewSchedule(context.Background(), c.e, c.d); err == nil {
+			t.Errorf("preview %+v at %+v: no error", c.e, c.d)
+		}
+	}
+	// A clock time with a draft uses the zone only.
+	if _, err := p.PreviewSchedule(context.Background(), app.ScheduleEntry{At: "08:00"}, draft(23, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.previewDrafts) != 1 || p.previewDrafts[0].res.cache != warm || warm.len() < filled {
+		t.Errorf("draft resolvers after rejected requests: %d (warm one kept: %v), want only the warm one",
+			len(p.previewDrafts), len(p.previewDrafts) > 0 && p.previewDrafts[0].res.cache == warm)
+	}
+}
