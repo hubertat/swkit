@@ -1,9 +1,9 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r8
+Revision: r9
 Approved: None
 Related: None
-Blocked on: independent review of r8 (reviewer usage limit, resets 2026-11-30 03:54)
+Blocked on: independent review of r9
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -71,7 +71,7 @@ scheduled and when it is next attempted.
 | Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Assumed (R1-F6) |
 | Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Assumed (R1-F11) |
 | Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Assumed (R2-F1) |
-| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. One new requirement: if the config path is a symlink, the directory of its target must be writable by the daemon, otherwise saves fail with a clear error. Owner, group and mode of the file are kept; where the daemon cannot keep them it writes in place as today. | Agent | Step 1, AC3 | Assumed (R2-F7) |
+| Q21 | Config save made atomic (temp file + rename) | Included: schedules make a half-written config more costly, and the preview must not show unsaved values. Affects every save, not only schedule edits. One new requirement: if the config path is a symlink, the directory of its target must be writable by the daemon, otherwise saves fail with a clear error. Owner, group, mode, ACLs and other extended attributes of the file are kept. Where the daemon cannot keep them, where the file has more than one hard link, and on non-Linux systems (development only), the save writes in place exactly as today: not atomic, so a write that fails part-way can leave a damaged file and a reload during the write can read a partial one. | User | Step 1, AC3 | Assumed (R2-F7, R7-F2, R8-F3, R8-F4) |
 
 ## Proposed solution and scope
 
@@ -257,8 +257,15 @@ the epoch it was found in, so one such observation invalidates all work not
 yet selected, and work scanned later starts from the new baseline.
 
 Process start sets `mark = now`. On reload `performReload` passes the old
-scheduler's `mark` to the new one, which starts from `max(now, old mark)`.
-So nothing due before a start, a reload or a clock rewind is fired.
+scheduler's clock state to the new one: its `mark` and whether it was
+waiting for the clock (R8-F1). The new scheduler's first act is
+`observeClock(now)` on that inherited state, and then, unless that sample
+was a rewind, `mark = now`. So an old scheduler that was waiting hands over
+"waiting": a clock that has recovered gives the baseline `now` even if that
+is below the old mark, and one that has not keeps the new scheduler waiting.
+Otherwise the new scheduler continues from `max(now, old mark)`, with the
+rewind rule if `now` is below it. So nothing due before a start, a reload
+or a clock rewind is fired.
 
 **Absent events (R2-F8).** When the loop first evaluates a new local date
 (and at start), it resolves each rule whose date filter matches that day; a
@@ -337,8 +344,12 @@ manual activations do today.
 **`Next` (R2-F6, R4-F2, R5-F1).** `Next(scene, now)` is evaluated when the
 state provider asks, under the scheduler's own mutex, in this order:
 
-1. clock implausible, or behind `mark` → the status says so; while
-   implausible there is no next attempt; while behind `mark` it is
+1. the scheduler is in the waiting-for-clock state, the clock at read time
+   is implausible, or it is behind `mark` → the status says so. While
+   waiting or implausible there is no next attempt; the recorded waiting
+   state wins even when the clock at read time is plausible again, until a
+   scheduling sample has set the fresh mark (R8-F2). A read never changes
+   scheduler state. While behind `mark` the next attempt is
    `nextOccurrence(rulesOfScene, mark)`;
 2. otherwise the earliest occurrence handed to the scene's queue and not yet
    selected or dropped, counting only those that would still pass `eligible`
@@ -430,11 +441,27 @@ Fields:
   group. The save therefore gives the temporary file the existing file's
   owner and group as well as its mode; if it cannot (the daemon is not
   allowed to), it does not replace the file but falls back to today's
-  in-place write and logs a warning once. In that fallback a failed write can
-  leave a damaged file as it can today; memory and revision are still
-  restored. On any failure the file,
-  the in-memory editable config and its revision are all unchanged. The
-  timestamped backup is kept as today. This applies to every field.
+  in-place write and logs a warning once.
+- **Other attributes (R8-F4).** A rename also drops whatever else belongs to
+  the old inode. On Linux the save copies every extended attribute of the
+  target to the temporary file (`syscall.Listxattr`, `Getxattr`, `Setxattr`;
+  a POSIX ACL is the attribute `system.posix_acl_access`). If listing or
+  copying fails for any reason other than the filesystem having no extended
+  attributes, or if the target has more than one hard link, the save uses
+  the in-place fallback. On other systems (macOS is a development platform
+  here, and its ACLs are not reachable without cgo) every save is written in
+  place, as today. The replacement itself is one function taking the
+  attribute-copy step as a parameter, so its tests run on every platform.
+- **Failure contract (R8-F3).** New values are published in memory, the
+  revision changed and the reload triggered only after the file write has
+  succeeded, on both paths. Atomic path: on any failure the file, the
+  in-memory editable config and its revision are all unchanged. In-place
+  fallback: not atomic, exactly as today. A write that fails part-way can
+  leave a truncated file, and a reload arriving during the write (SIGHUP)
+  can read a partial file and fail to parse it; memory and revision are
+  still unchanged on failure, and the timestamped backup, written before
+  the config as today, holds the previous content. This applies to every
+  field.
 
 ### UI
 
@@ -454,6 +481,10 @@ Fields:
   version displays them and states that they are not running there.
 - If the config path is a symlink, the directory of its target must be
   writable by the daemon (Q21).
+- Saves are atomic only on Linux and only when owner, group, mode and
+  extended attributes can be kept and the file has a single hard link;
+  otherwise they are written in place as before this change, with a warning
+  logged once (Q21).
 - An older binary (daemon or standalone TUI) loads a config with schedules,
   ignores them, and removes `Schedules` and `Location` from the file on any
   editor save. Upgrade both binaries together; after a rollback restore the
@@ -556,7 +587,14 @@ tests run with `-race`.
   with mode 0444 in a writable directory is not modified and the save fails,
   as today; an existing config whose group differs from the daemon's primary
   group keeps its group after a save (by chown, or by the in-place fallback
-  when chown is refused, which is simulated in the test). — config provider tests.
+  when chown is refused, which is simulated in the test). With the fallback
+  in use and its write failing after truncation (injected), the save returns
+  an error, memory and revision are unchanged, no reload is triggered, and
+  the backup holds the previous content. A failing attribute-copy step and a
+  target with two hard links each take the fallback and update the existing
+  inode. On Linux, a target carrying a user extended attribute keeps it
+  after a save (skipped where the filesystem refuses user attributes).
+  — config provider tests, the last one Linux-only.
 - AC4: `HH:MM` occurrences fall on the right local dates for no filter,
   `Days`, one-time `Date`, yearly `Date` and `02-29`. — resolver tests.
 - AC5: Sun: the NOAA/USNO vectors in research.md §1 within 60 s; Tromsø
@@ -599,6 +637,10 @@ tests run with `-race`.
   samples an implausible clock (item dropped, waiting state entered); the
   clock recovers to 08:04 before the loop wakes: a rule due at 08:03 does not
   fire, and scheduling continues from 08:04;
+  (o) the old scheduler has its mark at 08:02 and is waiting after an
+  implausible sample; the clock recovers to 07:59 and a reload starts a new
+  scheduler: a rule due at 08:00 is attempted and one due at 07:58 is not;
+  with the clock still implausible at the reload, the new scheduler waits;
   (m) with the mark at 08:02 a worker samples 08:01 (drops its item and
   records the rewind); the clock returns to 08:02 before the loop wakes and
   the worker takes another 08:00 item: dropped (old epoch); separately, the
@@ -654,7 +696,9 @@ tests run with `-race`.
   attempt read from the provider is that occurrence while it is still
   eligible; read again after a rewind, after its grace has passed, and after
   a transition to an implausible clock, with the worker still blocked, it is
-  no longer reported.
+  no longer reported. With the waiting state recorded by a worker and the
+  clock back at a plausible 08:04 before the loop has sampled it, a read
+  reports "waiting for the clock" and no next attempt.
   In the daemon TUI during a short rewind the scene shows the runtime
   next attempt (after the mark) with the clock status, not a forecast label.
   `/api/devices` and `/api/state` include the three fields for a

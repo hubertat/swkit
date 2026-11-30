@@ -438,4 +438,56 @@ Planner follow-up (2026-11-30): both findings dispositioned as fixed in r8; none
 
 Planner note (2026-11-30): Round 8 on r8 @ fed6ab1 has not been run. The reviewer (Codex) reached its usage limit and fell back to a different model (GPT-6-Luna), whose reply was unusable and is discarded. Last valid outcome: Round 7, blocking finding R7-F1, which r8 addresses but no reviewer has yet confirmed. Rounds 4 and 5 ended Ready for approval.
 
+## Round 8
+
+Date: 2026-11-29\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r8 @ fed6ab1
+
+### Round 7 follow-up
+
+- **R7-F1 — Resolved for AC7(n).** The shared `observeClock` records a worker's implausible sample before state selection can publish an index or change timers, and the next plausible scheduling sample sets the fresh baseline. `plan.md:239–257,274–291,598–601`, `scene.go:295–320`.
+- **R7-F2 — Resolved for owner, group and mode.** R8 preserves these attributes on replacement or uses the existing in-place write path. The fallback's failure contract and preservation of file ACLs remain open in R8-F3 and R8-F4. `plan.md:408–437,554–559`, `config_provider.go:276–286`.
+
+### Findings and dispositions
+
+#### R8-F1 — Blocking — Reload loses the clock recovery baseline
+
+The shared clock observer resets the mark on the first plausible sample after entering the waiting state, but reload hands over only the old mark and starts at `max(now, old mark)` (`plan.md:61,64,239–261,575–581,598–601`). Suppose the old scheduler reaches 08:02 and then observes an implausible clock. The clock recovers to 07:59 as reload starts a new generation with a rule due at 08:00. The inherited mark of 08:02 puts that generation into short-rewind suppression, so the rule is silently lost even though it is due after recovery and after reload. Reload constructs a fresh instance and starts services after swapping it into the providers. `cmd/app/main.go:118–152`.
+
+Carry the waiting state with the mark during reload and apply the clock recovery rule before choosing the new baseline. Add a fake-clock reload case where a rule due after recovery but before the old mark is attempted, while deadlines before the replacement baseline remain suppressed.
+
+**Disposition:** Fixed in r9. Reload hands over the waiting state together with the mark, and the new scheduler starts with `observeClock(now)` on that state (AC7 o).
+
+#### R8-F2 — Major — A state read can report an attempt while the scheduler is waiting for the clock
+
+The ordered rules for `Next` test the read-time sample and queued epochs, but omit the waiting state recorded by `observeClock` (`plan.md:239–257,337–354,598–601,651–657`). In AC7(n), take a provider read at 08:04, after the worker recorded an implausible sample and before the loop observes recovery. The read has a plausible time after the 08:02 mark, so step 3 can report the 08:03 occurrence that the dispatcher will skip when it sets the new baseline. Both APIs call `GetState` independently of the scheduler loop and can expose this result. `state_provider.go:186–194,252–255,590–602`, `server/web_server.go:175–177`, `server/control_server.go:223–231`.
+
+Give the recorded waiting state precedence in runtime next-attempt reads until a scheduling sample establishes a fresh mark. Extend AC12 with a read between wall-clock recovery and the scheduler's first plausible sample.
+
+**Disposition:** Fixed in r9. The recorded waiting state takes precedence in `Next` until a scheduling sample sets the fresh mark (AC12).
+
+#### R8-F3 — Major — The ownership fallback contradicts the save failure guarantee
+
+The plan says a failed in-place fallback can damage the live file and immediately promises that the file is unchanged on any failure (`plan.md:74,408–437,545–559`). The existing write can fail after truncation, and reload reads the live path directly, outside the save mutex. A SIGHUP can trigger that read during the fallback, including during a write that eventually succeeds. AC3 exercises an ownership refusal followed by a successful fallback and injects failures on the temporary-file path, leaving the fallback's disk contract unresolved. `config_provider.go:185–205,276–286`, `cmd/app/main.go:69–79,118–123,216–223`.
+
+Choose whether ownership failure rejects the save before truncation or permits a non-atomic fallback. If the fallback stays, state its partial-write and concurrent-read consequences in Q21 and rollout, and test the documented disk, memory and revision outcomes after an injected fallback write failure.
+
+**Disposition:** Fixed in r9. The fallback stays and is stated as non-atomic, as today; its partial-write and concurrent-read consequences are in Q21 (now user-owned) and rollout, and AC3 tests an injected fallback failure.
+
+#### R8-F4 — Major — Atomic replacement can discard an existing file ACL
+
+Preserving owner, group and mode does not preserve an explicit ACL, and the fallback runs only if copying those attributes fails (`plan.md:428–437,554–559`). The current `os.WriteFile` updates the existing inode, and the standalone TUI accepts a configurable path and uses the same provider. A macOS temporary-file check kept an explicit ACL on an in-place write and lost it on same-directory replacement with identical owner, group and mode. An editor save can therefore revoke an existing ACL grant or remove an ACL restriction even when the new ownership check succeeds. `config_provider.go:276–286`, `cmd/tui/main.go:23,73–79`.
+
+Preserve the target's file ACL where supported, or handle an ACL that cannot be preserved under the same explicit policy as an ownership failure. Exercise a save against an ACL-bearing file on a supported platform.
+
+**Disposition:** Fixed in r9. On Linux extended attributes (including POSIX ACLs) are copied, with the in-place fallback when that fails or the file has several hard links; other systems always write in place (Q21; AC3).
+
+### Outcome
+
+Outcome: Blocking finding R8-F1.
+
+Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r9; none rejected or deferred. r9 goes to Round 9.
+
 ## Decisions

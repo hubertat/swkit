@@ -606,4 +606,67 @@ Planner follow-up (2026-11-30): the 4 Major and 1 Minor findings are disposition
 
 Planner note (2026-11-30): Round 8 on r8 @ fed6ab1 has not been run. The reviewer (Codex) reached its usage limit and fell back to a different model (GPT-6-Luna), whose reply claimed a round had been appended although nothing was written; that reply is discarded. Last valid outcome: Round 7, Ready for approval on r7. r8 differs from r7 only by the fixes recorded in the Round 7 dispositions.
 
+## Round 8
+
+Date: 2026-11-29
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r8 @ fed6ab1
+
+### Round 7 follow-up
+
+- **R7-F1 — Resolved for successful setup.** Enabling admission before device construction covers the first button subscription and the provider swap. A later setup error needs cleanup (R8-F1). [plan.md:134](plan.md#L134), [swkit.go:419](../../swkit.go#L419), [swkit.go:470](../../swkit.go#L470), [button.go:120](../../button.go#L120), [cmd/app/main.go:148](../../cmd/app/main.go#L148).
+- **R7-F2 — Resolved for Wago.** Q17 now allows gaps even with fast polling, and Q10 measures from the first usable read after the driver-specific window. [plan.md:81](plan.md#L81), [plan.md:88](plan.md#L88), [drivers/wago_driver.go:408](../../drivers/wago_driver.go#L408), [drivers/wago_driver.go:483](../../drivers/wago_driver.go#L483), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+- **R7-F3 — Resolved for independently writable power.** The separate level write happens before acquiring the power slot, so a Wago brightness call cannot hold up GPIO expiry through that slot. The shared-driver case needs a qualification (R8-F3). [plan.md:250](plan.md#L250), [swkit.go:394](../../swkit.go#L394), [swkit.go:410](../../swkit.go#L410), [dimmable_light.go:218](../../dimmable_light.go#L218).
+- **R7-F4 — Resolved.** Only an accepted expiry removes the pending revert, so the revert to the captured off state still runs after a rejected expiry. AC8 covers the 5 s expiry and 6 s revert. [plan.md:188](plan.md#L188), [plan.md:544](plan.md#L544), [timed_control.go:52](../../timed_control.go#L52), [timed_control.go:66](../../timed_control.go#L66).
+- **R7-F5 — Partially resolved.** The result guard covers a write still in the driver when shutdown starts. Revert registration can still race shutdown after the write result is published (R8-F4). [plan.md:195](plan.md#L195), [plan.md:300](plan.md#L300), [timed_control.go:66](../../timed_control.go#L66), [timed_control.go:78](../../timed_control.go#L78).
+
+### Findings and dispositions
+
+#### R8-F1 — Blocking — A failed reload candidate can leave active auto-off timers behind
+
+r8 admits button commands during `Setup`. The first button subscribes as it is constructed, and a later button can still fail resolution, for example because it names a missing control device. An already-running emitter can arm a timer before that error. `performReload` returns the previous instance after a setup failure without closing the candidate, so that candidate can still admit a button command or run an expiry later. A subsequent valid reload can leave the failed candidate's off free to cut short the replacement's new on period. Q13 covers writes admitted by a controller before it is closed. The candidate in this path never reaches that close. [plan.md:134](plan.md#L134), [plan.md:321](plan.md#L321), [swkit.go:433](../../swkit.go#L433), [swkit.go:465](../../swkit.go#L465), [button.go:120](../../button.go#L120), [drivers/wago_driver.go:300](../../drivers/wago_driver.go#L300), [cmd/app/main.go:137](../../cmd/app/main.go#L137).
+
+**Suggested fix.** Order fallible setup work before any button can dispatch, or require failure cleanup that closes command admission, cancels timers and cleans up the partially started candidate. Test a setup error after an emitter has dispatched an on command if that sequence remains possible. Use an injected emitter or extend the mock for the setup-boundary check, since its current `GetPushEventEmitter` always returns an error. [plan.md:590](plan.md#L590), [drivers/mock_io_driver.go:205](../../drivers/mock_io_driver.go#L205).
+
+Disposition: Fixed in r9. `Setup` closes the auto-off controller on every error return, so a failed candidate admits nothing and keeps no timer (AC9).
+
+#### R8-F2 — Blocking — Trusted on can suppress a needed analog-only on write
+
+Inside the trust window, the analog-only no-op decision uses the last accepted on as proof that the light is already on. A Shelly `Light.Set` can succeed at publish time even if the light never acts on it, so a second explicit on through a scene or button can be counted as accepted without sending anything. For example, with a 60 s period, an on issued again at 10 s sees trusted on even when readback correctly says off. Today's pending-level override has expired by then, so the existing path would issue the second write. Further no-op renewals can keep extending both the deadline and the trust window while the light stays off. Q14 describes an undelivered off, and Q15 describes wrong driver readback. In this sequence the readback is correct and swkit suppresses the second command. [plan.md:188](plan.md#L188), [plan.md:204](plan.md#L204), [plan.md:229](plan.md#L229), [dimmable_light.go:102](../../dimmable_light.go#L102), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:408](../../dimmable_light.go#L408), [drivers/shelly_driver.go:856](../../drivers/shelly_driver.go#L856), [drivers/shelly_driver.go:874](../../drivers/shelly_driver.go#L874), [mqtt/mqtt_rpc.go:175](../../mqtt/mqtt_rpc.go#L175).
+
+**Suggested fix.** Define when an analog-only on can skip its driver write. Keep the shared entry's protection against a stale positive level after an accepted off, and ensure trusted on alone cannot swallow a second explicit on. Keep the current brightness when the light is already on. Add the accepted-but-undelivered on followed by an explicit on to AC4, or state the command suppression as a user-owned behavior limit with a corresponding acceptance case.
+
+Disposition: Fixed in r9. The analog-only no-op decision no longer uses trusted on: it follows the pending level (3 s, now shared per output) and then the reading; trusted off still forces the write; a no-op starts no trust window (AC4).
+
+#### R8-F3 — Major — Separate outputs can still share the driver lock that delays expiry
+
+The runtime says a blocked brightness write never delays expiry, and AC4 only says brightness is blocked in its own driver. Setup can bind both power and brightness to the same Wago driver. In that configuration the analog setter and digital setter need the same mutex, held across the Modbus write. The expiry can take its output slot and still wait behind brightness in the driver. The new slot rule fixes the GPIO-power/Wago-brightness case. [plan.md:250](plan.md#L250), [plan.md:486](plan.md#L486), [swkit.go:394](../../swkit.go#L394), [swkit.go:410](../../swkit.go#L410), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889).
+
+**Suggested fix.** Keep the separate write outside the power slot. Qualify the expiry guarantee and AC4 with independently writable outputs, and state that outputs sharing a driver lock can still wait for one another.
+
+Disposition: Fixed in r9 by qualifying the claim: the brightness write never holds the power slot; outputs behind one driver lock can still wait for each other, as today (AC4).
+
+#### R8-F4 — Minor — Shutdown can fall between a timed write result and revert registration
+
+The write result drops the in-flight count, then `SetValueFor` registers its revert as a later operation inside the slot. If `Close` marks the controller closed and cancels pending timers between those operations, the write had already returned from the driver and the new result guard does not cover it. The existing timed close only cancels entries already in the map. The newly registered callback is refused at eventual write admission, but its timer can outlive shutdown. AC9 releases the write after close and misses this ordering. [plan.md:185](plan.md#L185), [plan.md:195](plan.md#L195), [plan.md:300](plan.md#L300), [plan.md:321](plan.md#L321), [plan.md:552](plan.md#L552), [timed_control.go:66](../../timed_control.go#L66), [timed_control.go:78](../../timed_control.go#L78).
+
+**Suggested fix.** Order managed revert registration atomically with the closed check and shutdown cancellation. Exercise a successful write paused after publishing its result and before scheduling the revert.
+
+Disposition: Fixed in r9. Revert registration checks `closed` under the controller mutex, the same mutex under which `Close` cancels reverts (AC9).
+
+#### R8-F5 — Minor — Q10 overstates what the Shelly trust window covers
+
+Q10 calls 30 s longer than the slowest readback, including Shelly. Shelly's read returns cached component state, its periodic refresh requests status after five minutes without a device update, and cached status can still pass the device-wide health check. A missing output report can therefore leave a healthy old off bit after 30 s, and the reading rule can clear a commanded deadline longer than that. Q15 already hands trusting healthy but wrong readback to the user, while the intended commanded outcome says it does not depend on readback. [plan.md:44](plan.md#L44), [plan.md:81](plan.md#L81), [plan.md:86](plan.md#L86), [plan.md:219](plan.md#L219), [drivers/shelly_driver.go:29](../../drivers/shelly_driver.go#L29), [drivers/shelly_driver.go:282](../../drivers/shelly_driver.go#L282), [drivers/shelly/shelly_device.go:52](../../drivers/shelly/shelly_device.go#L52), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222).
+
+**Suggested fix.** Describe 30 s as a heuristic and qualify the commanded outcome. Arming is independent of readback, and a later eligible off reading can still disarm it under Q15.
+
+Disposition: Fixed in r9 by wording: 30 s is a heuristic, and arming is independent of readback while a later off reading can still disarm (Q10, Q15).
+
+### Outcome
+
+Outcome: Blocking findings R8-F1 and R8-F2.
+
+Planner follow-up (2026-11-30): all five findings dispositioned as fixed in r9; none rejected or deferred. r9 goes to Round 9.
+
 ## Decisions
