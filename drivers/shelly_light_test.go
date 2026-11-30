@@ -67,7 +67,8 @@ func newBoundLightDevice(t *testing.T) (*shelly.ShellyDevice, *lightTestMessenge
 func TestShellyOutputLightKindRouting(t *testing.T) {
 	dev, m := newBoundLightDevice(t)
 
-	out := &ShellyOutput{deviceId: "shellydimmer-test", switchNo: 0, kind: outputKindLight, dev: dev}
+	out := &ShellyOutput{deviceId: "shellydimmer-test", switchNo: 0, kind: outputKindLight}
+	out.dev.Store(dev)
 
 	// GetState reads the light output state
 	on, err := out.GetState()
@@ -97,7 +98,8 @@ func TestShellyOutputLightKindRouting(t *testing.T) {
 func TestShellyAnalogOutputBrightness(t *testing.T) {
 	dev, m := newBoundLightDevice(t)
 
-	aout := &ShellyAnalogOutput{deviceId: "shellydimmer-test", lightNo: 0, dev: dev}
+	aout := &ShellyAnalogOutput{deviceId: "shellydimmer-test", lightNo: 0}
+	aout.dev.Store(dev)
 
 	if min, max := aout.GetMinMax(); min != 0 || max != 100 {
 		t.Errorf("GetMinMax = (%d,%d), want (0,100)", min, max)

@@ -155,7 +155,7 @@ func (she *ShellyIO) Setup(ctx context.Context, ios []string) (err error) {
 			if component == componentLight {
 				kind = outputKindLight
 			}
-			she.outputs = append(she.outputs, &ShellyOutput{deviceId: actualDeviceId, switchNo: ioNo, kind: kind})
+			she.outputs = append(she.outputs, &ShellyOutput{deviceId: actualDeviceId, switchNo: ioNo, kind: kind, ioMu: &she.ioMu})
 			logger.Debug("adding d_out", "dev id:", actualDeviceId, "io no:", ioNo, "kind", component)
 
 		case IoTypeAnalogOutput:
@@ -314,7 +314,10 @@ func (she *ShellyIO) matchDevices() error {
 
 	var err error
 	for ix, output := range she.outputs {
-		if output.dev == nil {
+		if output.ioMu == nil {
+			output.ioMu = &she.ioMu
+		}
+		if output.device() == nil {
 			dev := she.getDevice(output.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", output.deviceId))
@@ -324,20 +327,20 @@ func (she *ShellyIO) matchDevices() error {
 				if dev.LightCount() <= output.switchNo {
 					err = errors.Join(err, fmt.Errorf("device %s does not have light %d", output.deviceId, output.switchNo))
 				} else {
-					output.dev = dev
+					output.dev.Store(dev)
 					she.outputs[ix] = output
 				}
 			} else if dev.SwitchCount() <= output.switchNo {
 				err = errors.Join(err, fmt.Errorf("device %s does not have switch %d", output.deviceId, output.switchNo))
 			} else {
-				output.dev = dev
+				output.dev.Store(dev)
 				she.outputs[ix] = output
 			}
 		}
 	}
 
 	for ix, aout := range she.analogOutputs {
-		if aout.dev == nil {
+		if aout.device() == nil {
 			dev := she.getDevice(aout.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", aout.deviceId))
@@ -346,14 +349,14 @@ func (she *ShellyIO) matchDevices() error {
 			} else if dev.LightCount() <= aout.lightNo {
 				err = errors.Join(err, fmt.Errorf("device %s does not have light %d", aout.deviceId, aout.lightNo))
 			} else {
-				aout.dev = dev
+				aout.dev.Store(dev)
 				she.analogOutputs[ix] = aout
 			}
 		}
 	}
 
 	for ix, input := range she.inputs {
-		if input.dev == nil {
+		if input.device() == nil {
 			dev := she.getDevice(input.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", input.deviceId))
@@ -364,7 +367,7 @@ func (she *ShellyIO) matchDevices() error {
 					if dev.InputCount() <= input.inputNo {
 						err = errors.Join(err, fmt.Errorf("device %s does not have input %d", input.deviceId, input.inputNo))
 					} else {
-						input.dev = dev
+						input.dev.Store(dev)
 						she.inputs[ix] = input
 					}
 				}
@@ -762,40 +765,58 @@ type ShellyOutput struct {
 	deviceId string
 	kind     shellyOutputKind // switch (relay) or light (dimmer on/off)
 
+	// onStateUpdate is read by the status handler under the driver's ioMu
+	// (notifyStateChanges), so SetOnStateUpdate assigns it under the same
+	// lock. ioMu points at ShellyIO.ioMu; it is set when the output is
+	// created in Setup, or at the latest by matchDevices.
 	onStateUpdate func(bool)
+	ioMu          *sync.RWMutex
 
-	dev *shelly.ShellyDevice
+	// dev is bound late, by matchDevices under ioMu, while readers (sync,
+	// state provider, observers) access the output without that lock.
+	dev atomic.Pointer[shelly.ShellyDevice]
+}
+
+// device returns the bound Shelly device, or nil before matching.
+func (sout *ShellyOutput) device() *shelly.ShellyDevice {
+	return sout.dev.Load()
 }
 
 func (sout *ShellyOutput) SetOnStateUpdate(onStateUpdate func(bool)) error {
 	if onStateUpdate == nil {
 		return errors.New("onStateUpdate function cannot be nil")
 	}
+	if sout.ioMu != nil {
+		sout.ioMu.Lock()
+		defer sout.ioMu.Unlock()
+	}
 	sout.onStateUpdate = onStateUpdate
 	return nil
 }
 
 func (sout *ShellyOutput) GetState() (bool, error) {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return false, fmt.Errorf("shelly device (%s) internal dev nil error", sout.deviceId)
 	}
 
 	if sout.kind == outputKindLight {
-		on, _, err := sout.dev.GetLightState(sout.switchNo)
+		on, _, err := dev.GetLightState(sout.switchNo)
 		return on, err
 	}
-	return sout.dev.GetOutputState(sout.switchNo)
+	return dev.GetOutputState(sout.switchNo)
 }
 
 func (sout *ShellyOutput) Set(state bool) error {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return errors.New("shelly output internal Switch/Device nil error")
 	}
 	var err error
 	if sout.kind == outputKindLight {
-		err = sout.dev.SetLight(sout.switchNo, &state, nil)
+		err = dev.SetLight(sout.switchNo, &state, nil)
 	} else {
-		err = sout.dev.SetSwitch(sout.switchNo, state)
+		err = dev.SetSwitch(sout.switchNo, state)
 	}
 	if err != nil {
 		return errors.Join(errors.New("failed to set shelly output state"), err)
@@ -821,10 +842,11 @@ func (sout *ShellyOutput) getStringId() string {
 }
 
 func (sout *ShellyOutput) IsHealthy() bool {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return false
 	}
-	return sout.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 // ShellyAnalogOutput exposes a Shelly Light component's brightness (0-100) as an
@@ -840,7 +862,13 @@ type ShellyAnalogOutput struct {
 
 	switchesPower atomic.Bool
 
-	dev *shelly.ShellyDevice
+	// dev is bound late by matchDevices; see ShellyOutput.dev.
+	dev atomic.Pointer[shelly.ShellyDevice]
+}
+
+// device returns the bound Shelly device, or nil before matching.
+func (sao *ShellyAnalogOutput) device() *shelly.ShellyDevice {
+	return sao.dev.Load()
 }
 
 var _ LevelSwitchable = (*ShellyAnalogOutput)(nil)
@@ -854,10 +882,11 @@ func (sao *ShellyAnalogOutput) GetMinMax() (int, int) {
 }
 
 func (sao *ShellyAnalogOutput) GetState() (int, error) {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return 0, fmt.Errorf("shelly device (%s) internal dev nil error", sao.deviceId)
 	}
-	on, brightness, err := sao.dev.GetLightState(sao.lightNo)
+	on, brightness, err := dev.GetLightState(sao.lightNo)
 	level := int(brightness + 0.5)
 	if sao.switchesPower.Load() {
 		if !on {
@@ -872,7 +901,8 @@ func (sao *ShellyAnalogOutput) GetState() (int, error) {
 }
 
 func (sao *ShellyAnalogOutput) Set(value int) error {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return errors.New("shelly analog output internal Light/Device nil error")
 	}
 	var on *bool
@@ -890,7 +920,7 @@ func (sao *ShellyAnalogOutput) Set(value int) error {
 		b := float64(value)
 		brightness = &b
 	}
-	if err := sao.dev.SetLight(sao.lightNo, on, brightness); err != nil {
+	if err := dev.SetLight(sao.lightNo, on, brightness); err != nil {
 		return errors.Join(errors.New("failed to set shelly light brightness"), err)
 	}
 	return nil
@@ -905,17 +935,19 @@ func (sao *ShellyAnalogOutput) getStringId() string {
 }
 
 func (sao *ShellyAnalogOutput) IsHealthy() bool {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return false
 	}
-	return sao.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 type ShellyInput struct {
 	inputNo  int
 	deviceId string
 
-	dev *shelly.ShellyDevice
+	// dev is bound late by matchDevices; see ShellyOutput.dev.
+	dev atomic.Pointer[shelly.ShellyDevice]
 
 	logger *log.Logger
 
@@ -981,12 +1013,18 @@ func (sin *ShellyInput) findAndFireEvent(shellyEventType events.ShellyEventType)
 	return fired
 }
 
+// device returns the bound Shelly device, or nil before matching.
+func (sin *ShellyInput) device() *shelly.ShellyDevice {
+	return sin.dev.Load()
+}
+
 func (sin *ShellyInput) GetState() (bool, error) {
-	if sin.dev == nil {
+	dev := sin.device()
+	if dev == nil {
 		return false, fmt.Errorf("shelly device (%s) internal dev nil error", sin.deviceId)
 	}
 
-	return sin.dev.GetInputState(sin.inputNo)
+	return dev.GetInputState(sin.inputNo)
 }
 
 func (sin *ShellyInput) String() string {
@@ -994,10 +1032,11 @@ func (sin *ShellyInput) String() string {
 }
 
 func (sin *ShellyInput) IsHealthy() bool {
-	if sin.dev == nil {
+	dev := sin.device()
+	if dev == nil {
 		return false
 	}
-	return sin.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 // PrintStatus() string prints status of device and its io in a readable way

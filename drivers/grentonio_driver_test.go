@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -175,4 +176,45 @@ func TestGrentonioSetup(t *testing.T) {
 	// 	t.Error("state is not true (should be always true)")
 	// }
 
+}
+
+// Output reads (GetState, IsHealthy) run concurrently with a refresh, which
+// rewrites the cached state under gateLock. Run with -race.
+func TestGrentonOutputReadsDuringRefresh(t *testing.T) {
+	gateMock := mockGrentonIo()
+	defer gateMock.Close()
+
+	grenton := &GrentonIO{GateAddress: gateMock.URL}
+	// 0x0d1cf087 = 220000391, output 302: what mockGrentonIo answers for.
+	if err := grenton.Setup(context.Background(), []string{"grenton|d_out|220000391:302"}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	out, err := grenton.GetDigitalOutput("220000391:302")
+	if err != nil {
+		t.Fatalf("GetDigitalOutput: %v", err)
+	}
+
+	const rounds = 50
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			if err := grenton.updateState(); err != nil {
+				t.Errorf("updateState: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds*4; i++ {
+			if on, err := out.GetState(); err != nil || !on {
+				t.Errorf("GetState = (%v, %v), want (true, nil)", on, err)
+				return
+			}
+			out.IsHealthy()
+		}
+	}()
+	wg.Wait()
 }

@@ -25,28 +25,40 @@ const grentonObjectFreshness = 20 * time.Second
 type GrentonOutput struct {
 	Grenton *GrentonIO
 
+	// state and refreshedAt are the cached reading. They are written by
+	// updateState (under gateLock, during a refresh) and read by any caller,
+	// so both sides go through Grenton.stateMu.
 	state       bool
 	refreshedAt time.Time
 	cluId       uint32
 	id          uint16
 }
 
+// cached returns the cached state and when it was refreshed.
+func (gro *GrentonOutput) cached() (bool, time.Time) {
+	gro.Grenton.stateMu.Lock()
+	defer gro.Grenton.stateMu.Unlock()
+	return gro.state, gro.refreshedAt
+}
+
 func (gro *GrentonOutput) checkFreshness() (time.Duration, error) {
-	if gro.refreshedAt.IsZero() {
+	_, refreshedAt := gro.cached()
+	if refreshedAt.IsZero() {
 		return 0, errors.Errorf("output was not yet refreshed")
 	}
 
-	return time.Since(gro.refreshedAt), nil
+	return time.Since(refreshedAt), nil
 }
 
 func (gro *GrentonOutput) GetState() (bool, error) {
-	if time.Since(gro.refreshedAt) > grentonObjectFreshness {
+	if _, refreshedAt := gro.cached(); time.Since(refreshedAt) > grentonObjectFreshness {
 		err := gro.Grenton.updateState()
 		if err != nil {
 			return false, errors.Wrap(err, "failed to refresh state")
 		}
 	}
-	return gro.state, nil
+	state, _ := gro.cached()
+	return state, nil
 }
 
 func (gro *GrentonOutput) Set(state bool) error {
@@ -126,11 +138,15 @@ type GrentonIO struct {
 
 	ObjectFreshnessDuration string
 
-	setUrl          *url.URL
-	getUrl          *url.URL
-	ready           bool
-	outputs         []*GrentonOutput
-	gateLock        *sync.Mutex
+	setUrl   *url.URL
+	getUrl   *url.URL
+	ready    bool
+	outputs  []*GrentonOutput
+	gateLock *sync.Mutex
+	// stateMu guards every output's cached state and refreshedAt. It is a
+	// leaf lock, never held across a gate request, so readers do not wait
+	// behind a slow refresh (gateLock is held across HTTP calls).
+	stateMu         sync.Mutex
 	objectFreshness time.Duration
 	logger          *log.Logger
 }
@@ -233,12 +249,14 @@ func (gio *GrentonIO) updateState() (err error) {
 			err = errors.Wrapf(convertErr, "failed to convert grenton object id (%s) to int", obj.Id)
 			return
 		}
+		gio.stateMu.Lock()
 		for _, out := range gio.outputs {
 			if out.id == uint16(idInt) {
 				out.state = obj.Light.State
 				out.refreshedAt = time.Now()
 			}
 		}
+		gio.stateMu.Unlock()
 	}
 
 	for _, out := range gio.outputs {

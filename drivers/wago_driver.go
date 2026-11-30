@@ -854,7 +854,12 @@ func (wdo *WagoDO) String() string {
 	return GetIoIdString(wagoDriverName, IoTypeDigitalOutput, strconv.Itoa(int(wdo.index)))
 }
 
+// SetOnStateUpdate registers the state callback. Set reads it under the
+// driver's mu (while a write may already be in progress), so registration
+// takes the same lock.
 func (wdo *WagoDO) SetOnStateUpdate(onStateUpdate func(bool)) error {
+	wdo.driver.mu.Lock()
+	defer wdo.driver.mu.Unlock()
 	wdo.onStateUpdate = onStateUpdate
 	return nil
 }

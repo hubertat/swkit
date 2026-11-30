@@ -2,6 +2,8 @@ package drivers
 
 import (
 	"context"
+	"io"
+	"sync"
 	"testing"
 )
 
@@ -160,4 +162,45 @@ func TestMockGetOutput(t *testing.T) {
 	output.Set(want)
 	got, _ = output.GetState()
 	assertBools(t, got, want)
+}
+
+// Mock outputs are read and written from several goroutines at once (the
+// sync ticker, the state provider, commands, the auto-off observer). Run
+// with -race.
+func TestMockOutputsConcurrentAccess(t *testing.T) {
+	md := &MockIoDriver{}
+	if err := md.Setup(context.Background(), []string{"mock_driver|d_out|1"}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	dOut, err := md.GetDigitalOutput("1")
+	if err != nil {
+		t.Fatalf("GetDigitalOutput: %v", err)
+	}
+	aOut, err := md.GetAnalogOutput("2")
+	if err != nil {
+		t.Fatalf("GetAnalogOutput: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if w%2 == 0 {
+					_ = dOut.Set(i%2 == 0)
+					_ = aOut.Set(i)
+				} else {
+					_, _ = dOut.GetState()
+					_, _ = aOut.GetState()
+				}
+			}
+		}(w)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		md.MonitorStateChanges(io.Discard)
+	}()
+	wg.Wait()
 }

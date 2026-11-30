@@ -6,13 +6,18 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/charmbracelet/log"
 	"github.com/hubertat/swkit/logging"
 	"github.com/hubertat/swkit/mqtt"
 )
 
+// MockOutput is an in-memory DigitalOutput. Its state is guarded by mu, so
+// it can be read and written concurrently (sync ticker, state provider,
+// auto-off observer and commands all touch outputs at once).
 type MockOutput struct {
+	mu               sync.Mutex
 	state            bool
 	id               string
 	writeTo          io.Writer
@@ -25,10 +30,14 @@ func NewMockOutput(id string) *MockOutput {
 }
 
 func (mo *MockOutput) GetState() (bool, error) {
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
 	return mo.state, nil
 }
 
 func (mo *MockOutput) Set(state bool) error {
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
 	if mo.writeStateChange && state != mo.state {
 		fmt.Fprintf(mo.writeTo, "[pin %s] state changed to %v\n", mo.id, mo.state)
 	}
@@ -54,8 +63,10 @@ func (mi *MockInput) IsHealthy() bool {
 	return true
 }
 
-// MockAnalogOutput is an in-memory AnalogOutput for testing.
+// MockAnalogOutput is an in-memory AnalogOutput for testing. Its value is
+// guarded by mu, like MockOutput's state.
 type MockAnalogOutput struct {
+	mu       sync.Mutex
 	value    int
 	id       string
 	min, max int
@@ -71,10 +82,14 @@ func (mao *MockAnalogOutput) GetMinMax() (int, int) {
 }
 
 func (mao *MockAnalogOutput) GetState() (int, error) {
+	mao.mu.Lock()
+	defer mao.mu.Unlock()
 	return mao.value, nil
 }
 
 func (mao *MockAnalogOutput) Set(value int) error {
+	mao.mu.Lock()
+	defer mao.mu.Unlock()
 	mao.value = value
 	return nil
 }
@@ -218,8 +233,10 @@ func (md *MockIoDriver) GetAllIo() (inputs []string, outputs []string) {
 
 func (md *MockIoDriver) MonitorStateChanges(writer io.Writer) {
 	for _, out := range md.outputs {
+		out.mu.Lock()
 		out.writeTo = writer
 		out.writeStateChange = true
+		out.mu.Unlock()
 	}
 }
 
