@@ -1,6 +1,8 @@
 package app
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -119,6 +121,40 @@ func TestValidateEditableConfigAutoOffRange(t *testing.T) {
 		}
 		if len(errs) != 3 {
 			t.Errorf("AutoOffSeconds %d: got %d problems %v, want 3", v, len(errs), errs)
+		}
+	}
+}
+
+// TestParseAutoOffSharedCases pins app.ParseAutoOff to the case table shared
+// with its JavaScript twin (parseAutoOff in server/web_static/schema.js),
+// exact messages included. The same file is run against the JavaScript
+// parser in a browser (window.swkitSchema.parseAutoOff); a change to either
+// parser must keep both matching the table.
+func TestParseAutoOffSharedCases(t *testing.T) {
+	data, err := os.ReadFile("testdata/auto_off_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		In      string `json:"in"`
+		Seconds *int   `json:"seconds"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) < 50 {
+		t.Fatalf("only %d cases", len(cases))
+	}
+	for _, c := range cases {
+		got, err := ParseAutoOff(c.In)
+		switch {
+		case c.Seconds != nil:
+			if err != nil || got != *c.Seconds {
+				t.Errorf("ParseAutoOff(%q) = %d, %v; want %d", c.In, got, err, *c.Seconds)
+			}
+		case err == nil || err.Error() != c.Error:
+			t.Errorf("ParseAutoOff(%q) = %d, %v; want error %q", c.In, got, err, c.Error)
 		}
 	}
 }

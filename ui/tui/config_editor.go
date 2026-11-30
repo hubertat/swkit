@@ -148,6 +148,9 @@ type ConfigEditor struct {
 	fieldCursor int
 	editing     bool
 	textInput   textinput.Model
+	// fieldError is the validation error of the field being edited (the
+	// auto-off period), shown next to it while the input stays open.
+	fieldError string
 
 	// Button ControlDevices sub-editor
 	ctrlCursor      int
@@ -467,13 +470,60 @@ func (ce *ConfigEditor) rebuildItems() {
 }
 
 // lightFieldCount returns the number of editable fields for a Light
-func lightFieldCount() int { return 3 } // Name, DigitalOutName, DisableHomekit
+func lightFieldCount() int { return 4 } // Name, DigitalOutName, AutoOffSeconds, DisableHomekit
 
 // dimmableLightFieldCount returns the number of editable fields for a DimmableLight
-func dimmableLightFieldCount() int { return 5 } // Name, DigitalOutName (optional), AnalogOutName, DefaultSetpoint, DisableHomekit
+func dimmableLightFieldCount() int { return 6 } // Name, DigitalOutName (optional), AnalogOutName, DefaultSetpoint, AutoOffSeconds, DisableHomekit
 
 // outletFieldCount returns the number of editable fields for an Outlet
-func outletFieldCount() int { return 3 } // Name, DigitalOutName, DisableHomekit
+func outletFieldCount() int { return 4 } // Name, DigitalOutName, AutoOffSeconds, DisableHomekit
+
+// Field indexes of the auto-off period and of Disable HomeKit, which follows
+// it, in the light, outlet and dimmable light forms.
+const (
+	lightFieldAutoOff    = 2
+	lightFieldHomekit    = 3
+	outletFieldAutoOff   = 2
+	outletFieldHomekit   = 3
+	dimmableFieldAutoOff = 4
+	dimmableFieldHomekit = 5
+)
+
+// formatAutoOff is how an auto-off period is shown and pre-filled for
+// editing: app.FormatStepDelay ("1h30m"), and "" for none.
+func formatAutoOff(seconds int) string {
+	if seconds <= 0 {
+		return ""
+	}
+	return app.FormatStepDelay(time.Duration(seconds) * time.Second)
+}
+
+// commitAutoOff parses the text input with the shared grammar
+// (app.ParseAutoOff) into *dst. On invalid input it keeps *dst, records the
+// error to show next to the field and returns false: the caller keeps the
+// input open with the typed text for correction.
+func (ce *ConfigEditor) commitAutoOff(dst *int) bool {
+	secs, err := app.ParseAutoOff(ce.textInput.Value())
+	if err != nil {
+		ce.fieldError = err.Error()
+		return false
+	}
+	ce.fieldError = ""
+	if secs != *dst {
+		*dst = secs
+		ce.markDirty()
+	}
+	return true
+}
+
+// startEditingAutoOff opens the text input on an auto-off period.
+func (ce *ConfigEditor) startEditingAutoOff(seconds int) tea.Cmd {
+	ce.fieldError = ""
+	ce.textInput.SetValue(formatAutoOff(seconds))
+	ce.textInput.Focus()
+	ce.editing = true
+	return textinput.Blink
+}
 
 // buttonBaseFieldCount returns the number of base fields for a Button (before ControlDevices)
 func buttonBaseFieldCount() int { return 3 } // Name, EventInputName, DisableHomekit
@@ -791,7 +841,7 @@ func (ce *ConfigEditor) updateEditLight(msg tea.Msg) tea.Cmd {
 			ce.openIoPicker("output", 1)
 		}
 	case " ":
-		if ce.fieldCursor == 2 { // DisableHomekit
+		if ce.fieldCursor == lightFieldHomekit {
 			light.DisableHomekit = !light.DisableHomekit
 			ce.markDirty()
 		}
@@ -815,7 +865,9 @@ func (ce *ConfigEditor) startEditingLightField(light *app.LightEditConfig) tea.C
 		ce.textInput.Focus()
 		ce.editing = true
 		return textinput.Blink
-	case 2: // DisableHomekit (toggle)
+	case lightFieldAutoOff:
+		return ce.startEditingAutoOff(light.AutoOffSeconds)
+	case lightFieldHomekit: // DisableHomekit (toggle)
 		light.DisableHomekit = !light.DisableHomekit
 		ce.markDirty()
 	}
@@ -864,7 +916,7 @@ func (ce *ConfigEditor) updateEditDimmableLight(msg tea.Msg) tea.Cmd {
 			ce.openIoPicker("analog_output", 2)
 		}
 	case " ":
-		if ce.fieldCursor == 4 { // DisableHomekit
+		if ce.fieldCursor == dimmableFieldHomekit {
 			dl.DisableHomekit = !dl.DisableHomekit
 			ce.markDirty()
 		}
@@ -898,7 +950,9 @@ func (ce *ConfigEditor) startEditingDimmableLightField(dl *app.DimmableLightEdit
 		ce.textInput.Focus()
 		ce.editing = true
 		return textinput.Blink
-	case 4: // DisableHomekit (toggle)
+	case dimmableFieldAutoOff:
+		return ce.startEditingAutoOff(dl.AutoOffSeconds)
+	case dimmableFieldHomekit: // DisableHomekit (toggle)
 		dl.DisableHomekit = !dl.DisableHomekit
 		ce.markDirty()
 	}
@@ -933,12 +987,17 @@ func (ce *ConfigEditor) handleDimmableTextEditing(msg tea.KeyMsg, dl *app.Dimmab
 				dl.DefaultSetpoint = v
 				ce.markDirty()
 			}
+		case dimmableFieldAutoOff:
+			if !ce.commitAutoOff(&dl.AutoOffSeconds) {
+				return nil
+			}
 		}
 		ce.editing = false
 		ce.textInput.Blur()
 		return nil
 	case tea.KeyEsc:
 		ce.editing = false
+		ce.fieldError = ""
 		ce.textInput.Blur()
 		return nil
 	default:
@@ -986,7 +1045,7 @@ func (ce *ConfigEditor) updateEditOutlet(msg tea.Msg) tea.Cmd {
 			ce.openIoPicker("output", 1)
 		}
 	case " ":
-		if ce.fieldCursor == 2 { // DisableHomekit
+		if ce.fieldCursor == outletFieldHomekit {
 			outlet.DisableHomekit = !outlet.DisableHomekit
 			ce.markDirty()
 		}
@@ -1010,7 +1069,9 @@ func (ce *ConfigEditor) startEditingOutletField(outlet *app.OutletEditConfig) te
 		ce.textInput.Focus()
 		ce.editing = true
 		return textinput.Blink
-	case 2: // DisableHomekit (toggle)
+	case outletFieldAutoOff:
+		return ce.startEditingAutoOff(outlet.AutoOffSeconds)
+	case outletFieldHomekit: // DisableHomekit (toggle)
 		outlet.DisableHomekit = !outlet.DisableHomekit
 		ce.markDirty()
 	}
@@ -1032,12 +1093,17 @@ func (ce *ConfigEditor) handleOutletTextEditing(msg tea.KeyMsg, outlet *app.Outl
 		case 1:
 			outlet.DigitalOutName = value
 			ce.markDirty()
+		case outletFieldAutoOff:
+			if !ce.commitAutoOff(&outlet.AutoOffSeconds) {
+				return nil
+			}
 		}
 		ce.editing = false
 		ce.textInput.Blur()
 		return nil
 	case tea.KeyEsc:
 		ce.editing = false
+		ce.fieldError = ""
 		ce.textInput.Blur()
 		return nil
 	default:
@@ -1063,6 +1129,10 @@ func (ce *ConfigEditor) handleTextEditing(msg tea.KeyMsg, light *app.LightEditCo
 			case 1:
 				light.DigitalOutName = value
 				ce.markDirty()
+			case lightFieldAutoOff:
+				if !ce.commitAutoOff(&light.AutoOffSeconds) {
+					return nil
+				}
 			}
 		} else if ce.mode == ConfigModeEditButton && button != nil {
 			switch ce.fieldCursor {
@@ -1082,6 +1152,7 @@ func (ce *ConfigEditor) handleTextEditing(msg tea.KeyMsg, light *app.LightEditCo
 		return nil
 	case tea.KeyEsc:
 		ce.editing = false
+		ce.fieldError = ""
 		ce.textInput.Blur()
 		return nil
 	default:
@@ -1711,7 +1782,7 @@ func (ce *ConfigEditor) viewList(theme Theme, height int) string {
 				ioText = theme.Muted.Render("[no IO]")
 			}
 
-			line := prefix + IconLight + " " + theme.Primary.Render(padRight(l.Name, 20)) + " " + ioText + hkText
+			line := prefix + IconLight + " " + theme.Primary.Render(padRight(l.Name, 20)) + " " + ioText + hkText + autoOffListText(theme, l.AutoOffSeconds)
 			lines = append(lines, style.Render(line))
 		}
 	}
@@ -1747,7 +1818,7 @@ func (ce *ConfigEditor) viewList(theme Theme, height int) string {
 				ioText = theme.Muted.Render("[no IO]")
 			}
 
-			line := prefix + IconLight + " " + theme.Primary.Render(padRight(dl.Name, 20)) + " " + ioText + hkText
+			line := prefix + IconLight + " " + theme.Primary.Render(padRight(dl.Name, 20)) + " " + ioText + hkText + autoOffListText(theme, dl.AutoOffSeconds)
 			lines = append(lines, style.Render(line))
 		}
 	}
@@ -1778,7 +1849,7 @@ func (ce *ConfigEditor) viewList(theme Theme, height int) string {
 				ioText = theme.Muted.Render("[no IO]")
 			}
 
-			line := prefix + IconOutlet + " " + theme.Primary.Render(padRight(o.Name, 20)) + " " + ioText + hkText
+			line := prefix + IconOutlet + " " + theme.Primary.Render(padRight(o.Name, 20)) + " " + ioText + hkText + autoOffListText(theme, o.AutoOffSeconds)
 			lines = append(lines, style.Render(line))
 		}
 	}
@@ -1885,8 +1956,10 @@ func (ce *ConfigEditor) viewEditLight(theme Theme) string {
 	// DigitalOutName field
 	fields = append(fields, ce.renderTextField(theme, "IO Output", light.DigitalOutName, 1))
 
+	fields = append(fields, ce.renderAutoOffField(theme, light.AutoOffSeconds, lightFieldAutoOff)...)
+
 	// DisableHomekit field
-	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", light.DisableHomekit, 2))
+	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", light.DisableHomekit, lightFieldHomekit))
 
 	content := strings.Join(fields, "\n")
 	result := theme.Box.Width(50).Render(content)
@@ -1913,7 +1986,8 @@ func (ce *ConfigEditor) viewEditDimmableLight(theme Theme) string {
 	fields = append(fields, ce.renderTextField(theme, "IO Out (optional)", dl.DigitalOutName, 1))
 	fields = append(fields, ce.renderTextField(theme, "IO Analog (bright)", dl.AnalogOutName, 2))
 	fields = append(fields, ce.renderTextField(theme, "Default Brightness (0-100)", strconv.Itoa(dl.DefaultSetpoint), 3))
-	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", dl.DisableHomekit, 4))
+	fields = append(fields, ce.renderAutoOffField(theme, dl.AutoOffSeconds, dimmableFieldAutoOff)...)
+	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", dl.DisableHomekit, dimmableFieldHomekit))
 
 	content := strings.Join(fields, "\n")
 	result := theme.Box.Width(50).Render(content)
@@ -1938,7 +2012,8 @@ func (ce *ConfigEditor) viewEditOutlet(theme Theme) string {
 	fields := []string{title, ""}
 	fields = append(fields, ce.renderTextField(theme, "Name", outlet.Name, 0))
 	fields = append(fields, ce.renderTextField(theme, "IO Output", outlet.DigitalOutName, 1))
-	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", outlet.DisableHomekit, 2))
+	fields = append(fields, ce.renderAutoOffField(theme, outlet.AutoOffSeconds, outletFieldAutoOff)...)
+	fields = append(fields, ce.renderBoolField(theme, "Disable HomeKit", outlet.DisableHomekit, outletFieldHomekit))
 
 	content := strings.Join(fields, "\n")
 	result := theme.Box.Width(50).Render(content)
@@ -2014,6 +2089,43 @@ func (ce *ConfigEditor) renderTextField(theme Theme, label, value string, fieldI
 	}
 
 	return prefix + labelStr + displayVal
+}
+
+// autoOffListText is the configured auto-off period in a list row.
+func autoOffListText(theme Theme, seconds int) string {
+	if seconds <= 0 {
+		return ""
+	}
+	return theme.Muted.Render(" (off after " + formatAutoOff(seconds) + ")")
+}
+
+// autoOffNoteWidth wraps the hint or error under the auto-off field inside
+// the 50-column edit box, indented under the field.
+const autoOffNoteWidth = 42
+
+// renderAutoOffField renders the auto-off period ("never" when none) and,
+// while it is being edited with invalid input, the error under it.
+func (ce *ConfigEditor) renderAutoOffField(theme Theme, seconds, fieldIdx int) []string {
+	if ce.editing && ce.fieldCursor == fieldIdx {
+		lines := []string{ce.renderTextField(theme, "Auto off", "", fieldIdx)}
+		hint := theme.Muted.Width(autoOffNoteWidth).Render("e.g. 30m, 1h30m or 90 (seconds); empty = never")
+		if ce.fieldError != "" {
+			hint = theme.Error.Width(autoOffNoteWidth).Render(ce.fieldError)
+		}
+		for _, l := range strings.Split(hint, "\n") {
+			lines = append(lines, "    "+l)
+		}
+		return lines
+	}
+	prefix := "  "
+	if ce.fieldCursor == fieldIdx {
+		prefix = "▶ "
+	}
+	val := theme.Muted.Render("never")
+	if seconds > 0 {
+		val = theme.Primary.Render(formatAutoOff(seconds))
+	}
+	return []string{prefix + theme.Secondary.Render(padRight("Auto off:", 18)) + val}
 }
 
 // renderBoolField renders a boolean toggle field
