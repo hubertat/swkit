@@ -15,14 +15,34 @@ import (
 // scene_schedule_test.go.
 
 // failingDimmer is a Dimmable whose brightness read always fails, so a
-// relative brightness step returns an error.
-type failingDimmer struct{ name string }
+// relative brightness step returns an error. It counts every call.
+type failingDimmer struct {
+	name  string
+	mu    sync.Mutex
+	reads int
+	sets  int
+}
 
-func (d *failingDimmer) Name() string                { return d.name }
-func (d *failingDimmer) SetValue(bool)               {}
-func (d *failingDimmer) Toggle()                     {}
-func (d *failingDimmer) SetBrightness(int)           {}
-func (d *failingDimmer) GetBrightness() (int, error) { return 0, errors.New("read failed") }
+func (d *failingDimmer) Name() string  { return d.name }
+func (d *failingDimmer) SetValue(bool) { d.count(&d.sets) }
+func (d *failingDimmer) Toggle()       { d.count(&d.sets) }
+func (d *failingDimmer) SetBrightness(int) {
+	d.count(&d.sets)
+}
+func (d *failingDimmer) GetBrightness() (int, error) {
+	d.count(&d.reads)
+	return 0, errors.New("read failed")
+}
+func (d *failingDimmer) count(n *int) {
+	d.mu.Lock()
+	*n++
+	d.mu.Unlock()
+}
+func (d *failingDimmer) calls() (reads, sets int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reads, d.sets
+}
 
 // admitCounter is a fake admit: it admits (or refuses with err) and counts
 // how often admit and its release were called.
@@ -111,6 +131,47 @@ func TestSceneAC8_ScheduledStepErrorKeepsStateSelected(t *testing.T) {
 	}
 	if ad.admits != 1 {
 		t.Errorf("admit called %d times, want 1 (no retry)", ad.admits)
+	}
+	if reads, sets := d.calls(); reads != 1 || sets != 0 {
+		t.Errorf("device attempts: %d reads, %d writes; want one read and no write (no retry)", reads, sets)
+	}
+}
+
+// AC8 / Q15: a scheduled activation is an ordinary one: it restarts the
+// toggle-timeout clock.
+func TestSceneAC8_ScheduledActivationRestartsToggleTimeout(t *testing.T) {
+	a := newRecordingDevice("A")
+	sc, err := NewScene(SceneConfig{
+		Name:                 "T",
+		Devices:              []string{"A"},
+		ToggleTimeoutSeconds: 60,
+		States: []SceneStateConfig{
+			{Name: "Off", Actions: []string{"off:A"}},
+			{Name: "On", Actions: []string{"on:A"}},
+			{Name: "Two", Actions: []string{"brightness:20:A"}},
+		},
+	}, resolverFrom(a), log.New(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	now := t0
+	sc.now = func() time.Time { return now }
+	if err := sc.Activate(1); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(50 * time.Second)
+	ad := &admitCounter{}
+	if _, err := sc.ActivateScheduled(1, false, ad.admit, nil); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(100 * time.Second) // 100 s after the manual, 50 s after the scheduled one
+	if cur, next := sc.ToggleInfo(); cur != 1 || next != 2 {
+		t.Errorf("ToggleInfo = %d, %d; want 1, 2 (the scheduled activation restarted the timeout)", cur, next)
+	}
+	now = t0.Add(110 * time.Second)
+	if _, next := sc.ToggleInfo(); next != 0 {
+		t.Errorf("60 s after the scheduled activation the toggle should go to 0, got %d", next)
 	}
 }
 
@@ -238,42 +299,58 @@ func TestSceneAC8_RacingTogglesNeverScheduleOnNonZero(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var bad []int
-	selections := 0
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := 0; i < 16; i++ {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			sc.Toggle()
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			var seen int
-			admit := func() (func(), error) {
-				seen = sc.current // sc.mu is held by the caller
-				return func() {}, nil
-			}
-			if _, err := sc.ActivateScheduled(2, true, admit, func(int) {
-				mu.Lock()
-				defer mu.Unlock()
-				selections++
-				if seen != 0 {
-					bad = append(bad, seen)
+	selections, skips := 0, 0
+	// Rounds of racing toggles and scheduled activations, until both a
+	// successful scheduled selection and a skip have raced (bounded).
+	for round := 0; round < 500 && (selections == 0 || skips == 0 || round < 4); round++ {
+		if err := sc.Activate(0); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 8; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				sc.Toggle()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				var seen int
+				admit := func() (func(), error) {
+					seen = sc.current // sc.mu is held by the caller
+					return func() {}, nil
 				}
-			}); err != nil && !errors.Is(err, errSceneNotFromOff) {
-				t.Errorf("ActivateScheduled: %v", err)
-			}
-		}()
+				_, err := sc.ActivateScheduled(2, true, admit, func(int) {
+					mu.Lock()
+					defer mu.Unlock()
+					selections++
+					if seen != 0 {
+						bad = append(bad, seen)
+					}
+				})
+				switch {
+				case errors.Is(err, errSceneNotFromOff):
+					mu.Lock()
+					skips++
+					mu.Unlock()
+				case err != nil:
+					t.Errorf("ActivateScheduled: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
 	}
-	close(start)
-	wg.Wait()
 	if len(bad) > 0 {
 		t.Errorf("scheduled OnlyFromOff activations selected on top of states %v", bad)
 	}
-	t.Logf("%d scheduled selections", selections)
+	if selections == 0 || skips == 0 {
+		t.Errorf("no race exercised both outcomes: %d selections, %d skips", selections, skips)
+	}
+	t.Logf("%d scheduled selections, %d skips", selections, skips)
 }
 
 // AC9(c), scene part: a manual activation of a closed scene does nothing.
