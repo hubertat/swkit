@@ -83,6 +83,13 @@ func parseSwKit(configPath string) (*swkit.SwKit, error) {
 	return sk, nil
 }
 
+// startHomeKit and runTicker are what startServices calls; tests wrap them to
+// observe the order.
+var (
+	startHomeKit = (*swkit.SwKit).StartHomeKit
+	runTicker    = (*swkit.SwKit).StartTicker
+)
+
 // startServices starts HomeKit (if configured) and then the sync ticker for sk.
 //
 // The ticker starts only after StartHomeKit has returned: StartHomeKit runs
@@ -96,7 +103,7 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 	var hkErrCh <-chan error
 	if len(sk.HkPin) == 8 {
 		var err error
-		hkCancel, hkErrCh, err = sk.StartHomeKit(ctx, version)
+		hkCancel, hkErrCh, err = startHomeKit(sk, ctx, version)
 		if err != nil {
 			logger.Error("failed to start HomeKit", "err", err)
 		} else {
@@ -106,7 +113,7 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 
 	done := make(chan struct{})
 	go func() {
-		sk.StartTicker(ctx, syncDuration, forceEvery)
+		runTicker(sk, ctx, syncDuration, forceEvery)
 		close(done)
 	}()
 

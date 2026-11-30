@@ -188,3 +188,29 @@ func TestGpioCloseWaitsForAccessInProgress(t *testing.T) {
 		t.Errorf("memory accessed after unmap: %v", mem.afterUnmap)
 	}
 }
+
+// With input filtering on, Close is idempotent (a second Close used to send
+// on the closed filter-loop channel and panic), and a filtered input fails
+// after Close like every other access.
+func TestGpioCloseTwiceWithFilter(t *testing.T) {
+	gp := &GpIO{mem: newStubGpioMemory(), FilterInputsMs: 5}
+	if err := gp.Setup(context.Background(), []string{"gpio|d_out|5", "gpio|d_in|6"}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	in, err := gp.GetDigitalInput("6")
+	if err != nil {
+		t.Fatalf("GetDigitalInput: %v", err)
+	}
+	if _, err := in.GetState(); err != nil {
+		t.Fatalf("filtered GetState before Close: %v", err)
+	}
+	if err := gp.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := gp.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := in.GetState(); !errors.Is(err, errGpioClosed) {
+		t.Errorf("filtered GetState after Close = %v, want errGpioClosed", err)
+	}
+}

@@ -2,10 +2,13 @@ package drivers
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hubertat/swkit/drivers/shelly"
+	"github.com/hubertat/swkit/drivers/shelly/components"
+	"github.com/hubertat/swkit/drivers/shelly/events"
 	"github.com/hubertat/swkit/logging"
 	"github.com/hubertat/swkit/mqtt"
 )
@@ -127,4 +130,53 @@ func TestShellyStateCallbackRegistrationDuringWrite(t *testing.T) {
 	}()
 	close(start)
 	wg.Wait()
+}
+
+// A button subscribing to a Shelly input (Setup subscribes buttons late,
+// possibly while events already arrive) races with dispatchEvents firing the
+// input's subscriptions. Run with -race.
+func TestShellyInputSubscribeDuringEvents(t *testing.T) {
+	she := newUnmatchedPlus10vIO(t)
+	in := she.inputs[0]
+	ev := []shelly.Event{{ComponentType: components.ComponentTypeInput, ComponentId: 0, EventType: events.ShellyEventSinglePush}}
+
+	var fired atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			she.dispatchEvents(plus10vId, ev)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 50 {
+			if err := in.Subscribe(PushEventSinglePress, func(PushEvent) { fired.Add(1) }); err != nil {
+				t.Errorf("Subscribe: %v", err)
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	she.dispatchEvents(plus10vId, ev)
+	if got := fired.Load(); got < 50 {
+		t.Errorf("handlers fired %d times after all subscriptions, want at least 50", got)
+	}
+}
+
+// Outputs are created with the driver's ioMu; one without it refuses to
+// register a callback instead of assigning it unsynchronised.
+func TestShellyOutputCallbackNeedsDriverLock(t *testing.T) {
+	var mu sync.RWMutex
+	if err := newShellyOutput(&mu, plus10vId, 0, outputKindSwitch).SetOnStateUpdate(func(bool) {}); err != nil {
+		t.Errorf("SetOnStateUpdate with driver lock: %v", err)
+	}
+	if err := (&ShellyOutput{deviceId: plus10vId}).SetOnStateUpdate(func(bool) {}); err == nil {
+		t.Error("SetOnStateUpdate without driver lock succeeded")
+	}
 }

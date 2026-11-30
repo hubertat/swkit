@@ -155,7 +155,7 @@ func (she *ShellyIO) Setup(ctx context.Context, ios []string) (err error) {
 			if component == componentLight {
 				kind = outputKindLight
 			}
-			she.outputs = append(she.outputs, &ShellyOutput{deviceId: actualDeviceId, switchNo: ioNo, kind: kind, ioMu: &she.ioMu})
+			she.outputs = append(she.outputs, newShellyOutput(&she.ioMu, actualDeviceId, ioNo, kind))
 			logger.Debug("adding d_out", "dev id:", actualDeviceId, "io no:", ioNo, "kind", component)
 
 		case IoTypeAnalogOutput:
@@ -315,6 +315,7 @@ func (she *ShellyIO) matchDevices() error {
 	var err error
 	for ix, output := range she.outputs {
 		if output.ioMu == nil {
+			// Only outputs built without newShellyOutput (test literals).
 			output.ioMu = &she.ioMu
 		}
 		if output.device() == nil {
@@ -767,8 +768,8 @@ type ShellyOutput struct {
 
 	// onStateUpdate is read by the status handler under the driver's ioMu
 	// (notifyStateChanges), so SetOnStateUpdate assigns it under the same
-	// lock. ioMu points at ShellyIO.ioMu; it is set when the output is
-	// created in Setup, or at the latest by matchDevices.
+	// lock. ioMu points at ShellyIO.ioMu and is set by newShellyOutput;
+	// an output without it cannot register a callback.
 	onStateUpdate func(bool)
 	ioMu          *sync.RWMutex
 
@@ -782,14 +783,20 @@ func (sout *ShellyOutput) device() *shelly.ShellyDevice {
 	return sout.dev.Load()
 }
 
+// newShellyOutput creates an output of the driver whose ioMu is mu.
+func newShellyOutput(mu *sync.RWMutex, deviceId string, no int, kind shellyOutputKind) *ShellyOutput {
+	return &ShellyOutput{deviceId: deviceId, switchNo: no, kind: kind, ioMu: mu}
+}
+
 func (sout *ShellyOutput) SetOnStateUpdate(onStateUpdate func(bool)) error {
 	if onStateUpdate == nil {
 		return errors.New("onStateUpdate function cannot be nil")
 	}
-	if sout.ioMu != nil {
-		sout.ioMu.Lock()
-		defer sout.ioMu.Unlock()
+	if sout.ioMu == nil {
+		return errors.New("shelly output not attached to a driver, cannot register a state callback")
 	}
+	sout.ioMu.Lock()
+	defer sout.ioMu.Unlock()
 	sout.onStateUpdate = onStateUpdate
 	return nil
 }
@@ -949,13 +956,19 @@ type ShellyInput struct {
 	// dev is bound late by matchDevices; see ShellyOutput.dev.
 	dev atomic.Pointer[shelly.ShellyDevice]
 
+	// subMu guards logger and subscriptions: Subscribe (a button starting,
+	// possibly late) appends while dispatchEvents fires them from the MQTT
+	// handler. Handlers run outside it.
+	subMu  sync.Mutex
 	logger *log.Logger
 
-	subscriptions []struct {
-		shellyEvent events.ShellyEventType
-		swkitEvent  PushEvent
-		handler     func(PushEvent)
-	}
+	subscriptions []shellyInputSubscription
+}
+
+type shellyInputSubscription struct {
+	shellyEvent events.ShellyEventType
+	swkitEvent  PushEvent
+	handler     func(PushEvent)
 }
 
 func (sin *ShellyInput) getStringId() string {
@@ -970,7 +983,7 @@ var shellyEventMap = map[PushEvent]events.ShellyEventType{
 }
 
 func (sin *ShellyInput) Subscribe(eventTypes PushEvent, handler func(PushEvent)) error {
-	registered := 0
+	var subs []shellyInputSubscription
 	for _, evt := range AllPushEvents() {
 		if eventTypes&evt != evt {
 			continue
@@ -979,38 +992,40 @@ func (sin *ShellyInput) Subscribe(eventTypes PushEvent, handler func(PushEvent))
 		if !ok {
 			return errors.New("unsupported event type for shelly input: " + evt.String())
 		}
-		sin.subscriptions = append(sin.subscriptions, struct {
-			shellyEvent events.ShellyEventType
-			swkitEvent  PushEvent
-			handler     func(PushEvent)
-		}{
+		subs = append(subs, shellyInputSubscription{
 			shellyEvent: shellE,
 			swkitEvent:  evt,
 			handler:     handler,
 		})
-		registered++
 	}
-	if registered == 0 {
+	if len(subs) == 0 {
 		return errors.New("no valid event types in bitmask")
 	}
+	sin.subMu.Lock()
+	sin.subscriptions = append(sin.subscriptions, subs...)
+	sin.subMu.Unlock()
 	return nil
 }
 
 func (sin *ShellyInput) findAndFireEvent(shellyEventType events.ShellyEventType) bool {
+	sin.subMu.Lock()
 	if sin.logger == nil {
 		sin.logger = logging.NewLogger(logging.PrefixShelly)
 	}
-
-	fired := false
+	logger := sin.logger
+	var matched []shellyInputSubscription
 	for _, sub := range sin.subscriptions {
 		if sub.shellyEvent == shellyEventType {
-			sin.logger.Debug("shelly input event fired", "device", sin.deviceId, "input", sin.inputNo, "event", shellyEventType)
-			sub.handler(sub.swkitEvent)
-			fired = true
+			matched = append(matched, sub)
 		}
 	}
+	sin.subMu.Unlock()
 
-	return fired
+	for _, sub := range matched {
+		logger.Debug("shelly input event fired", "device", sin.deviceId, "input", sin.inputNo, "event", shellyEventType)
+		sub.handler(sub.swkitEvent)
+	}
+	return len(matched) > 0
 }
 
 // device returns the bound Shelly device, or nil before matching.

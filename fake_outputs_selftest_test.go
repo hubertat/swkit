@@ -169,3 +169,55 @@ func TestFakeOutputsConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// In skip-equal mode a Set fails when the cached reading fails, as Grenton's
+// Set fails when its own GetState does.
+func TestFakeOutputSkipEqualFailsOnReadError(t *testing.T) {
+	out := newFakeDigitalOutput("fake|d_out|1", false)
+	out.SetSkipEqualToReading(true)
+	boom := errors.New("boom")
+	out.SetReadError(boom)
+	if err := out.Set(true); !errors.Is(err, boom) {
+		t.Fatalf("Set with failing read in skip-equal mode = %v, want the read error", err)
+	}
+	if out.Hardware() || len(out.Writes()) != 0 {
+		t.Errorf("failed Set changed the hardware: %v %v", out.Hardware(), out.Writes())
+	}
+}
+
+// IsHealthy neither takes a read gate nor counts as a read.
+func TestFakeOutputIsHealthyLeavesReadGate(t *testing.T) {
+	out := newFakeDigitalOutput("fake|d_out|1", true)
+	g := out.BlockNextRead()
+	if !out.IsHealthy() {
+		t.Fatal("IsHealthy = false")
+	}
+	if out.Reads() != 0 {
+		t.Errorf("IsHealthy counted as a read: %d", out.Reads())
+	}
+	done := make(chan bool, 1)
+	go func() { v, _ := out.GetState(); done <- v }()
+	<-g.Entered() // the gate is still there for the next GetState
+	g.Release()
+	if !<-done {
+		t.Error("GetState after release = false")
+	}
+}
+
+func TestFakeOutputLagAndPollingDoNotCombine(t *testing.T) {
+	mustPanic := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s did not panic", name)
+			}
+		}()
+		f()
+	}
+	a := newFakeDigitalOutput("fake|d_out|1", false)
+	a.SetLag(time.Second)
+	mustPanic("SetPolling after SetLag", func() { a.SetPolling(time.Time{}, time.Second, time.Second) })
+	b := newFakeDigitalOutput("fake|d_out|2", false)
+	b.SetPolling(time.Time{}, time.Second, time.Second)
+	mustPanic("SetLag while polling", func() { b.SetLag(time.Second) })
+}

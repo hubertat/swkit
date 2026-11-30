@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,6 +127,12 @@ func TestStartServicesWithoutHomeKitPin(t *testing.T) {
 // R10-F1, AC14 (partly): with a PIN, the sync ticker starts only after
 // StartHomeKit initialised every accessory, so a forced sync on the first
 // tick never sees a half-built accessory. Run with -race.
+//
+// The order is asserted directly: StartHomeKit is wrapped so that, after
+// every InitHk ran and before it returns, it waits for a ticker that was
+// started too early to show up. A correct order never signals, so the test
+// cannot pass by luck of scheduling; with the ticker started first, its
+// goroutine signals well within the wait.
 func TestStartServicesWithHomeKitPin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(servicesTestConfig), 0644); err != nil {
@@ -137,5 +145,37 @@ func TestStartServicesWithHomeKitPin(t *testing.T) {
 	sk.HkPin = "12344321"
 	sk.HkDirectory = t.TempDir()
 	sk.HkAddress = "127.0.0.1:0"
+
+	origHK, origTicker := startHomeKit, runTicker
+	t.Cleanup(func() { startHomeKit, runTicker = origHK, origTicker })
+	tickerStarted := make(chan struct{})
+	var once sync.Once
+	var hkReturned, tickerEarly atomic.Bool
+	runTicker = func(sk *swkit.SwKit, ctx context.Context, d time.Duration, n int) {
+		once.Do(func() { close(tickerStarted) })
+		origTicker(sk, ctx, d, n)
+	}
+	startHomeKit = func(sk *swkit.SwKit, ctx context.Context, v string) (func(), <-chan error, error) {
+		c, ch, err := origHK(sk, ctx, v)
+		select {
+		case <-tickerStarted:
+			tickerEarly.Store(true)
+		case <-time.After(100 * time.Millisecond):
+		}
+		hkReturned.Store(true)
+		return c, ch, err
+	}
+
 	runServicesBriefly(t, sk)
+	if tickerEarly.Load() {
+		t.Fatal("sync ticker started before StartHomeKit returned")
+	}
+	select {
+	case <-tickerStarted:
+	default:
+		t.Fatal("sync ticker never started")
+	}
+	if !hkReturned.Load() {
+		t.Fatal("StartHomeKit was not called")
+	}
 }

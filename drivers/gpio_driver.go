@@ -30,7 +30,11 @@ type GpIO struct {
 	isReady        bool
 	filterTimer    *time.Ticker
 	quitFilterLoop chan bool
-	logger         *log.Logger
+	// filterStop stops the filter loop started by the last Setup exactly
+	// once, so a second Close does not send on the closed quit channel. It
+	// is not under lifeMu: the loop reads pins through the fence.
+	filterStop *sync.Once
+	logger     *log.Logger
 
 	// Lifetime fence. go-rpio reads and writes pins by dereferencing a
 	// memory mapping that Close unmaps, with no locking of its own, and a
@@ -167,6 +171,13 @@ func (gpi *GpInput) GetState() (state bool, err error) {
 		return gpi.ioStateToBool(raw), nil
 	}
 
+	// A filtered input serves its last filtered state without touching
+	// memory, but after Close it fails like every other access.
+	gpi.driver.lifeMu.RLock()
+	defer gpi.driver.lifeMu.RUnlock()
+	if gpi.driver.closed {
+		return false, errGpioClosed
+	}
 	return gpi.filteredState, nil
 }
 
@@ -290,6 +301,7 @@ func (gp *GpIO) Setup(ctx context.Context, ios []string) error {
 			return errors.New("failed to start filter loop: filter duration must be longer than loop interval (1ms)")
 		}
 		gp.filterTimer = time.NewTicker(filterLoopInterval)
+		gp.filterStop = &sync.Once{}
 		go gp.filterLoop()
 	}
 
@@ -323,10 +335,14 @@ func (gp *GpIO) IsReady() bool {
 func (gp *GpIO) Close() error {
 	// Stop the filter loop before taking the fence: it reads pins through
 	// the fence, and must not be left waiting on lifeMu while Close holds it.
-	if gp.filterTimer != nil {
-		gp.filterTimer.Stop()
-		gp.quitFilterLoop <- true
-		close(gp.quitFilterLoop)
+	// Only once per Setup, so Close is idempotent.
+	if gp.filterTimer != nil && gp.filterStop != nil {
+		timer, quit := gp.filterTimer, gp.quitFilterLoop
+		gp.filterStop.Do(func() {
+			timer.Stop()
+			quit <- true
+			close(quit)
+		})
 	}
 
 	gp.lifeMu.Lock()

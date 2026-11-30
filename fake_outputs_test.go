@@ -23,15 +23,21 @@ import (
 //     for validity after its poll (one second on Wago), after which reads
 //     fail as stale; see SetPolling.
 //   - cached-equality skipping (Grenton style): Set does nothing, and reports
-//     success, when the requested value equals the current reading; see
-//     SetSkipEqualToReading.
+//     success, when the requested value equals the current reading, and fails
+//     when that reading fails (Grenton's Set fails when its own GetState
+//     does); see SetSkipEqualToReading.
 //   - errors: SetWriteError / SetReadError make every Set / GetState fail
 //     until cleared with nil.
 //   - blocking: BlockNextWrite / BlockNextRead hold the next call inside the
 //     "driver" until the returned gate is released. A blocked write takes
 //     effect (or fails, per the write error at release time) when released;
 //     a blocked read samples the value when it is called and returns that
-//     sample when released, like a driver answer that arrives late.
+//     sample when released, like a driver answer that arrives late. The read
+//     gate is taken by whichever GetState comes next, from any caller (an
+//     observer, the provider, a device decision); IsHealthy never takes it.
+//
+// Lag and polling are alternative reading models and cannot be combined:
+// SetPolling panics while a lag is set, and SetLag while polling is on.
 //
 // Outside changes (a wall switch, another controller) are made with
 // SetHardware. Every accepted Set is recorded (Writes); Calls counts every
@@ -168,7 +174,11 @@ func (c *fakeChannel[T]) write(v T) error {
 		return c.writeErr
 	}
 	if c.skipEqual {
-		if cur, err := c.readingLocked(); err == nil && cur == v {
+		cur, err := c.readingLocked()
+		if err != nil {
+			return fmt.Errorf("fake %s: set: read cached state: %w", c.name, err)
+		}
+		if cur == v {
 			return nil
 		}
 	}
@@ -189,10 +199,14 @@ func (c *fakeChannel[T]) SetClock(now func() time.Time) {
 	c.now = now
 }
 
-// SetLag makes readings report the hardware value as it was lag ago.
+// SetLag makes readings report the hardware value as it was lag ago. It
+// panics while polling is on (the two reading models do not combine).
 func (c *fakeChannel[T]) SetLag(lag time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.polling && lag != 0 {
+		panic(fmt.Sprintf("fake %s: SetLag while polling is on", c.name))
+	}
 	c.lag = lag
 }
 
@@ -207,10 +221,14 @@ func (c *fakeChannel[T]) Flush() {
 // SetPolling switches to Wago-style readings: polls at start, start +
 // interval, ...; a reading reports the hardware value at the last poll and
 // fails as stale once more than validity has passed since it. Zero interval
-// switches polling off.
+// switches polling off. It panics while a lag is set (the two reading models
+// do not combine).
 func (c *fakeChannel[T]) SetPolling(start time.Time, interval, validity time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if interval > 0 && c.lag != 0 {
+		panic(fmt.Sprintf("fake %s: SetPolling while a lag is set", c.name))
+	}
 	c.polling = interval > 0
 	c.pollStart, c.pollInterval, c.pollValidity = start, interval, validity
 }
@@ -256,8 +274,9 @@ func (c *fakeChannel[T]) BlockNextWrite() *fakeGate {
 	return g
 }
 
-// BlockNextRead holds the next read inside the fake until the gate is
-// released; it returns the value sampled when it was called.
+// BlockNextRead holds the next read (GetState, whoever calls it next) inside
+// the fake until the gate is released; it returns the value sampled when it
+// was called. IsHealthy does not take the gate.
 func (c *fakeChannel[T]) BlockNextRead() *fakeGate {
 	g := newFakeGate()
 	c.mu.Lock()
@@ -304,8 +323,12 @@ func (c *fakeChannel[T]) Reads() int {
 
 func (c *fakeChannel[T]) String() string { return c.name }
 
+// IsHealthy reports whether a read would succeed now. It neither counts as a
+// read nor takes a BlockNextRead gate.
 func (c *fakeChannel[T]) IsHealthy() bool {
-	_, err := c.read()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.readingLocked()
 	return err == nil
 }
 

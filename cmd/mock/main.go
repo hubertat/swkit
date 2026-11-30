@@ -56,7 +56,14 @@ func main() {
 	sk.HkDirectory = "./mock_homekit"
 
 	logger.Info("starting mock with HomeKit service")
+	// The sync ticker starts only after StartHomeKit has initialised every
+	// accessory, so no Sync runs in the middle of an InitHk.
+	hkCancel, hkErrCh, err := sk.StartHomeKit(ctx, "mock: "+Version)
+	if err != nil {
+		logger.Fatal("failed to start HomeKit", "err", err)
+	}
+	defer hkCancel()
 	go sk.StartTicker(ctx, 250*time.Millisecond, 10)
 
-	logger.Fatal(sk.StartHomeKit(ctx, "mock: "+Version))
+	logger.Fatal("HomeKit terminated", "err", <-hkErrCh)
 }
