@@ -165,11 +165,11 @@ func ParseScheduleAt(s string) (ScheduleAt, error) {
 		if err != nil {
 			return ScheduleAt{}, fmt.Errorf("invalid offset %q in %q: use a duration such as 30m or 1h15m", durStr, s)
 		}
-		if d%time.Minute != 0 {
-			return ScheduleAt{}, fmt.Errorf("offset %q in %q is not a whole number of minutes", durStr, s)
-		}
 		if d > MaxScheduleOffset {
 			return ScheduleAt{}, fmt.Errorf("offset %q in %q exceeds the maximum of %s", durStr, s, FormatStepDelay(MaxScheduleOffset))
+		}
+		if d%time.Minute != 0 {
+			return ScheduleAt{}, fmt.Errorf("offset %q in %q is not a whole number of minutes", durStr, s)
 		}
 		if sign == '-' {
 			d = -d

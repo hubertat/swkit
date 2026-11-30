@@ -246,6 +246,7 @@ func TestValidateSchedules(t *testing.T) {
 		{"dangling sign", ScheduleEntry{At: "sunset+"}, warsaw, []string{`("sunset+")`, "expected a duration"}},
 		{"offset over 12h", ScheduleEntry{At: "sunset+13h"}, warsaw, []string{"exceeds the maximum"}},
 		{"offset not whole minutes", ScheduleEntry{At: "sunrise+90s"}, warsaw, []string{"whole number of minutes"}},
+		{"offset overflowing whole minutes", ScheduleEntry{At: "sunset+9223372036s"}, warsaw, []string{"exceeds the maximum"}},
 		{"unknown weekday", ScheduleEntry{At: "07:00", Days: []string{"Mon", "Xyz"}}, nil, []string{`unknown weekday "Xyz"`}},
 		{"empty Days", ScheduleEntry{At: "07:00", Days: []string{}}, nil, []string{"Days is empty"}},
 		{"Days with Date", ScheduleEntry{At: "07:00", Days: []string{"Mon"}, Date: "12-24"}, nil, []string{"Days and Date"}},
