@@ -76,7 +76,7 @@
     }
     const SCHEDULE_STATUS_HELP = {
         'waiting for clock': 'The controller\u2019s clock is not set yet (it reads a date before 2026), so no scheduled scene change runs until it is.',
-        'waiting: clock went back': 'The controller\u2019s clock went back; scheduled changes resume once it passes the time already reached.',
+        'waiting: clock went back': 'The controller\u2019s clock went back. Scheduled changes resume once it passes the time already reached again; if it went back more than 25 hours, the earlier time is taken as wrong and scheduling restarts from the new time at its next check.',
         'not running': 'The scheduler is not running; this is normal for a moment while the config reloads.',
         'not running in this program': 'Schedules run only in the swkit daemon.',
     };
