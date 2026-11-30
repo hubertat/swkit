@@ -1695,11 +1695,12 @@ func TestSchedulerAC12_ReadOverlappingScan(t *testing.T) {
 	h := newSchedHarness(t, ts("07:59"), harnessOpt{}, srule(t, sc, 1, 0, at("08:00")))
 	h.begin()
 	h.pauseTakes(pauseAll)
-	h.clk.set(ts("08:01:59")) // the read starts before the loop's 08:02 sample
-	// Review item 14: the read's clock sample must be taken with the
-	// scheduler mutex held by the read itself: not while the loop holds it
-	// (sampled between the hook and Lock) and not unlocked.
-	var loopHolds, inScan atomic.Bool
+	// Review item 14 and review 2: the read's clock sample must be taken with
+	// the scheduler mutex held by the read itself: after Next has taken it
+	// (hookNextLocked), and with the mutex held. Every sample outside the
+	// loop's scan is checked, with no sleeps: the hooks order the read
+	// against the scan.
+	var readLocked, inScan atomic.Bool
 	var readSamples, badSamples atomic.Int32
 	h.s.now = func() time.Time {
 		if !inScan.Load() {
@@ -1708,26 +1709,43 @@ func TestSchedulerAC12_ReadOverlappingScan(t *testing.T) {
 			if !held {
 				h.s.mu.Unlock()
 			}
-			if loopHolds.Load() || !held {
+			if !readLocked.Load() || !held {
 				badSamples.Add(1)
 			}
 		}
 		return h.clk.now()
 	}
+	h.s.hookNextLocked = func() { readLocked.Store(true) }
+
+	// Uncontended: nobody else holds the mutex, so a sample taken without
+	// it would see it free.
+	h.clk.set(ts("07:59:30"))
+	if n := h.s.Next(sc); !n.At.Equal(ts("08:00")) || n.Status != "" {
+		t.Errorf("uncontended Next = %+v, want 08:00", n)
+	}
+	if readSamples.Load() != 1 || badSamples.Load() != 0 {
+		t.Errorf("uncontended read: %d samples, %d of them without the read holding the mutex", readSamples.Load(), badSamples.Load())
+	}
+
+	// Overlapping the loop's scan: the read starts (hookNextLock) while the
+	// loop holds the mutex, before the loop's 08:02 sample.
+	readLocked.Store(false)
+	readSamples.Store(0)
+	h.clk.set(ts("08:01:59"))
 	h.s.mu.Lock() // the loop holds the mutex for its scan
-	loopHolds.Store(true)
 	atLock := make(chan struct{})
 	h.s.hookNextLock = func() { close(atLock) }
 	got := make(chan sceneNextAttempt)
 	go func() { got <- h.s.Next(sc) }()
-	<-atLock // the read has started and is about to wait for the mutex
-	time.Sleep(20 * time.Millisecond)
+	<-atLock // the read has started and is about to take the mutex
+	if readLocked.Load() {
+		t.Error("the read took the mutex while the loop held it")
+	}
 	before := h.clk.samples()
 	h.clk.set(ts("08:02"))
 	inScan.Store(true)
 	h.s.tickLocked(h.s.now().Round(0)) // queues 08:00 and advances the mark
 	inScan.Store(false)
-	loopHolds.Store(false)
 	h.s.unlockAndWrite()
 	n := <-got
 	if readSamples.Load() != 1 || badSamples.Load() != 0 {

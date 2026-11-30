@@ -75,8 +75,10 @@ const (
 	scheduleQueueCap = 16
 	// scheduleAbsentLogged bounds the local dates remembered, per
 	// generation, as having had an absent-event line (oldest forgotten
-	// first): more than a year of dates, so a date is logged once however
-	// the clock moves within a year.
+	// first). The memory is a deliberate finite window: a date is logged
+	// once among the most recent 400 logged dates, so it can be logged
+	// again only after 400 other dates with a line, then a clock change
+	// back to it, in one generation.
 	scheduleAbsentLogged = 400
 	// scheduleAbsentQuiet bounds the recently checked dates that had no
 	// absent event (a cache only: checking such a date again logs nothing).
@@ -241,13 +243,16 @@ type sceneScheduler struct {
 	//   hookStopLocked: in Stop right after it acquired the mutex;
 	//   hookStopWait: in Stop, under the mutex, before it waits for lines in
 	//     flight (only when there are some);
-	//   hookNextLock: in Next right before it takes the mutex.
+	//   hookNextLock: in Next right before it takes the mutex;
+	//   hookNextLocked: in Next right after it took the mutex, before it
+	//     reads the clock.
 	hookTaken      func(it *scheduleItem)
 	hookDone       func(it *scheduleItem)
 	hookBeforeLog  func(it *scheduleItem, kind string)
 	hookStopLocked func()
 	hookStopWait   func()
 	hookNextLock   func()
+	hookNextLocked func()
 
 	stopCh    chan struct{} // closed by Stop
 	loopDone  chan struct{} // see Done
@@ -712,11 +717,13 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
-// logAbsentLocked logs, once per local date in this generation, every rule
-// whose date filter selects that date but which has no occurrence on it (DST
-// gap, no sun event). The dates on which lines were written are remembered
-// (the last scheduleAbsentLogged, more than a year), so a date seen again
-// after a clock change is not logged twice, whatever happened in between.
+// logAbsentLocked logs, once per local date in this generation (for the most
+// recent scheduleAbsentLogged logged dates), every rule whose date filter
+// selects that date but which has no occurrence on it (DST gap, no sun
+// event). The dates on which lines were written are remembered, the last
+// scheduleAbsentLogged of them, so a date seen again after a clock change is
+// not logged twice unless more than that many other dates were logged in
+// between (an accepted, finite window).
 // A date with nothing to log is only cached (the result is the same when it
 // is checked again).
 func (s *sceneScheduler) logAbsentLocked(now time.Time) {
@@ -1008,6 +1015,9 @@ func (s *sceneScheduler) Next(sc *Scene) sceneNextAttempt {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.hookNextLocked != nil {
+		s.hookNextLocked()
+	}
 	if s.phase != schedulePhaseRunning {
 		return sceneNextAttempt{Status: ScheduleStatusNotRunning}
 	}
