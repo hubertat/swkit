@@ -21,6 +21,13 @@
  * made. On/off and brightness keep only the latest unsent target; scene
  * steps queue, since every tap is one step.
  *
+ * Auto-off: a device whose output has a running auto-off timer reports the
+ * time left (auto_off_in_ms, relative to the controller's clock); the tile
+ * counts it down locally between polls ("off in 12m"). The countdown is
+ * hidden while the device has a command intent in either slot (the timer is
+ * about to restart or stop), while its state is unknown or offline, and
+ * while the page is stale. Missing fields mean "no auto-off".
+ *
  * Poll results never override an active sending/waiting intent, so the
  * displayed state only moves forward. A state the server could not read
  * stays "unknown" independently of any command status. Independently, the whole page is
@@ -78,6 +85,22 @@ function ago(ms) {
     const hr = Math.floor(m / 60);
     if (hr < 24) return hr + ' h ago';
     return Math.floor(hr / 24) + ' d ago';
+}
+
+// autoOffLeft mirrors the TUI's formatAutoOffRemaining: "42s", "4m 05s",
+// "12m", "1h 05m"; seconds round up.
+function autoOffLeft(ms) {
+    const s = Math.max(1, Math.ceil(ms / 1000));
+    if (s < 60) return s + 's';
+    if (s < 600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    return Math.floor(s / 3600) + 'h ' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + 'm';
+}
+
+// autoOffPeriod mirrors app.FormatStepDelay for whole seconds ("1h30m").
+function autoOffPeriod(seconds) {
+    const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), sec = seconds % 60;
+    return (h ? h + 'h' : '') + (m ? m + 'm' : '') + (sec ? sec + 's' : '');
 }
 
 function clock(ts) {
@@ -228,7 +251,14 @@ function viewOf(dev) {
         sub = on ? 'On' : 'Off';
     }
 
-    return { on, onKnown, unknown, bri, sync, sub, kind, busy, pw, br, cmdIt, fault: !!dev.is_faulty && !offline };
+    // Time left on the device's auto-off timer, counted down from the last
+    // poll; 0 = not shown (see the header comment for when it is hidden).
+    let autoOffMs = 0;
+    if (kind === 'power' && dev.auto_off_in_ms > 0 && sync === 'ok' && on && freshness().level !== 'stale') {
+        autoOffMs = Math.max(1, dev.auto_off_in_ms - (Date.now() - snapshotAt));
+    }
+
+    return { on, onKnown, unknown, bri, sync, sub, kind, busy, pw, br, cmdIt, autoOffMs, fault: !!dev.is_faulty && !offline };
 }
 
 function eventAge(dev) {
@@ -654,7 +684,9 @@ function buildDevice(dev) {
     const kind = kindOf(dev);
     const hit = h('button', { class: 'dev-hit', type: 'button' });
     const name = h('span', { class: 'dev-name' }, dev.name);
-    const sub = h('span', { class: 'dev-sub' });
+    const subState = h('span', { class: 'dev-state' });
+    const subTimer = h('span', { class: 'dev-timer', hidden: true });
+    const sub = h('span', { class: 'dev-sub' }, subState, subTimer);
     const icon = h('span', { class: 'dev-icon', 'aria-hidden': 'true', html: ICON[dev.type] || ICON.other },
         h('span', { class: 'dev-mark' }));
     const sw = h('span', { class: 'dev-switch', 'aria-hidden': 'true' });
@@ -681,7 +713,7 @@ function buildDevice(dev) {
         hit, icon, h('span', { class: 'dev-text' }, name, sub), chip, sw, bri);
 
     bindPress(hit, () => devices.get(dev.index));
-    views.set(dev.index, { root, hit, name, sub, chip, range, rangeVal });
+    views.set(dev.index, { root, hit, name, sub, subState, subTimer, chip, range, rangeVal });
     return root;
 }
 
@@ -746,13 +778,17 @@ function updateDevice(index) {
     r.dataset.unknown = s.unknown && !s.onKnown ? '1' : '0';
     r.dataset.fault = s.fault ? '1' : '0';
     if (v.name.textContent !== dev.name) v.name.textContent = dev.name;
-    v.sub.textContent = s.sub;
+    v.subState.textContent = s.sub;
+    const timer = s.autoOffMs ? 'off in ' + autoOffLeft(s.autoOffMs) : '';
+    v.subTimer.textContent = timer;
+    v.subTimer.hidden = !timer;
+    r.dataset.autooff = timer ? '1' : '0';
 
     if (s.kind === 'input') {
         r.classList.toggle('recent', !!dev.last_event_type && eventAge(dev) < 3000);
         v.hit.setAttribute('aria-label', dev.name + ', button. ' + s.sub + '. Show details');
     } else {
-        v.hit.setAttribute('aria-label', dev.name + ', ' + (TYPE_NAME[dev.type] || dev.type).toLowerCase() + ', ' + s.sub);
+        v.hit.setAttribute('aria-label', dev.name + ', ' + (TYPE_NAME[dev.type] || dev.type).toLowerCase() + ', ' + s.sub + (timer ? ', ' + timer : ''));
         if (s.kind === 'power' && s.onKnown) v.hit.setAttribute('aria-pressed', s.on ? 'true' : 'false');
         else v.hit.removeAttribute('aria-pressed');
     }
@@ -805,10 +841,11 @@ function onAllOff(def, btn) {
     btn._t = setTimeout(() => { btn.classList.remove('armed'); btn.textContent = 'All off'; }, 3000);
 }
 
-// Relative times on button tiles keep ticking between polls.
+// Relative times on button tiles and auto-off countdowns keep ticking
+// between polls.
 function tickInputs() {
     for (const [index, dev] of devices) {
-        if (kindOf(dev) === 'input') updateDevice(index);
+        if (kindOf(dev) === 'input' || dev.auto_off_in_ms > 0) updateDevice(index);
     }
 }
 
@@ -847,7 +884,8 @@ function statusText(dev, s) {
             return { sync: 'unconfirmed', title: 'Not confirmed', detail: r.charAt(0).toUpperCase() + r.slice(1) + '. The command may have been lost; try again.' };
         }
     }
-    return { sync: 'ok', title: s.kind === 'input' ? 'Listening' : 'Confirmed by device', detail: 'Updated ' + ago(Date.now() - lastOkAt) + '.' };
+    const autoOff = s.autoOffMs ? 'Switches off automatically in ' + autoOffLeft(s.autoOffMs) + '. ' : '';
+    return { sync: 'ok', title: s.kind === 'input' ? 'Listening' : 'Confirmed by device', detail: autoOff + 'Updated ' + ago(Date.now() - lastOkAt) + '.' };
 }
 
 function renderSheet(fresh) {
@@ -865,7 +903,7 @@ function renderSheet(fresh) {
     // Rebuild the controls only when what they show changes, never on the
     // once-a-second tick: replacing a button mid-tap would swallow the tap.
     const body = document.getElementById('sheet-body');
-    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.scene_index, dev.scene_next, dev.scene_state, dev.last_event_type,
+    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.auto_off_seconds, dev.scene_index, dev.scene_next, dev.scene_state, dev.last_event_type,
         s.kind === 'input' ? Math.floor(eventAge(dev) / 5000) : 0].join('|');
     const activeRange = body.querySelector('.range[data-active]');
     if (activeRange && !fresh) {
@@ -885,7 +923,8 @@ function renderSheet(fresh) {
         const offBtn = h('button', { class: 'pick off', type: 'button', 'aria-pressed': known && !s.on ? 'true' : 'false', disabled: offline }, 'Off');
         onBtn.addEventListener('click', () => setPower(dev, true));
         offBtn.addEventListener('click', () => setPower(dev, false));
-        parts.push(h('div', null, h('div', { class: 'sheet-label' }, 'Power'), h('div', { class: 'pair' }, onBtn, offBtn)));
+        parts.push(h('div', null, h('div', { class: 'sheet-label' }, 'Power'), h('div', { class: 'pair' }, onBtn, offBtn),
+            dev.auto_off_seconds > 0 ? h('p', { class: 'sheet-type sheet-note' }, 'Auto off ' + autoOffPeriod(dev.auto_off_seconds) + ' after switching on.') : null));
 
         if (dev.has_brightness) {
             const range = h('input', { class: 'range', type: 'range', min: 0, max: 100, step: 1, value: s.bri, disabled: offline, 'aria-label': 'Brightness' });

@@ -1435,8 +1435,14 @@ func (m Model) renderDeviceList(rows int) string {
 			brightnessText = " " + m.theme.Secondary.Render(itoa(device.Brightness)+"%")
 		}
 
+		// Auto-off countdown (hidden when the state could not be read)
+		autoOffText := ""
+		if rem := device.AutoOffRemaining(m.state.Timestamp); rem > 0 && device.StateError == "" {
+			autoOffText = " " + m.theme.Secondary.Render("off in "+formatAutoOffRemaining(rem))
+		}
+
 		line := prefix + icon + " " + m.theme.Primary.Render(padRight(device.Name, 20)) +
-			" " + stateText + brightnessText + eventTimerText + healthText + hkText
+			" " + stateText + brightnessText + autoOffText + eventTimerText + healthText + hkText
 
 		lines = append(lines, style.Render(line))
 	}
@@ -1483,6 +1489,7 @@ func (m Model) renderDeviceDetail() string {
 	if device.Type == app.DeviceTypeDimmableLight {
 		lines = append(lines, m.theme.Secondary.Render("Brightness: ")+itoa(device.Brightness)+"%")
 	}
+	lines = append(lines, m.autoOffDetailLines(device)...)
 
 	// IO Config section
 	hasIo := device.OutputIoId != "" || device.RgbwIoId != "" || device.AnalogIoId != "" || device.EventInputId != ""
@@ -1537,6 +1544,46 @@ func (m Model) renderDeviceDetail() string {
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+// autoOffDetailLines is the auto-off part of the device detail: the
+// configured period and, while a timer runs, the time left. In a program
+// that does not run the timers (the standalone TUI) it says so instead.
+func (m Model) autoOffDetailLines(device app.DeviceState) []string {
+	var lines []string
+	if device.AutoOffSeconds > 0 {
+		period := app.FormatStepDelay(time.Duration(device.AutoOffSeconds) * time.Second)
+		line := m.theme.Secondary.Render("Auto off: ") + period
+		if !m.state.AutoOffRunning {
+			line += m.theme.Muted.Render(" (timers are not running in this program)")
+		}
+		lines = append(lines, line)
+	}
+	if rem := device.AutoOffRemaining(m.state.Timestamp); rem > 0 {
+		val := m.theme.On.Render(formatAutoOffRemaining(rem))
+		if device.StateError != "" {
+			val = m.theme.Muted.Render("unknown (state could not be read)")
+		}
+		lines = append(lines, m.theme.Secondary.Render("Off in:   ")+val)
+	}
+	return lines
+}
+
+// formatAutoOffRemaining is the time left on an auto-off timer, coarser as
+// it grows: "42s", "4m 05s", "12m", "1h 05m". Seconds round up, so the
+// display never reads 0s while the timer is still running.
+func formatAutoOffRemaining(d time.Duration) string {
+	s := int((d + time.Second - 1) / time.Second)
+	switch {
+	case s < 60:
+		return fmt.Sprintf("%ds", s)
+	case s < 10*60:
+		return fmt.Sprintf("%dm %02ds", s/60, s%60)
+	case s < 3600:
+		return fmt.Sprintf("%dm", s/60)
+	default:
+		return fmt.Sprintf("%dh %02dm", s/3600, (s%3600)/60)
+	}
 }
 
 // renderHomeKit renders the HomeKit view

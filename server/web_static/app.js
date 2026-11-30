@@ -9,6 +9,40 @@
     let ioFilter = 'all';
     let ioSort = 'recent'; // 'recent' | 'default'
     let expandedDrivers = new Set(); // tracks which driver names are expanded
+    let lastStateAt = 0; // Date.now() when the last /api/state arrived
+
+    // Auto-off countdown. /api/state reports the time left (auto_off_in_ms)
+    // relative to the controller's clock; a device row stores the local
+    // moment it reaches zero and a 1 s ticker counts it down between polls.
+    // The countdown is hidden once polls stop arriving (stale data).
+    const AUTO_OFF_STALE_MS = 5000;
+
+    // formatAutoOffLeft mirrors the TUI's formatAutoOffRemaining: "42s",
+    // "4m 05s", "12m", "1h 05m"; seconds round up.
+    function formatAutoOffLeft(ms) {
+        const s = Math.max(1, Math.ceil(ms / 1000));
+        if (s < 60) return s + 's';
+        if (s < 600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+        if (s < 3600) return Math.floor(s / 60) + 'm';
+        return Math.floor(s / 3600) + 'h ' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + 'm';
+    }
+
+    // formatAutoOffPeriod mirrors app.FormatStepDelay for whole seconds.
+    function formatAutoOffPeriod(seconds) {
+        const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), sec = seconds % 60;
+        return (h ? h + 'h' : '') + (m ? m + 'm' : '') + (sec ? sec + 's' : '');
+    }
+
+    function tickAutoOff() {
+        const now = Date.now();
+        const stale = now - lastStateAt > AUTO_OFF_STALE_MS;
+        document.querySelectorAll('[data-auto-off-until]').forEach(function(el) {
+            const left = Number(el.getAttribute('data-auto-off-until')) - now;
+            el.style.display = stale ? 'none' : ''; // .badge sets display, so [hidden] would not hide it
+            el.textContent = 'off in ' + formatAutoOffLeft(left);
+        });
+    }
+    setInterval(tickAutoOff, 1000);
 
     // ---- API ----
 
@@ -18,7 +52,9 @@
         try {
             const resp = await fetch('/api/state');
             if (!resp.ok) throw new Error('fetch failed');
-            return await resp.json();
+            const state = await resp.json();
+            lastStateAt = Date.now();
+            return state;
         } finally {
             if (indicator) {
                 setTimeout(() => indicator.classList.remove('fetching'), 200);
@@ -334,6 +370,14 @@
                 brightnessBadge = badge((d.brightness || 0) + '%', 'type');
             }
 
+            // Auto-off countdown: not for a device whose state could not be
+            // read (the timer may be running on a stale reading).
+            let autoOffBadge = '';
+            if (d.auto_off_in_ms > 0 && !d.state_error) {
+                autoOffBadge = '<span class="badge badge-autooff" data-auto-off-until="' + (lastStateAt + d.auto_off_in_ms) + '">' +
+                    'off in ' + escHtml(formatAutoOffLeft(d.auto_off_in_ms)) + '</span>';
+            }
+
             let healthBadge = '';
             if (d.is_faulty) {
                 healthBadge = badge('Faulty', 'faulty');
@@ -352,6 +396,11 @@
             }
             if (d.event_input_id) {
                 details += '<div class="row"><dt>Input:</dt><dd>' + escHtml(d.event_input_id) + '</dd></div>';
+            }
+            if (d.auto_off_seconds > 0) {
+                details += '<div class="row"><dt>Auto off:</dt><dd>' + escHtml(formatAutoOffPeriod(d.auto_off_seconds)) +
+                    (state.auto_off_running === false ? ' <span class="text-muted">(timers are not running in this program)</span>' : '') +
+                    '</dd></div>';
             }
             if (d.type === 'scene' && d.scene_state_names && d.scene_state_names.length > 0) {
                 details += '<div class="row"><dt>States:</dt><dd>' + escHtml(d.scene_state_names.join(', ')) + '</dd></div>';
@@ -381,7 +430,7 @@
             cards += '<div class="device-card">' +
                 '<div class="device-header">' +
                     '<span class="device-name">' + deviceIcon(d.type) + ' ' + escHtml(d.name) + '</span>' +
-                    '<span>' + statusBadge + ' ' + brightnessBadge + ' ' + healthBadge + ' ' + hkBadge + '</span>' +
+                    '<span>' + statusBadge + ' ' + brightnessBadge + ' ' + autoOffBadge + ' ' + healthBadge + ' ' + hkBadge + '</span>' +
                 '</div>' +
                 '<div style="margin-top:2px">' + badge(d.type, 'type') + '</div>' +
                 (details ? '<div class="device-detail">' + details + '</div>' : '') +

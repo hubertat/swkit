@@ -230,6 +230,12 @@ body {
     color: var(--event);
 }
 
+.badge-autooff {
+    background: rgba(224, 175, 104, 0.1);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
 .badge-type {
     background: rgba(122, 162, 247, 0.1);
     color: var(--accent);
