@@ -47,13 +47,16 @@ type Event struct {
 // false) when the sun does not cross the altitude in that direction in the
 // interval: polar day or night, or the first or last day of a polar season.
 //
-// Crossings are resolved to one second, on the whole-second lattice of the
-// Unix epoch: the reported instant is the first whole second at which the
-// sun is at or above (upward) or below (downward) the altitude. A crossing
-// that resolves to dayStart belongs to this interval and one that resolves
-// to dayEnd to the next, so consecutive intervals never report one crossing
-// twice or lose it. When an interval contains more than one crossing in a
-// direction, the first is returned.
+// Which interval a crossing belongs to is decided by the crossing itself, to
+// a millisecond, before any rounding: the first millisecond (on the lattice
+// of the Unix epoch) at which the sun is at or above (upward) or below
+// (downward) the altitude must lie in [dayStart, dayEnd). So consecutive
+// intervals never report one crossing twice or lose it, and a crossing just
+// before dayEnd belongs to this interval. The reported instant is resolved to
+// one second: the first whole second on the far side of the crossing, or,
+// when that second is dayEnd or later, the whole second just before the
+// crossing, so the instant always lies in the interval. When an interval
+// contains more than one crossing in a direction, the first is returned.
 func Crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64) (up, down Event) {
 	return crossings(dayStart, dayEnd, lat, lon, altitude, true)
 }
@@ -87,9 +90,9 @@ func crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64, refine bo
 	}
 	grid = append(grid, end)
 
-	// One sample just before the interval, so a crossing that resolves to
-	// exactly dayStart is seen as a sign change.
-	pts := make([]time.Time, 0, len(grid)+4)
+	// One sample just before the interval, so a crossing at dayStart is seen
+	// as a sign change.
+	pts := make([]time.Time, 0, len(grid)+8)
 	pts = append(pts, start.Add(-time.Second))
 	var prevD float64
 	if refine {
@@ -101,9 +104,21 @@ func crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64, refine bo
 			continue
 		}
 		nextD := df(grid[i+1])
-		if (prevD > 0 && nextD < 0) || (prevD < 0 && nextD > 0) {
-			if ext, ok := bisectSign(t, grid[i+1], df); ok {
-				pts = append(pts, ext)
+		switch {
+		case prevD == 0 || nextD == 0:
+			// A stationary point exactly at a grid sample: that sample is
+			// already a sample point, and a crossing on either side of it
+			// is bracketed by it.
+		case (prevD > 0) != (nextD > 0):
+			// An extremum between two grid samples: add both whole seconds
+			// around it, in order. The function can be on the far side of the
+			// threshold at only one of them (a whole-second grazing crossing).
+			if lo, hi, ok := bisectSign(t, grid[i+1], df); ok {
+				for _, e := range []time.Time{lo, hi} {
+					if e.After(pts[len(pts)-1]) && e.Before(grid[i+1]) {
+						pts = append(pts, e)
+					}
+				}
 			}
 		}
 		prevD = nextD
@@ -118,8 +133,8 @@ func crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64, refine bo
 		if a == b {
 			continue
 		}
-		r := bisectRoot(pts[i], pts[i+1], a, f)
-		if r.Before(start) || !r.Before(end) {
+		r, ok := place(pts[i], pts[i+1], a, dayStart, dayEnd, f)
+		if !ok {
 			continue
 		}
 		if !a && !up.OK {
@@ -135,14 +150,42 @@ func crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64, refine bo
 	return up, down
 }
 
+// place locates the crossing bracketed by lo and hi (lo on the side loAbove
+// says, hi on the other) and decides whether it belongs to [dayStart,
+// dayEnd). It returns the reported instant (see Crossings) and true when it
+// does.
+func place(lo, hi time.Time, loAbove bool, dayStart, dayEnd time.Time, f func(time.Time) float64) (time.Time, bool) {
+	lo, hi = bisectRoot(lo, hi, loAbove, f, time.Second)
+	if !lo.Before(dayStart) && hi.Before(dayEnd) {
+		return hi, true // clearly inside
+	}
+	if !lo.Before(dayEnd) || hi.Before(dayStart) {
+		return time.Time{}, false // clearly outside
+	}
+	// The bracket straddles a bound: decide by the first millisecond on the
+	// far side.
+	_, r := bisectRoot(lo, hi, loAbove, f, time.Millisecond)
+	if r.Before(dayStart) || !r.Before(dayEnd) {
+		return time.Time{}, false
+	}
+	if hi.Before(dayEnd) {
+		return hi, true
+	}
+	if s := r.Truncate(time.Second); !s.Before(dayStart) {
+		return s, true
+	}
+	return r, true
+}
+
 // bisectRoot narrows (lo, hi], where f(lo) >= 0 is loAbove and f(hi) is on
-// the other side, to adjacent whole seconds and returns hi: the first whole
-// second on the far side of the crossing.
-func bisectRoot(lo, hi time.Time, loAbove bool, f func(time.Time) float64) time.Time {
-	for hi.Sub(lo) > time.Second {
-		mid := lo.Add(hi.Sub(lo) / 2).Truncate(time.Second)
+// the other side, to adjacent points of the res lattice (lo and hi must lie
+// on it) and returns them: hi is the first lattice point on the far side of
+// the crossing.
+func bisectRoot(lo, hi time.Time, loAbove bool, f func(time.Time) float64, res time.Duration) (time.Time, time.Time) {
+	for hi.Sub(lo) > res {
+		mid := lo.Add(hi.Sub(lo) / 2).Truncate(res)
 		if !mid.After(lo) {
-			mid = lo.Add(time.Second)
+			mid = lo.Add(res)
 		}
 		if (f(mid) >= 0) == loAbove {
 			lo = mid
@@ -150,15 +193,16 @@ func bisectRoot(lo, hi time.Time, loAbove bool, f func(time.Time) float64) time.
 			hi = mid
 		}
 	}
-	return hi
+	return lo, hi
 }
 
-// bisectSign locates the sign change of g in (lo, hi) to one second, on the
-// whole-second lattice. It reports false if g has no sign change there.
-func bisectSign(lo, hi time.Time, g func(time.Time) float64) (time.Time, bool) {
+// bisectSign locates the sign change of g in (lo, hi) to adjacent whole
+// seconds and returns them. It reports false if g has no sign change there
+// (including g(lo) == 0, a stationary point at lo itself).
+func bisectSign(lo, hi time.Time, g func(time.Time) float64) (time.Time, time.Time, bool) {
 	gl := g(lo)
 	if gl == 0 || (gl > 0) == (g(hi) > 0) {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
 	for hi.Sub(lo) > time.Second {
 		mid := lo.Add(hi.Sub(lo) / 2).Truncate(time.Second)
@@ -171,7 +215,7 @@ func bisectSign(lo, hi time.Time, g func(time.Time) float64) (time.Time, bool) {
 			hi = mid
 		}
 	}
-	return hi, true
+	return lo, hi, true
 }
 
 // sinAltitude returns the sine of the geometric solar altitude at t, using

@@ -73,6 +73,13 @@ func (d civilDate) addDays(n int) civilDate {
 	return civilDate{y, m, day}
 }
 
+// addYears adds n years; 29 February of a target year that has none becomes
+// 1 March.
+func (d civilDate) addYears(n int) civilDate {
+	y, m, day := d.utcMidnight().AddDate(n, 0, 0).Date()
+	return civilDate{y, m, day}
+}
+
 func (d civilDate) weekday() time.Weekday { return d.utcMidnight().Weekday() }
 
 func (d civilDate) before(o civilDate) bool { return d.utcMidnight().Before(o.utcMidnight()) }
@@ -97,7 +104,17 @@ func (s zoneSpan) contains(t time.Time) bool {
 }
 
 // zoneSpans returns the constant-offset intervals of loc that cover
-// [from, to], in order.
+// [from, to], in order. Adjacent intervals with the same offset are merged.
+//
+// Go's ZoneBounds is not a reliable list of transitions beyond a zone's
+// last explicit transition, where Go evaluates the TZif file's POSIX TZ
+// rule: it reports the start and end of the UTC year as bounds (artificial,
+// with the same offset on both sides), and its year-end bound is the UTC
+// year start plus 365 days, which on 31 December of a leap year lies at or
+// before the instant asked about. Such a non-advancing end is replaced by the
+// next UTC year start (the rule has no transition between its last one of
+// the year and the year end), and the artificial bounds disappear in the
+// merge.
 func zoneSpans(loc *time.Location, from, to time.Time) []zoneSpan {
 	var spans []zoneSpan
 	t := from
@@ -105,8 +122,19 @@ func zoneSpans(loc *time.Location, from, to time.Time) []zoneSpan {
 		lt := t.In(loc)
 		start, end := lt.ZoneBounds()
 		_, off := lt.Zone()
-		spans = append(spans, zoneSpan{start: start, end: end, offset: time.Duration(off) * time.Second})
-		if end.IsZero() || end.After(to) || !end.After(t) {
+		if !end.IsZero() && !end.After(t) {
+			end = time.Date(t.UTC().Year()+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		if !start.IsZero() && start.After(t) {
+			start = t
+		}
+		sp := zoneSpan{start: start, end: end, offset: time.Duration(off) * time.Second}
+		if n := len(spans); n > 0 && spans[n-1].offset == sp.offset {
+			spans[n-1].end = sp.end
+		} else {
+			spans = append(spans, sp)
+		}
+		if end.IsZero() || end.After(to) {
 			return spans
 		}
 		t = end
@@ -117,16 +145,20 @@ func zoneSpans(loc *time.Location, from, to time.Time) []zoneSpan {
 // fields read as UTC (largest offsets are about ±14 h).
 const zoneReach = 26 * time.Hour
 
-// civilDay returns the instants [start, end) that make up the local civil
-// date d in loc: 23, 24 or 25 hours long across DST changes, and correct when
-// a transition happens at midnight (the day starts at the first instant whose
-// local date is d). ok is false when the zone skipped the date entirely. In
-// the rare zone whose clock falls back across midnight, the result is the
-// hull from the first to the last instant of the date.
-func civilDay(d civilDate, loc *time.Location) (start, end time.Time, ok bool) {
+// civilSegments returns the exact instants that make up the local civil date
+// d in loc, as disjoint intervals [start, end) in time order, each with the
+// UTC offset in force on it. Usually there is one segment, 23, 24 or 25 hours
+// long across DST changes and correct when a transition happens at midnight.
+// A zone whose clock falls back across midnight (America/Goose_Bay on
+// 2009-11-01) gives two, with the re-lived part of the previous date between
+// them; a fold or gap inside the day gives adjacent segments with different
+// offsets. None when the zone skipped the date entirely.
+func civilSegments(d civilDate, loc *time.Location) []zoneSpan {
 	wStart := d.utcMidnight()
 	wEnd := d.addDays(1).utcMidnight()
+	var segs []zoneSpan
 	for _, s := range zoneSpans(loc, wStart.Add(-zoneReach), wEnd.Add(zoneReach)) {
+		// The instants of s whose wall clock (UTC + offset) lies on date d.
 		ps, pe := wStart.Add(-s.offset), wEnd.Add(-s.offset)
 		if !s.start.IsZero() && ps.Before(s.start) {
 			ps = s.start
@@ -134,26 +166,56 @@ func civilDay(d civilDate, loc *time.Location) (start, end time.Time, ok bool) {
 		if !s.end.IsZero() && pe.After(s.end) {
 			pe = s.end
 		}
-		if !pe.After(ps) {
+		if pe.After(ps) {
+			segs = append(segs, zoneSpan{start: ps, end: pe, offset: s.offset})
+		}
+	}
+	slices.SortFunc(segs, func(a, b zoneSpan) int { return a.start.Compare(b.start) })
+	return segs
+}
+
+// civilIntervals returns the segments of date d merged where they touch:
+// the date's instants as disjoint, non-adjacent intervals in time order.
+func civilIntervals(d civilDate, loc *time.Location) [][2]time.Time {
+	var out [][2]time.Time
+	for _, s := range civilSegments(d, loc) {
+		if n := len(out); n > 0 && !s.start.After(out[n-1][1]) {
+			if s.end.After(out[n-1][1]) {
+				out[n-1][1] = s.end
+			}
 			continue
 		}
-		if !ok || ps.Before(start) {
-			start = ps
-		}
-		if !ok || pe.After(end) {
-			end = pe
-		}
-		ok = true
+		out = append(out, [2]time.Time{s.start, s.end})
 	}
-	return start, end, ok
+	return out
+}
+
+// civilDay returns the hull [start, end) of the local civil date d in loc:
+// from its first to its last instant (see civilSegments; the hull is the
+// date itself except where the clock falls back across midnight). ok is
+// false when the zone skipped the date entirely.
+func civilDay(d civilDate, loc *time.Location) (start, end time.Time, ok bool) {
+	segs := civilSegments(d, loc)
+	if len(segs) == 0 {
+		return time.Time{}, time.Time{}, false
+	}
+	start, end = segs[0].start, segs[0].end
+	for _, s := range segs[1:] {
+		if s.end.After(end) {
+			end = s.end
+		}
+	}
+	return start, end, true
 }
 
 // wallInstants returns, ascending, the instants whose wall clock in loc reads
 // hh:mm:00 on date d: none in a spring-forward gap, two in an autumn fold.
+// It uses the date's segments (civilSegments): on each, the wall time maps
+// to one candidate instant through that segment's offset.
 func wallInstants(d civilDate, hh, mm int, loc *time.Location) []time.Time {
 	w := time.Date(d.year, d.month, d.day, hh, mm, 0, 0, time.UTC)
 	var out []time.Time
-	for _, s := range zoneSpans(loc, w.Add(-zoneReach), w.Add(zoneReach)) {
+	for _, s := range civilSegments(d, loc) {
 		c := w.Add(-s.offset)
 		if !s.contains(c) {
 			continue
@@ -262,9 +324,20 @@ func (r scheduleResolver) sunDay(d civilDate, altitude float64) sunDay {
 		}
 	}
 	var v sunDay
-	if start, end, ok := civilDay(d, r.loc); ok {
+	// The first crossing of each direction over the union of the date's
+	// intervals (two when the clock falls back across midnight).
+	for _, iv := range civilIntervals(d, r.loc) {
 		v.dayOK = true
-		v.up, v.down = sun.Crossings(start, end, r.lat, r.lon, altitude)
+		if v.up.OK && v.down.OK {
+			break
+		}
+		up, down := sun.Crossings(iv[0], iv[1], r.lat, r.lon, altitude)
+		if !v.up.OK {
+			v.up = up
+		}
+		if !v.down.OK {
+			v.down = down
+		}
 	}
 	if r.cache != nil {
 		r.cache.put(k, v)
@@ -356,8 +429,7 @@ func (r scheduleResolver) occurrencesInClosed(rule app.ScheduleRule, from, upTo 
 }
 
 func (r scheduleResolver) occurrencesWindow(rule app.ScheduleRule, lo, hi time.Time, loInclusive bool) []scheduleOccurrence {
-	first := dateOf(lo.Add(-app.MaxScheduleOffset), r.loc)
-	last := dateOf(hi.Add(app.MaxScheduleOffset), r.loc)
+	first, last := r.anchorRange(lo, hi)
 	var out []scheduleOccurrence
 	for d := first; !last.before(d); d = d.addDays(1) {
 		if rule.At.IsSun() && d.valid() && !r.mayReach(rule, d, lo, hi) {
@@ -371,6 +443,15 @@ func (r scheduleResolver) occurrencesWindow(rule app.ScheduleRule, lo, hi time.T
 	}
 	slices.SortFunc(out, func(a, b scheduleOccurrence) int { return a.at.Compare(b.at) })
 	return out
+}
+
+// anchorRange returns the anchor dates that can produce an instant in
+// [lo, hi]: an offset reaches at most app.MaxScheduleOffset outside its
+// anchor's civil day, and one date is added on each side because local date
+// labels need not advance monotonically (a clock falling back across
+// midnight re-lives part of the previous date).
+func (r scheduleResolver) anchorRange(lo, hi time.Time) (first, last civilDate) {
+	return dateOf(lo.Add(-app.MaxScheduleOffset), r.loc).addDays(-1), dateOf(hi.Add(app.MaxScheduleOffset), r.loc).addDays(1)
 }
 
 // mayReach reports whether a sun rule on anchor date d can have an instant in
@@ -392,11 +473,15 @@ func (r scheduleResolver) mayReach(rule app.ScheduleRule, d civilDate, lo, hi ti
 //   - one-time date: resolved directly; noteExpired when its instant is not
 //     after `after` (judged by the instant, not the date, so offsets across
 //     midnight are right), noteNoEvent when that date has no instant;
-//   - yearly date: searched over the anchor years up to 8 years ahead
-//     (covers 02-29); noteNone8Years when none;
-//   - otherwise day by day up to 366 days ahead; noteNone366Days when none.
+//   - yearly date: instants up to the end of the local date 8 years after
+//     the reference date (covers 02-29); noteNone8Years when none;
+//   - otherwise instants up to the end of the 366th local date after the
+//     reference date; noteNone366Days when none.
 //
-// A sun rule without a site gives noteNoLocation. OnlyFromOff plays no part.
+// The horizons bound fire instants, not anchor dates: the anchor dates
+// searched are those whose instants can fall in (after, horizon] (undoing
+// the offset on both sides), and the instants found are then filtered. A sun
+// rule without a site gives noteNoLocation. OnlyFromOff plays no part.
 func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int) ([]time.Time, string) {
 	if n <= 0 {
 		return nil, ""
@@ -415,13 +500,23 @@ func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int
 		return []time.Time{at}, ""
 	}
 
-	// The first anchor date that can produce an instant after `after`.
-	from := dateOf(after.Add(-app.MaxScheduleOffset), r.loc)
+	ref := dateOf(after, r.loc)
+	var horizon time.Time // exclusive
+	if rule.Date.Yearly() {
+		horizon = r.dateEnd(ref.addYears(yearlyHorizon))
+	} else {
+		horizon = r.dateEnd(ref.addDays(recurringHorizon))
+	}
+	first, last := r.anchorRange(after, horizon)
+	in := func(at time.Time) bool { return at.After(after) && at.Before(horizon) }
 	var out []time.Time
 	if rule.Date.Yearly() {
-		for y := from.year; y <= from.year+yearlyHorizon && len(out) < n; y++ {
+		for y := first.year; y <= last.year && len(out) < n; y++ {
 			d := civilDate{y, rule.Date.Month, rule.Date.Day}
-			if at, ok, _ := r.occurrence(rule, d); ok && at.After(after) {
+			if d.before(first) || last.before(d) {
+				continue
+			}
+			if at, ok, _ := r.occurrence(rule, d); ok && in(at) {
 				out = append(out, at)
 			}
 		}
@@ -430,9 +525,8 @@ func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int
 		}
 		return out, ""
 	}
-	last := dateOf(after, r.loc).addDays(recurringHorizon)
-	for d := from; !last.before(d) && len(out) < n; d = d.addDays(1) {
-		if at, ok, _ := r.occurrence(rule, d); ok && at.After(after) {
+	for d := first; !last.before(d) && len(out) < n; d = d.addDays(1) {
+		if at, ok, _ := r.occurrence(rule, d); ok && in(at) {
 			out = append(out, at)
 		}
 	}
@@ -440,6 +534,19 @@ func (r scheduleResolver) forecast(rule app.ScheduleRule, after time.Time, n int
 		return nil, noteNone366Days
 	}
 	return out, ""
+}
+
+// dateEnd returns the instant just after the local civil date d: the end of
+// its last segment, or for a date the zone skipped, the first instant of the
+// next date that exists.
+func (r scheduleResolver) dateEnd(d civilDate) time.Time {
+	for i := 0; i < 4; i++ {
+		if _, end, ok := civilDay(d, r.loc); ok {
+			return end
+		}
+		d = d.addDays(1)
+	}
+	return d.utcMidnight() // not reached for real zones
 }
 
 // nextRuleOccurrence returns the rule's first instant strictly after

@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -708,4 +709,139 @@ func TestSunCache(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// TestYearEndLeapYear (review finding 4): Go's POSIX-TZ extension reports an
+// artificial zone bound at the UTC year start plus 365 days, which on
+// 31 December of a leap year lies at or before the instant asked about. Clock
+// rules and civil days (sun rules) must still resolve across New Year.
+func TestYearEndLeapYear(t *testing.T) {
+	waw := mustZone(t, "Europe/Warsaw")
+	nyc := mustZone(t, "America/New_York")
+	site := warsawSite
+	for _, c := range []struct {
+		loc *time.Location
+		d   civilDate
+	}{
+		{waw, civilDate{2028, 12, 31}}, {waw, civilDate{2029, 1, 1}},
+		{waw, civilDate{2040, 12, 31}}, {waw, civilDate{2041, 1, 1}},
+		{waw, civilDate{2027, 12, 31}}, {waw, civilDate{2028, 1, 1}},
+		{nyc, civilDate{2028, 12, 31}}, {nyc, civilDate{2029, 1, 1}},
+		{nyc, civilDate{2040, 12, 31}}, {nyc, civilDate{2041, 1, 1}},
+	} {
+		r := newScheduleResolver(c.loc, site)
+		for _, hm := range [][2]int{{0, 0}, {0, 30}, {1, 0}, {12, 0}, {18, 0}, {23, 59}} {
+			rule := mustRule(t, app.ScheduleEntry{At: fmt.Sprintf("%02d:%02d", hm[0], hm[1])})
+			got, ok, reason := r.occurrence(rule, c.d)
+			want := time.Date(c.d.year, c.d.month, c.d.day, hm[0], hm[1], 0, 0, c.loc)
+			if !ok || !got.Equal(want) {
+				t.Errorf("%s %s %02d:%02d: %s ok=%v reason=%q, want %s", c.loc, c.d, hm[0], hm[1], got, ok, reason, want)
+			}
+		}
+		s, e, ok := civilDay(c.d, c.loc)
+		if ws, we := time.Date(c.d.year, c.d.month, c.d.day, 0, 0, 0, 0, c.loc), time.Date(c.d.year, c.d.month, c.d.day+1, 0, 0, 0, 0, c.loc); !ok || !s.Equal(ws) || !e.Equal(we) {
+			t.Errorf("%s civil day %s: %s..%s ok=%v, want %s..%s", c.loc, c.d, s, e, ok, ws, we)
+		}
+		for _, at := range []string{"sunrise", "sunset"} {
+			rule := mustRule(t, app.ScheduleEntry{At: at})
+			got, ok, reason := r.occurrence(rule, c.d)
+			if !ok || dateOf(got, c.loc) != c.d {
+				t.Errorf("%s %s %s: %s ok=%v reason=%q", c.loc, c.d, at, got, ok, reason)
+				continue
+			}
+			// The sun event is the one sun.Crossings finds over the full day.
+			up, down := sun.Crossings(time.Date(c.d.year, c.d.month, c.d.day, 0, 0, 0, 0, c.loc), time.Date(c.d.year, c.d.month, c.d.day+1, 0, 0, 0, 0, c.loc), 52.2297, 21.0122, sun.SunriseAltitude)
+			want := down.Time
+			if at == "sunrise" {
+				want = up.Time
+			}
+			if !got.Equal(want) {
+				t.Errorf("%s %s %s: %s, want %s", c.loc, c.d, at, got, want)
+			}
+		}
+	}
+	// The one-time 12:00 of the finding.
+	r := newScheduleResolver(waw, nil)
+	got, ok, reason := r.occurrence(mustRule(t, app.ScheduleEntry{At: "12:00", Date: "2040-12-31"}), civilDate{2040, 12, 31})
+	if !ok || !got.Equal(time.Date(2040, 12, 31, 11, 0, 0, 0, time.UTC)) {
+		t.Errorf("2040-12-31 12:00 Warsaw: %s ok=%v reason=%q, want 11:00 UTC", got, ok, reason)
+	}
+}
+
+// TestCivilDateFallsBackAcrossMidnight (review finding 5): in
+// America/Goose_Bay the clock went from 2009-11-01 00:01 ADT back to
+// 2009-10-31 23:01 AST, so 1 November is two separate segments. Its sunrise
+// is the first one in their union, not one in the gap that belongs to
+// 31 October.
+func TestCivilDateFallsBackAcrossMidnight(t *testing.T) {
+	gb := mustZone(t, "America/Goose_Bay")
+	r := newScheduleResolver(gb, &app.Location{Latitude: ptr(0), Longitude: ptr(30)})
+	segs := civilSegments(civilDate{2009, 11, 1}, gb)
+	if len(segs) != 2 {
+		t.Fatalf("segments of 2009-11-01: %+v, want two", segs)
+	}
+	for _, sg := range segs {
+		if dateOf(sg.start, gb) != (civilDate{2009, 11, 1}) || dateOf(sg.end.Add(-time.Second), gb) != (civilDate{2009, 11, 1}) {
+			t.Errorf("segment %s..%s is not on 2009-11-01", sg.start, sg.end)
+		}
+	}
+	rule := mustRule(t, app.ScheduleEntry{At: "sunrise", Date: "2009-11-01"})
+	got, ok, _ := r.occurrence(rule, civilDate{2009, 11, 1})
+	want := time.Date(2009, 11, 2, 3, 40, 6, 0, time.UTC) // 1 Nov 23:40:06 AST
+	if !ok || got.Sub(want).Abs() > 2*time.Second || dateOf(got, gb) != (civilDate{2009, 11, 1}) {
+		t.Errorf("sunrise on 2009-11-01: %s ok=%v, want %s (local %s)", got, ok, want, want.In(gb))
+	}
+	// 31 October keeps its own sunrise, which lies in the gap.
+	got, ok, _ = r.occurrence(mustRule(t, app.ScheduleEntry{At: "sunrise"}), civilDate{2009, 10, 31})
+	if !ok || dateOf(got, gb) != (civilDate{2009, 10, 31}) || got.After(time.Date(2009, 11, 1, 4, 0, 0, 0, time.UTC)) {
+		t.Errorf("sunrise on 2009-10-31: %s ok=%v", got, ok)
+	}
+	// Wall times use the same segments: 00:00 on 1 Nov exists once (ADT),
+	// 23:30 once (AST, in the second segment).
+	for _, c := range []struct {
+		hh, mm int
+		want   time.Time
+	}{
+		{0, 0, time.Date(2009, 11, 1, 3, 0, 0, 0, time.UTC)},
+		{23, 30, time.Date(2009, 11, 2, 3, 30, 0, 0, time.UTC)},
+		{12, 0, time.Date(2009, 11, 1, 16, 0, 0, 0, time.UTC)},
+	} {
+		at, ok, reason := r.occurrence(mustRule(t, app.ScheduleEntry{At: fmt.Sprintf("%02d:%02d", c.hh, c.mm)}), civilDate{2009, 11, 1})
+		if !ok || !at.Equal(c.want) {
+			t.Errorf("%02d:%02d on 2009-11-01: %s ok=%v reason=%q, want %s", c.hh, c.mm, at, ok, reason, c.want)
+		}
+	}
+	// A scan over the gap finds the 31 October 23:30 and the 1 November 00:00.
+	occ := r.occurrencesIn(mustRule(t, app.ScheduleEntry{At: "23:30"}), time.Date(2009, 11, 1, 2, 0, 0, 0, time.UTC), time.Date(2009, 11, 2, 4, 0, 0, 0, time.UTC))
+	if len(occ) != 2 || occ[0].anchor != (civilDate{2009, 10, 31}) || occ[1].anchor != (civilDate{2009, 11, 1}) {
+		t.Errorf("23:30 occurrences over the fold: %+v", occ)
+	}
+}
+
+// TestRecurringHorizonOnFireInstants (review finding 6): the 366-day horizon
+// is defined on fire instants. A sunrise-12h on Sundays whose anchor is one
+// day past the 366th date fires within it and is reported.
+func TestRecurringHorizonOnFireInstants(t *testing.T) {
+	pole := newScheduleResolver(time.UTC, &app.Location{Latitude: ptr(90), Longitude: ptr(0)})
+	rule := mustRule(t, app.ScheduleEntry{At: "sunrise-12h", Days: []string{"Sun"}})
+	after := time.Date(2028, 3, 16, 17, 31, 48, 0, time.UTC)
+	direct, ok, _ := pole.occurrence(rule, civilDate{2029, 3, 18})
+	if !ok || direct.After(after.AddDate(0, 0, 366)) {
+		t.Fatalf("test premise: the 2029-03-18 anchor fires at %s ok=%v, within 366 days of %s", direct, ok, after)
+	}
+	got, note := pole.forecast(rule, after, 1)
+	if note != "" || len(got) != 1 || !got[0].Equal(direct) {
+		t.Errorf("forecast: %v %q, want %s", got, note, direct)
+	}
+	if at, _, ok := pole.nextOccurrence([]app.ScheduleRule{rule}, after); !ok || !at.Equal(direct) {
+		t.Errorf("nextOccurrence: %s ok=%v, want %s", at, ok, direct)
+	}
+	// The horizon ends with the 366th local date after the reference date,
+	// inclusive: a daily 12:00 asked at 13:00 has exactly 366 instants.
+	daily := mustRule(t, app.ScheduleEntry{At: "12:00"})
+	from := time.Date(2026, 11, 30, 13, 0, 0, 0, time.UTC)
+	got, _ = pole.forecast(daily, from, 1000)
+	if len(got) != 366 || !got[len(got)-1].Equal(time.Date(2027, 12, 1, 12, 0, 0, 0, time.UTC)) {
+		t.Errorf("daily forecast: %d instants, last %s; want 366, last 2027-12-01 12:00", len(got), got[len(got)-1])
+	}
 }

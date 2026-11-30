@@ -120,27 +120,48 @@ func TestGrazingDay(t *testing.T) {
 	}
 }
 
-// TestBoundaryAttribution: a crossing that resolves exactly to the end of one
-// interval is reported by the next interval only, at its start.
+// TestBoundaryAttribution: a crossing belongs to the interval that contains
+// its first millisecond on the far side, decided before rounding, so
+// consecutive intervals report it exactly once, and always at an instant
+// inside the interval.
 func TestBoundaryAttribution(t *testing.T) {
 	const lat, lon = 52.2297, 21.0122
 	_, set := Crossings(utc(2026, 11, 30, 0, 0), utc(2026, 12, 1, 0, 0), lat, lon, SunriseAltitude)
 	if !set.OK {
 		t.Fatal("no sunset in Warsaw")
 	}
-	b := set.Time
-	if _, d := Crossings(b.Add(-6*time.Hour), b, lat, lon, SunriseAltitude); d.OK {
+	b := set.Time // first whole second below the altitude
+	f := func(t time.Time) float64 { return sinAltitude(t, lat, lon) - sinD(SunriseAltitude) }
+	_, r := bisectRoot(b.Add(-time.Second), b, true, f, time.Millisecond)
+	if !r.After(b.Add(-time.Second)) || r.After(b) {
+		t.Fatalf("test premise: millisecond crossing %s outside (b-1s, b]", r)
+	}
+	if _, d := Crossings(r.Add(-6*time.Hour), r, lat, lon, SunriseAltitude); d.OK {
 		t.Errorf("interval ending at the crossing reported it at %s", d.Time)
 	}
-	if _, d := Crossings(b, b.Add(6*time.Hour), lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b) {
+	if _, d := Crossings(r, r.Add(6*time.Hour), lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b) {
 		t.Errorf("interval starting at the crossing: got %v %s, want %s", d.OK, d.Time, b)
 	}
-	// Moving the boundary one second either way moves the crossing with it.
-	if _, d := Crossings(b.Add(-6*time.Hour), b.Add(time.Second), lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b) {
-		t.Errorf("interval ending one second after the crossing: got %v %s", d.OK, d.Time)
+	if _, d := Crossings(r.Add(time.Millisecond), r.Add(6*time.Hour), lat, lon, SunriseAltitude); d.OK {
+		t.Errorf("interval starting one millisecond after the crossing reported %s", d.Time)
 	}
-	if _, d := Crossings(b.Add(time.Second), b.Add(6*time.Hour), lat, lon, SunriseAltitude); d.OK {
-		t.Errorf("interval starting one second after the crossing reported %s", d.Time)
+	// An interval ending at the whole second b contains the crossing; the
+	// reported instant is the whole second before it, inside the interval.
+	if b.After(r) {
+		if _, d := Crossings(r.Add(-6*time.Hour), b, lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b.Add(-time.Second)) {
+			t.Errorf("interval ending at %s: got %v %s, want %s", b, d.OK, d.Time, b.Add(-time.Second))
+		}
+		if _, d := Crossings(b, b.Add(6*time.Hour), lat, lon, SunriseAltitude); d.OK {
+			t.Errorf("interval starting at %s reported %s, which belongs to the previous one", b, d.Time)
+		}
+	}
+	// Consecutive whole-day intervals around the crossing report it once.
+	for _, cut := range []time.Time{b.Add(-time.Second), b, r} {
+		_, d1 := Crossings(cut.Add(-12*time.Hour), cut, lat, lon, SunriseAltitude)
+		_, d2 := Crossings(cut, cut.Add(12*time.Hour), lat, lon, SunriseAltitude)
+		if d1.OK == d2.OK {
+			t.Errorf("cut at %s: reported by both or neither (%v, %v)", cut, d1.OK, d2.OK)
+		}
 	}
 }
 
@@ -241,4 +262,50 @@ func TestSinAltitudeMatchesReference(t *testing.T) {
 		}
 	}
 	t.Logf("%d instants identical", n)
+}
+
+// TestCrossingJustBeforeMidnight (review finding 11): a sunrise whose
+// geometric crossing is at about 23:59:59.5 belongs to its own date, with an
+// in-day instant, and is not reported by the next date.
+func TestCrossingJustBeforeMidnight(t *testing.T) {
+	const lat, lon = 0, 86.22463289958719
+	nov29, nov30 := utc(2026, 11, 29, 0, 0), utc(2026, 11, 30, 0, 0)
+	threshold := sinD(SunriseAltitude)
+	if before, at := sinAltitude(nov30.Add(-time.Second), lat, lon)-threshold, sinAltitude(nov30, lat, lon)-threshold; before >= 0 || at < 0 {
+		t.Fatalf("test premise: the crossing must lie in (23:59:59, 00:00:00]: %v %v", before, at)
+	}
+	if mid := sinAltitude(nov30.Add(-500*time.Millisecond+time.Millisecond), lat, lon) - threshold; mid < 0 {
+		t.Fatalf("test premise: the crossing must lie before 23:59:59.501: %v", mid)
+	}
+	up, _ := Crossings(nov29, nov30, lat, lon, SunriseAltitude)
+	if want := nov30.Add(-time.Second); !up.OK || !up.Time.Equal(want) {
+		t.Errorf("2026-11-29: sunrise %v %s, want %s (in the day, within a second)", up.OK, up.Time, want)
+	}
+	up2, _ := Crossings(nov30, nov30.Add(24*time.Hour), lat, lon, SunriseAltitude)
+	if up2.OK && up2.Time.Before(nov30.Add(time.Hour)) {
+		t.Errorf("2026-11-30 reports the previous date's sunrise at %s", up2.Time)
+	}
+}
+
+// TestGrazingWholeSecond (review finding 12): above the threshold for one
+// whole second at the extremum. The rise is at that second and the set at
+// the next.
+func TestGrazingWholeSecond(t *testing.T) {
+	const lat, lon = 67.395706990927891, 1.5
+	start, end := utc(2026, 12, 21, 0, 0), utc(2026, 12, 22, 0, 0)
+	peak := time.Date(2026, 12, 21, 11, 52, 4, 0, time.UTC)
+	threshold := sinD(SunriseAltitude)
+	for _, c := range []struct {
+		t     time.Time
+		above bool
+	}{{peak.Add(-time.Second), false}, {peak, true}, {peak.Add(time.Second), false}} {
+		if got := sinAltitude(c.t, lat, lon) >= threshold; got != c.above {
+			t.Fatalf("test premise: at %s above=%v, want %v", c.t.Format("15:04:05"), got, c.above)
+		}
+	}
+	up, down := Crossings(start, end, lat, lon, SunriseAltitude)
+	if !up.OK || !up.Time.Equal(peak) || !down.OK || !down.Time.Equal(peak.Add(time.Second)) {
+		t.Errorf("rise %v %s, set %v %s; want %s and %s", up.OK, up.Time.Format("15:04:05"), down.OK, down.Time.Format("15:04:05"),
+			peak.Format("15:04:05"), peak.Add(time.Second).Format("15:04:05"))
+	}
 }
