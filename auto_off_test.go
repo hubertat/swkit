@@ -1616,36 +1616,63 @@ func TestAutoOffAC5_ReadingBetweenSetterAndResultDiscarded(t *testing.T) {
 }
 
 // AC5, the same interval for a reading whose read started before the write
-// was admitted and returns after the setter returned, before publication:
-// discarded (writeSeq changed), so the deadline stands.
+// was admitted and returns after the setter returned: discarded (writeSeq
+// changed), so the deadline stands. Applied before publication, e.writing
+// is still set as well; applied after publication, e.writing is clear and
+// only the write-generation check keeps the reading out.
 func TestAutoOffAC5_ReadSpanningSetterReturnDiscarded(t *testing.T) {
-	h := newAOHarness(t, true)
-	m := h.digital("Fan", "fake|d_out|1", true)
-	h.setEntries(dspec(m, 10*sec))
-	h.observe(m) // deadline 10
-	m.out.SetHardware(false)
-	m.out.SetWriteError(errors.New("rejected"))
+	for _, afterPublish := range []bool{false, true} {
+		name := "applied before publication"
+		if afterPublish {
+			name = "applied after publication (generation check alone)"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newAOHarness(t, true)
+			m := h.digital("Fan", "fake|d_out|1", true)
+			h.setEntries(dspec(m, 10*sec))
+			h.observe(m) // deadline 10
+			m.out.SetHardware(false)
+			m.out.SetWriteError(errors.New("rejected"))
 
-	rg := m.out.BlockNextRead()
-	done := make(chan struct{})
-	go func() { h.observe(m); close(done) }()
-	recv(t, "read", rg.Entered()) // sampled "off"
+			rg := m.out.BlockNextRead()
+			done := make(chan struct{})
+			go func() { h.observe(m); close(done) }()
+			recv(t, "read", rg.Entered()) // sampled "off"
 
-	held := make(chan struct{})
-	proceed := make(chan struct{})
-	h.c.testHookAfterWrite = func(*autoOffEntry) {
-		close(held)
-		<-proceed
+			held := make(chan struct{})
+			proceed := make(chan struct{})
+			h.c.testHookAfterWrite = func(*autoOffEntry) {
+				close(held)
+				<-proceed
+			}
+			cmd := make(chan error, 1)
+			go func() { _, err := h.c.setPower(m, true); cmd <- err }()
+			recv(t, "setter returned", held)
+			if afterPublish {
+				close(proceed)
+				if err := recv(t, "command", cmd); err == nil {
+					t.Fatal("command not rejected")
+				}
+				e := h.entry(m)
+				h.c.mu.Lock()
+				writing := e.writing
+				h.c.mu.Unlock()
+				if writing {
+					t.Fatal("writing still set after publication")
+				}
+				rg.Release()
+				recv(t, "observe", done) // applied after the result
+				h.wantDeadline(m, 10*sec)
+				return
+			}
+			rg.Release()
+			recv(t, "observe", done) // applied (or not) inside the interval
+			h.wantDeadline(m, 10*sec)
+			close(proceed)
+			if err := recv(t, "command", cmd); err == nil {
+				t.Fatal("command not rejected")
+			}
+			h.wantDeadline(m, 10*sec)
+		})
 	}
-	cmd := make(chan error, 1)
-	go func() { _, err := h.c.setPower(m, true); cmd <- err }()
-	recv(t, "setter returned", held)
-	rg.Release()
-	recv(t, "observe", done) // applied (or not) inside the interval
-	h.wantDeadline(m, 10*sec)
-	close(proceed)
-	if err := recv(t, "command", cmd); err == nil {
-		t.Fatal("command not rejected")
-	}
-	h.wantDeadline(m, 10*sec)
 }

@@ -66,7 +66,7 @@ func TestHomeKitRestartSameInstanceNoAutoOff(t *testing.T) {
 		}
 	}
 	li, ou, dl := sw.lights[0], sw.outlets[0], sw.dimmableLights[0]
-	exercise := func(round string) {
+	exercise := func(round string, level int) {
 		t.Helper()
 		for _, on := range []bool{true, false, true, false} {
 			bounded(round+": light remote write", func() { li.hk.Lightbulb.On.SetValueRequest(on, remoteReq()) })
@@ -78,7 +78,12 @@ func TestHomeKitRestartSameInstanceNoAutoOff(t *testing.T) {
 				}
 			}
 		}
-		bounded(round+": dimmer brightness remote write", func() { dl.brightness.SetValueRequest(40, remoteReq()) })
+		// A different level each round: HAP does not call the handler for a
+		// write of the characteristic's current value.
+		bounded(round+": dimmer brightness remote write", func() { dl.brightness.SetValueRequest(level, remoteReq()) })
+		if got, err := dl.briOut.GetState(); err != nil || got != level {
+			t.Fatalf("%s: dimmer analog output = %d, %v after Brightness %d, want %d", round, got, err, level, level)
+		}
 		// Local updates (forced Sync writes the characteristics) after the
 		// remote writes.
 		if err := sw.lights[0].output.Set(true); err != nil {
@@ -97,10 +102,10 @@ func TestHomeKitRestartSameInstanceNoAutoOff(t *testing.T) {
 	}
 
 	cancel, errCh := start()
-	exercise("first start")
+	exercise("first start", 40)
 	stop(cancel, errCh)
 
 	cancel, errCh = start()
-	exercise("second start")
+	exercise("second start", 70)
 	stop(cancel, errCh)
 }
