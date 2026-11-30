@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -118,9 +119,10 @@ type GpInput struct {
 	driver *GpIO
 	pin    uint8
 	invert bool
-	// debouncing/filter:
+	// debouncing/filter: lastChanged and lastState belong to the filter
+	// loop; filteredState is published to readers through an atomic.
 	filterDuration time.Duration
-	filteredState  bool
+	filteredState  atomic.Bool
 	lastChanged    time.Time
 	lastState      bool
 }
@@ -147,7 +149,7 @@ func (gpi *GpInput) filterState() {
 	currentState := gpi.ioStateToBool(raw)
 
 	if gpi.lastChanged.IsZero() {
-		if currentState == gpi.filteredState {
+		if currentState == gpi.filteredState.Load() {
 			return
 		}
 		gpi.lastChanged = time.Now()
@@ -155,7 +157,7 @@ func (gpi *GpInput) filterState() {
 	} else {
 		if time.Since(gpi.lastChanged) >= gpi.filterDuration {
 			if currentState == gpi.lastState {
-				gpi.filteredState = currentState
+				gpi.filteredState.Store(currentState)
 			}
 			gpi.lastChanged = time.Time{}
 		}
@@ -178,7 +180,7 @@ func (gpi *GpInput) GetState() (state bool, err error) {
 	if gpi.driver.closed {
 		return false, errGpioClosed
 	}
-	return gpi.filteredState, nil
+	return gpi.filteredState.Load(), nil
 }
 
 func (gpi *GpInput) String() string {
@@ -295,6 +297,17 @@ func (gp *GpIO) Setup(ctx context.Context, ios []string) error {
 		}
 	}
 
+	// Seed every filtered input with its current state before the filter
+	// loop starts, so the loop never runs against an unseeded state.
+	for ix := range gp.inputs {
+		in := &gp.inputs[ix]
+		if in.filterDuration > 0 {
+			if raw, err := gp.readPin(in.pin); err == nil {
+				in.filteredState.Store(in.ioStateToBool(raw))
+			}
+		}
+	}
+
 	gp.quitFilterLoop = make(chan bool)
 	if gp.FilterInputsMs > 0 {
 		if time.Duration(gp.FilterInputsMs)*time.Millisecond <= filterLoopInterval {
@@ -303,14 +316,6 @@ func (gp *GpIO) Setup(ctx context.Context, ios []string) error {
 		gp.filterTimer = time.NewTicker(filterLoopInterval)
 		gp.filterStop = &sync.Once{}
 		go gp.filterLoop()
-	}
-
-	for ix, in := range gp.inputs {
-		if in.filterDuration > 0 {
-			in.filterDuration = 0
-			state, _ := in.GetState()
-			gp.inputs[ix].filteredState = state
-		}
 	}
 
 	gp.isReady = true
@@ -369,8 +374,8 @@ func (gp *GpIO) GetDigitalInput(id string) (input DigitalInput, err error) {
 		err = fmt.Errorf("pin id out (%d) of range gpio takes uint8 pin", pin)
 		return
 	}
-	for ix, in := range gp.inputs {
-		if in.pin == uint8(pin) {
+	for ix := range gp.inputs {
+		if gp.inputs[ix].pin == uint8(pin) {
 			input = &gp.inputs[ix]
 			return
 		}
@@ -402,8 +407,8 @@ func (gp *GpIO) GetDigitalOutput(id string) (output DigitalOutput, err error) {
 }
 
 func (gp *GpIO) GetAllIo() (inputs []string, outputs []string) {
-	for _, input := range gp.inputs {
-		inputs = append(inputs, fmt.Sprintf("%d", input.pin))
+	for ix := range gp.inputs {
+		inputs = append(inputs, fmt.Sprintf("%d", gp.inputs[ix].pin))
 	}
 
 	for _, output := range gp.outputs {

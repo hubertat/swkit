@@ -648,15 +648,24 @@ func (she *ShellyIO) dispatchEvents(deviceId string, evs []shelly.Event) {
 	for _, e := range evs {
 		switch e.ComponentType {
 		case components.ComponentTypeInput:
+			// Snapshot the matching inputs and fire them after releasing
+			// ioMu: a handler runs a button's actions, which can wait for
+			// another driver's write (or an auto-off slot), and must not keep
+			// ioMu (and with it callback registration and late device
+			// matching) blocked meanwhile.
 			she.ioMu.RLock()
+			var targets []*ShellyInput
 			for _, in := range she.inputs {
 				if in.deviceId == deviceId && uint(in.inputNo) == e.ComponentId {
-					if !in.findAndFireEvent(e.EventType) {
-						she.logger.Debug("shelly input event not handled (no matching subscription)", "device", deviceId, "input", in.inputNo, "event", e.EventType)
-					}
+					targets = append(targets, in)
 				}
 			}
 			she.ioMu.RUnlock()
+			for _, in := range targets {
+				if !in.findAndFireEvent(e.EventType) {
+					she.logger.Debug("shelly input event not handled (no matching subscription)", "device", deviceId, "input", in.inputNo, "event", e.EventType)
+				}
+			}
 			key := fmt.Sprintf("%s:%d", deviceId, e.ComponentId)
 			she.stateMu.Lock()
 			she.inputLastEvent[key] = time.Now()
@@ -935,6 +944,14 @@ func (sao *ShellyAnalogOutput) Set(value int) error {
 
 func (sao *ShellyAnalogOutput) String() string {
 	return fmt.Sprintf("shelly:%s:light%d:brightness", sao.deviceId, sao.lightNo)
+}
+
+// PowerChannelAlias is the String() of the ShellyOutput (d_out) of the same
+// Light component, whose on/off this output also switches when its level
+// carries power.
+func (sao *ShellyAnalogOutput) PowerChannelAlias() string {
+	out := ShellyOutput{deviceId: sao.deviceId, switchNo: sao.lightNo, kind: outputKindLight}
+	return out.String()
 }
 
 func (sao *ShellyAnalogOutput) getStringId() string {
