@@ -103,6 +103,21 @@ function autoOffPeriod(seconds) {
     return (h ? h + 'h' : '') + (m ? m + 'm' : '') + (sec ? sec + 's' : '');
 }
 
+// scheduleNext is a scene's next scheduled change as its tile shows it,
+// "Evening 16:12", with the weekday when it is more than 18 h away. The HH:MM
+// is printed from schedule_next_local as text, so a browser in another zone
+// shows the controller's wall time. "" when the fields are absent (no
+// schedule, or an older controller) or the page is stale.
+const SCHED_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function scheduleNext(dev) {
+    if (!dev.schedule_next_local || !dev.schedule_next_state || freshness().level === 'stale') return '';
+    const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(dev.schedule_next_local);
+    if (!m) return '';
+    const left = (dev.schedule_next_in_ms || 0) - (Date.now() - snapshotAt);
+    const day = left > 18 * 3600 * 1000 ? SCHED_WEEKDAYS[new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()] + ' ' : '';
+    return dev.schedule_next_state + ' ' + day + m[4] + ':' + m[5];
+}
+
 function clock(ts) {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
@@ -686,7 +701,8 @@ function buildDevice(dev) {
     const name = h('span', { class: 'dev-name' }, dev.name);
     const subState = h('span', { class: 'dev-state' });
     const subTimer = h('span', { class: 'dev-timer', hidden: true });
-    const sub = h('span', { class: 'dev-sub' }, subState, subTimer);
+    const subSched = h('span', { class: 'dev-sched', hidden: true });
+    const sub = h('span', { class: 'dev-sub' }, subState, subTimer, subSched);
     const icon = h('span', { class: 'dev-icon', 'aria-hidden': 'true', html: ICON[dev.type] || ICON.other },
         h('span', { class: 'dev-mark' }));
     const sw = h('span', { class: 'dev-switch', 'aria-hidden': 'true' });
@@ -713,7 +729,7 @@ function buildDevice(dev) {
         hit, icon, h('span', { class: 'dev-text' }, name, sub), chip, sw, bri);
 
     bindPress(hit, () => devices.get(dev.index));
-    views.set(dev.index, { root, hit, name, sub, subState, subTimer, chip, range, rangeVal });
+    views.set(dev.index, { root, hit, name, sub, subState, subTimer, subSched, chip, range, rangeVal });
     return root;
 }
 
@@ -783,12 +799,16 @@ function updateDevice(index) {
     v.subTimer.textContent = timer;
     v.subTimer.hidden = !timer;
     r.dataset.autooff = timer ? '1' : '0';
+    const sched = s.kind === 'scene' ? scheduleNext(dev) : '';
+    if (v.subSched.textContent !== sched) v.subSched.textContent = sched;
+    v.subSched.hidden = !sched;
+    r.dataset.sched = sched ? '1' : '0';
 
     if (s.kind === 'input') {
         r.classList.toggle('recent', !!dev.last_event_type && eventAge(dev) < 3000);
         v.hit.setAttribute('aria-label', dev.name + ', button. ' + s.sub + '. Show details');
     } else {
-        v.hit.setAttribute('aria-label', dev.name + ', ' + (TYPE_NAME[dev.type] || dev.type).toLowerCase() + ', ' + s.sub + (timer ? ', ' + timer : ''));
+        v.hit.setAttribute('aria-label', dev.name + ', ' + (TYPE_NAME[dev.type] || dev.type).toLowerCase() + ', ' + s.sub + (timer ? ', ' + timer : '') + (sched ? ', next ' + sched : ''));
         if (s.kind === 'power' && s.onKnown) v.hit.setAttribute('aria-pressed', s.on ? 'true' : 'false');
         else v.hit.removeAttribute('aria-pressed');
     }
@@ -845,7 +865,7 @@ function onAllOff(def, btn) {
 // between polls.
 function tickInputs() {
     for (const [index, dev] of devices) {
-        if (kindOf(dev) === 'input' || dev.auto_off_in_ms > 0) updateDevice(index);
+        if (kindOf(dev) === 'input' || dev.auto_off_in_ms > 0 || dev.schedule_next_local) updateDevice(index);
     }
 }
 
@@ -903,7 +923,7 @@ function renderSheet(fresh) {
     // Rebuild the controls only when what they show changes, never on the
     // once-a-second tick: replacing a button mid-tap would swallow the tap.
     const body = document.getElementById('sheet-body');
-    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.auto_off_seconds, dev.scene_index, dev.scene_next, dev.scene_state, dev.last_event_type,
+    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.auto_off_seconds, dev.scene_index, dev.scene_next, dev.scene_state, scheduleNext(dev), dev.last_event_type,
         s.kind === 'input' ? Math.floor(eventAge(dev) / 5000) : 0].join('|');
     const activeRange = body.querySelector('.range[data-active]');
     if (activeRange && !fresh) {
@@ -970,7 +990,8 @@ function renderSheet(fresh) {
             h('dl', { class: 'kv', style: 'margin-bottom:10px' },
                 h('dt', null, 'Active'), h('dd', null, dev.scene_state || '—'),
                 h('dt', null, 'Position'), h('dd', null, ((dev.scene_index || 0) + 1) + ' of ' + (dev.scene_count || '?')),
-                nextTap ? [h('dt', null, 'Next tap'), h('dd', null, nextTap)] : null),
+                nextTap ? [h('dt', null, 'Next tap'), h('dd', null, nextTap)] : null,
+                scheduleNext(dev) ? [h('dt', null, 'Scheduled'), h('dd', null, scheduleNext(dev))] : null),
             next));
     } else {
         parts.push(h('dl', { class: 'kv' },
