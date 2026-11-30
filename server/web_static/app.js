@@ -33,6 +33,19 @@
         return (h ? h + 'h' : '') + (m ? m + 'm' : '') + (sec ? sec + 's' : '');
     }
 
+    // autoOffBadgeVisible decides whether a device row shows the countdown:
+    // only for a healthy snapshot that reports the device on. A running
+    // deadline and the raw power state can disagree while a driver lags, and
+    // an unhealthy or unreadable device may be timing a stale reading; the
+    // fields stay on the wire either way. Staleness is checked by the ticker.
+    // (Extracted by server/web_static_auto_off_test.go: keep it
+    // self-contained.)
+    function autoOffBadgeVisible(d) {
+        return d.auto_off_in_ms > 0 && d.is_on === true && !d.state_error &&
+            !d.is_faulty && d.is_healthy !== false;
+    }
+    // end autoOffBadgeVisible
+
     function tickAutoOff() {
         const now = Date.now();
         const stale = now - lastStateAt > AUTO_OFF_STALE_MS;
@@ -370,10 +383,9 @@
                 brightnessBadge = badge((d.brightness || 0) + '%', 'type');
             }
 
-            // Auto-off countdown: not for a device whose state could not be
-            // read (the timer may be running on a stale reading).
+            // Auto-off countdown (see autoOffBadgeVisible).
             let autoOffBadge = '';
-            if (d.auto_off_in_ms > 0 && !d.state_error) {
+            if (autoOffBadgeVisible(d)) {
                 autoOffBadge = '<span class="badge badge-autooff" data-auto-off-until="' + (lastStateAt + d.auto_off_in_ms) + '">' +
                     'off in ' + escHtml(formatAutoOffLeft(d.auto_off_in_ms)) + '</span>';
             }
