@@ -32,6 +32,14 @@ import (
 //	autoOffEntry.slot → DimmableLight.cmdMu → leaves
 //	leaves: autoOffController.mu → timedController.mu
 //
+// Locks of this package that can be held across a driver call: entry.slot,
+// the per-device timed lock of the unmanaged path, Scene.applyMu (held while
+// a scene applies its steps, which make the step devices' driver calls),
+// DimmableLight.cmdMu (held across the separate brightness write of a light
+// with a digital power output, and the analog write of an unmanaged
+// analog-only light), and, as before this change, each device's Sync lock
+// across its own reads. Drivers' internal locks are their own.
+//
 // entry.slot serialises everything that writes power to the output or
 // changes its timer (commands, expiry, timed-control operations, touch).
 // The per-device timed lock of the unmanaged path is held across that
@@ -41,12 +49,14 @@ import (
 // their slots and makes their driver calls. Locks on the left are therefore
 // held across driver calls and across slots; the reverse never happens: a
 // slot holder only calls the member's raw output methods (powerWrite,
-// rawPowerState, rawLevel, writeLevel, rememberLevel, restoreLevel) and the
-// controller's own leaves, never a device's or scene's command path, a
-// timedController device lock or applyMu, so there is no cycle. Within the
-// slot, a driver call holds no lock other than the slot (and those to its
-// left). The cmdMu of an analog-only member is replaced by its slot and is
-// never taken under it.
+// rawPowerState, rawLevel, writeLevel, restoreLevel) and the controller's
+// own leaves, never a device's or scene's command path, a timedController
+// device lock or applyMu, so there is no cycle. Within the slot, a driver
+// call holds no lock other than the slot (and those to its left). The cmdMu
+// of an analog-only member is replaced by its slot and is never taken under
+// it. A separate brightness or colour write of a member is admitted against
+// the controller (admitSecondary) without the slot; it takes the slot only
+// afterwards, briefly, for touch.
 //
 // autoOffController.mu and timedController.mu are leaves: held only for
 // short state changes, never across a driver call or while waiting for a
@@ -102,15 +112,13 @@ type autoOffLevelMember interface {
 	rawLevel() (int, error)
 	// levelRange is the analog output's native (min, max).
 	levelRange() (min, max int)
-	// writeLevel writes a native level, with the device's own bookkeeping
-	// (its pending level, and with remember the level to restore); it
-	// returns the driver error.
+	// writeLevel writes a native level and returns the driver error. The
+	// controller always passes remember=false: for a member the pending
+	// level and the level to restore are the entry's.
 	writeLevel(native int, remember bool) error
-	// restoreLevel is the native level a switch-on writes.
+	// restoreLevel is the native level a switch-on writes when the entry has
+	// no remembered level yet (the device's DefaultSetpoint, or its maximum).
 	restoreLevel() int
-	// rememberLevel records native as the level to restore, if it is above
-	// the minimum.
-	rememberLevel(native int)
 }
 
 // autoOffMemberSpec describes one switchable device for setEntries. Setup
@@ -136,6 +144,15 @@ type autoOffMemberSpec struct {
 	// warn about an analog output that is brightness for one device and
 	// power for another (Q11).
 	LevelOutput string
+	// MixedRoleWarned marks a LevelOutput whose mixed role Setup already
+	// detected from the config and warned about (before constructing the
+	// devices, Q11); setEntries does not repeat the warning.
+	MixedRoleWarned bool
+	// PowerAlias, for an analog-only light, is the String() of the digital
+	// output that switches the same power channel as its analog output (a
+	// Shelly Light component reachable as d_out and as a_out), "" if none.
+	// Used only to warn that their timers are independent (Q11).
+	PowerAlias string
 }
 
 // autoOffTrustWindowFor returns the trust window for writes to an output of
@@ -181,10 +198,19 @@ type autoOffEntry struct {
 	trustSet    bool
 	trustValue  bool      // last accepted write (on/off)
 	trustUntil  time.Time // end of its trust window
-	pending     pendingLevel
-	revert      *pendingRevert // timed control revert of a member (keyed by entry)
-	warnedAt    time.Time
-	warned      bool
+	// pending is the last level written through any member that the driver
+	// has not read back yet (analog only). A reading that matches it
+	// confirms (clears) it only when no write started or finished during
+	// that read, so an older read cannot confirm a newer write.
+	pending pendingLevel
+	// lastLevel is the level a switch-on restores (analog only): the last
+	// level above the minimum successfully written through any member or
+	// read from the output; hasLast is false until there is one.
+	lastLevel int
+	hasLast   bool
+	revert    *pendingRevert // timed control revert of a member (keyed by entry)
+	warnedAt  time.Time
+	warned    bool
 }
 
 // autoOffController owns the entries of one SwKit instance.
@@ -241,7 +267,9 @@ func (c *autoOffController) Enabled() bool {
 // setEntries builds one entry per power output that has at least one member
 // with a period, and records each device's own period for display. It is
 // called once by Setup, before any device can be commanded, and returns the
-// warnings Setup logs (shared outputs, mixed-role analog outputs; Q11).
+// warnings Setup logs (shared outputs, mixed-role analog outputs, one power
+// channel reachable through two outputs; Q11). Everything that calls a
+// member or an output (names, analog ranges) runs before c.mu is taken.
 func (c *autoOffController) setEntries(specs []autoOffMemberSpec) (warnings []string) {
 	byOutput := map[string][]autoOffMemberSpec{}
 	var order []string
@@ -252,14 +280,9 @@ func (c *autoOffController) setEntries(specs []autoOffMemberSpec) (warnings []st
 		byOutput[s.PowerOutput] = append(byOutput[s.PowerOutput], s)
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, s := range specs {
-		if s.Period > 0 {
-			c.periods[s.Member] = s.Period
-		}
-	}
-	analogPower := map[string]*autoOffEntry{}
+	var entries []*autoOffEntry
+	managedOut := map[string]*autoOffEntry{}
+	memberNames := map[string][]string{}
 	for _, out := range order {
 		group := byOutput[out]
 		var period time.Duration
@@ -284,15 +307,14 @@ func (c *autoOffController) setEntries(specs []autoOffMemberSpec) (warnings []st
 				e.trust = s.TrustWindow
 			}
 			e.members = append(e.members, s.Member)
-			c.byMember[s.Member] = e
 			names = append(names, s.Member.Name())
 		}
 		if e.analog {
-			lm := group[0].Member.(autoOffLevelMember)
-			e.min, e.max = lm.levelRange()
-			analogPower[out] = e
+			e.min, e.max = group[0].Member.(autoOffLevelMember).levelRange()
 		}
-		c.entries = append(c.entries, e)
+		entries = append(entries, e)
+		managedOut[out] = e
+		memberNames[out] = names
 		if len(group) > 1 {
 			warnings = append(warnings, fmt.Sprintf(
 				"auto-off: output %s is shared by %s; they share one timer with the shortest period (%s)",
@@ -300,19 +322,45 @@ func (c *autoOffController) setEntries(specs []autoOffMemberSpec) (warnings []st
 		}
 	}
 	for _, s := range specs {
-		if s.LevelOutput == "" {
+		if s.LevelOutput == "" || s.MixedRoleWarned {
 			continue
 		}
-		if e, ok := analogPower[s.LevelOutput]; ok {
-			var names []string
-			for _, m := range e.members {
-				names = append(names, m.Name())
-			}
+		if e, ok := managedOut[s.LevelOutput]; ok && e.analog {
 			warnings = append(warnings, fmt.Sprintf(
 				"auto-off: analog output %s is brightness for %s and power for %s; not supported with auto-off, brightness writes through %s are seen only by reading",
-				s.LevelOutput, s.Member.Name(), strings.Join(names, ", "), s.Member.Name()))
+				s.LevelOutput, s.Member.Name(), strings.Join(memberNames[s.LevelOutput], ", "), s.Member.Name()))
 		}
 	}
+	// One power channel reachable through a digital and an analog output
+	// (Q11): different outputs are not recognised as one load.
+	for _, a := range specs {
+		if !a.AnalogOnly || a.PowerAlias == "" {
+			continue
+		}
+		for _, d := range specs {
+			if d.AnalogOnly || d.PowerOutput != a.PowerAlias {
+				continue
+			}
+			if managedOut[a.PowerOutput] == nil && managedOut[d.PowerOutput] == nil {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"auto-off: %s (%s) and %s (%s) switch the same power channel through different outputs; their auto-off timers are independent, configure auto-off on one of them",
+				d.Member.Name(), d.PowerOutput, a.Member.Name(), a.PowerOutput))
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range specs {
+		if s.Period > 0 {
+			c.periods[s.Member] = s.Period
+		}
+		if e := managedOut[s.PowerOutput]; e != nil {
+			c.byMember[s.Member] = e
+		}
+	}
+	c.entries = append(c.entries, entries...)
 	return warnings
 }
 
@@ -394,17 +442,50 @@ func (c *autoOffController) done() {
 // until it releases the slot (so its reads are inside Close's bounded drain
 // as well), then runs fn. On a closed controller fn is not run and
 // errAutoOffClosed is returned: no driver call, read or write.
+//
+// The in-flight count is dropped only after the slot is released, so a
+// Close whose drain has returned is never followed by this holder's unlock:
+// whatever queued behind the slot then finds the controller closed.
 func (c *autoOffController) withSlot(e *autoOffEntry, fn func() error) error {
 	e.slot.Lock()
-	defer e.slot.Unlock()
 	c.mu.Lock()
 	err := c.admitLocked()
 	c.mu.Unlock()
 	if err != nil {
+		e.slot.Unlock()
 		return err
 	}
 	defer c.done()
+	defer e.slot.Unlock()
 	return fn()
+}
+
+// admitSecondary admits a write to a member's separate brightness or colour
+// output (not its power output), and any read it makes first: refused with
+// errAutoOffClosed on a closed controller (the caller makes no driver call),
+// otherwise counted in flight for Close's bounded drain until the caller
+// calls done. It does not take the slot. managed is false when m is not a
+// member of an enabled controller: nothing was counted and the caller
+// proceeds as without auto-off.
+func (c *autoOffController) admitSecondary(m autoOffMember) (managed bool, err error) {
+	if c.managed(m) == nil {
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return true, c.admitLocked()
+}
+
+// checkOpen returns errAutoOffClosed once the controller is closed. An
+// admitted secondary write calls it again immediately before its setter when
+// it first read or waited for a lock.
+func (c *autoOffController) checkOpen() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errAutoOffClosed
+	}
+	return nil
 }
 
 // ---- deadline and trust (c.mu held) ----
@@ -484,8 +565,11 @@ func (c *autoOffController) powerWriteLocked(e *autoOffEntry, kind autoOffWriteK
 	if level != nil {
 		if err != nil {
 			e.pending = prevPending
-		} else if e.pending.active && e.pending.level == *level {
-			e.pending.at = now // the confirmation window starts when the write lands
+		} else {
+			if e.pending.active && e.pending.level == *level {
+				e.pending.at = now // the confirmation window starts when the write lands
+			}
+			c.rememberLocked(e, *level)
 		}
 	}
 	if c.closed {
@@ -530,6 +614,13 @@ func (c *autoOffController) powerWriteLocked(e *autoOffEntry, kind autoOffWriteK
 // unchanged (nothing was written, so no later reading is kept out). writeSeq
 // is bumped all the same, so a reading whose read started before this
 // decision (and may have sampled "off") cannot clear the fresh deadline.
+//
+// The rule is deliberately broader than needed: bumping writeSeq discards
+// every reading whose read overlaps the no-op, including an "off" sampled
+// after the no-op's own level read (a wall switch-off in between), which the
+// observation rule alone would have accepted. Telling the two apart would
+// need per-read sample ordering; instead the discarded reading costs one
+// observation pass: the next pass reads the off and clears the deadline.
 func (c *autoOffController) noopOnLocked(e *autoOffEntry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -542,16 +633,82 @@ func (c *autoOffController) noopOnLocked(e *autoOffEntry) error {
 }
 
 // levelWriteLocked is a power write of a native level on an analog entry.
-func (c *autoOffController) levelWriteLocked(e *autoOffEntry, lm autoOffLevelMember, kind autoOffWriteKind, gen uint64, native int, remember bool) error {
+// An accepted level above the minimum is remembered as the entry's level to
+// restore (powerWriteLocked).
+func (c *autoOffController) levelWriteLocked(e *autoOffEntry, lm autoOffLevelMember, kind autoOffWriteKind, gen uint64, native int) error {
 	on := native > e.min
-	return c.powerWriteLocked(e, kind, gen, on, &native, func() error { return lm.writeLevel(native, remember) })
+	return c.powerWriteLocked(e, kind, gen, on, &native, func() error { return lm.writeLevel(native, false) })
+}
+
+// rememberLocked records native as e's level to restore, if it is above the
+// minimum. Callers hold c.mu.
+func (c *autoOffController) rememberLocked(e *autoOffEntry, native int) {
+	if native > e.min {
+		e.lastLevel, e.hasLast = native, true
+	}
+}
+
+// restoreLevelFor is the native level an on through lm writes: the entry's
+// remembered level, else lm's own default (DefaultSetpoint, or its maximum).
+func (c *autoOffController) restoreLevelFor(e *autoOffEntry, lm autoOffLevelMember) int {
+	c.mu.Lock()
+	v, ok := e.lastLevel, e.hasLast
+	c.mu.Unlock()
+	if ok {
+		return v
+	}
+	return lm.restoreLevel()
+}
+
+// readEntryLevel reads an analog entry's level through lm: the raw driver
+// reading with the entry's pending level applied (see resolveLevelLocked).
+// Every read of a managed analog output goes through here, whoever makes it
+// (the device's Sync, GetState and GetBrightness, decisions under the slot).
+// It does not take the slot.
+func (c *autoOffController) readEntryLevel(e *autoOffEntry, lm autoOffLevelMember) (int, error) {
+	c.mu.Lock()
+	seq, writing := e.writeSeq, e.writing
+	c.mu.Unlock()
+	raw, err := lm.rawLevel()
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resolveLevelLocked(e, raw, !writing && !e.writing && e.writeSeq == seq), nil
+}
+
+// resolveLevelLocked applies e's pending level to a raw reading. fresh means
+// no write to the entry started or finished during the read. The pending
+// level is reported while its write is still inside the driver, and
+// otherwise until a fresh reading matches it (confirmation: an older read
+// cannot clear a newer write's level) or analogPendingTimeout has passed
+// since the write landed. A fresh resolved level above the minimum is also
+// remembered as the level to restore (a level set at the dimmer itself, or
+// through another member).
+func (c *autoOffController) resolveLevelLocked(e *autoOffEntry, raw int, fresh bool) int {
+	level := raw
+	if e.pending.active {
+		switch {
+		case e.writing:
+			level = e.pending.level
+		case fresh && raw == e.pending.level:
+			e.pending.active = false
+		case c.now().Sub(e.pending.at) >= analogPendingTimeout:
+			e.pending.active = false
+		default:
+			level = e.pending.level
+		}
+	}
+	if fresh {
+		c.rememberLocked(e, level)
+	}
+	return level
 }
 
 // effectiveLevelLocked is an analog entry's current level for decisions
 // taken under the slot: the minimum inside the trust window of an accepted
-// off, else the raw reading with the entry's pending level applied (the last
-// level written through any member, until the driver reads it back or
-// analogPendingTimeout passes).
+// off, else readEntryLevel.
 func (c *autoOffController) effectiveLevelLocked(e *autoOffEntry, lm autoOffLevelMember) (int, error) {
 	c.mu.Lock()
 	v, ok := c.trustedLocked(e)
@@ -559,49 +716,29 @@ func (c *autoOffController) effectiveLevelLocked(e *autoOffEntry, lm autoOffLeve
 	if ok && !v {
 		return e.min, nil
 	}
-	raw, err := lm.rawLevel()
-	if err != nil {
-		return 0, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.applyPendingLocked(e, raw), nil
-}
-
-func (c *autoOffController) applyPendingLocked(e *autoOffEntry, raw int) int {
-	if !e.pending.active {
-		return raw
-	}
-	if raw == e.pending.level || c.now().Sub(e.pending.at) >= analogPendingTimeout {
-		e.pending.active = false
-		return raw
-	}
-	return e.pending.level
+	return c.readEntryLevel(e, lm)
 }
 
 // analogOnWritesLocked decides whether an analog-only "on" must be written
-// (R8-F2), and returns the current level when it is already on:
+// (R8-F2):
 //  1. inside the trust window of an accepted off: write;
 //  2. otherwise a failed driver read: write;
 //  3. otherwise the entry's pending level decides while it is pending;
 //  4. otherwise the driver reading decides.
 //
 // A trusted on is not evidence.
-func (c *autoOffController) analogOnWritesLocked(e *autoOffEntry, lm autoOffLevelMember) (write bool, current int) {
+func (c *autoOffController) analogOnWritesLocked(e *autoOffEntry, lm autoOffLevelMember) bool {
 	c.mu.Lock()
 	v, ok := c.trustedLocked(e)
 	c.mu.Unlock()
 	if ok && !v {
-		return true, 0
+		return true
 	}
-	raw, err := lm.rawLevel()
+	current, err := c.readEntryLevel(e, lm)
 	if err != nil {
-		return true, 0
+		return true
 	}
-	c.mu.Lock()
-	current = c.applyPendingLocked(e, raw)
-	c.mu.Unlock()
-	return current <= e.min, current
+	return current <= e.min
 }
 
 // commandLocked is a power command (SetValue) of member m. The caller holds
@@ -612,19 +749,16 @@ func (c *autoOffController) commandLocked(e *autoOffEntry, m autoOffMember, on b
 	}
 	lm := m.(autoOffLevelMember)
 	if on {
-		write, current := c.analogOnWritesLocked(e, lm)
-		if !write {
-			lm.rememberLevel(current)
+		if !c.analogOnWritesLocked(e, lm) {
 			return c.noopOnLocked(e)
 		}
 		// Admission is checked again in powerWriteLocked, after the read.
-		return c.levelWriteLocked(e, lm, autoOffCommand, 0, lm.restoreLevel(), false)
+		return c.levelWriteLocked(e, lm, autoOffCommand, 0, c.restoreLevelFor(e, lm))
 	}
-	// Off remembers the current level first, as SetValue(false) does.
-	if cur, err := c.effectiveLevelLocked(e, lm); err == nil {
-		lm.rememberLevel(cur)
-	}
-	return c.levelWriteLocked(e, lm, autoOffCommand, 0, e.min, false)
+	// Off remembers the current level first, as SetValue(false) does: the
+	// read (a fresh one) remembers it in the entry; a read error is ignored.
+	_, _ = c.effectiveLevelLocked(e, lm)
+	return c.levelWriteLocked(e, lm, autoOffCommand, 0, e.min)
 }
 
 // effectiveStateLocked is the entry's power state for decisions under the
@@ -672,7 +806,7 @@ func (c *autoOffController) toggle(m autoOffMember) (handled bool, err error) {
 		if e.analog && !on {
 			// Resolving to on is a power write on: no no-op check.
 			lm := m.(autoOffLevelMember)
-			return c.levelWriteLocked(e, lm, autoOffCommand, 0, lm.restoreLevel(), false)
+			return c.levelWriteLocked(e, lm, autoOffCommand, 0, c.restoreLevelFor(e, lm))
 		}
 		return c.commandLocked(e, m, !on)
 	})
@@ -688,7 +822,7 @@ func (c *autoOffController) setLevelPct(m autoOffLevelMember, pct int) (handled 
 	}
 	native := convertIntRange(clampPct(pct), 0, 100, e.min, e.max)
 	return true, c.withSlot(e, func() error {
-		return c.levelWriteLocked(e, m, autoOffCommand, 0, native, true)
+		return c.levelWriteLocked(e, m, autoOffCommand, 0, native)
 	})
 }
 
@@ -708,7 +842,7 @@ func (c *autoOffController) adjustLevelPct(m autoOffLevelMember, delta int) (han
 		}
 		pct := clampPct(convertIntRange(cur, e.min, e.max, 0, 100) + delta)
 		native := convertIntRange(pct, 0, 100, e.min, e.max)
-		return c.levelWriteLocked(e, m, autoOffCommand, 0, native, true)
+		return c.levelWriteLocked(e, m, autoOffCommand, 0, native)
 	})
 }
 
@@ -770,31 +904,17 @@ func (c *autoOffController) readState(m autoOffMember, read func() (bool, error)
 
 // ---- expiry ----
 
-// expire is the timer callback of deadline generation gen.
+// expire is the timer callback of deadline generation gen. It reads
+// nothing: the off is written as soon as the expiry has the slot, so a
+// driver read that stalls can never hold the off back.
+// An analog entry's level to restore is kept current without a read here:
+// every accepted level write and every fresh reading of the output
+// (observer, Sync, provider reads) remembers it.
 func (c *autoOffController) expire(e *autoOffEntry, gen uint64) {
 	err := c.withSlot(e, func() error {
 		m := e.members[0]
 		if e.analog {
-			// As a manual off does, remember the current level first, so the
-			// next on restores a level set from outside (wall dimmer, another
-			// member). It is the entry's, so every member remembers it.
-			// Best effort: a read error is ignored. The read is skipped for a
-			// superseded expiry, and admission (closed, timerGen) is checked
-			// again in powerWriteLocked, after the read and immediately before
-			// the setter.
-			c.mu.Lock()
-			current := !c.closed && !e.deadline.IsZero() && e.timerGen == gen
-			c.mu.Unlock()
-			if current {
-				if cur, err := c.effectiveLevelLocked(e, m.(autoOffLevelMember)); err == nil {
-					for _, mm := range e.members {
-						if lm, ok := mm.(autoOffLevelMember); ok {
-							lm.rememberLevel(cur)
-						}
-					}
-				}
-			}
-			return c.levelWriteLocked(e, m.(autoOffLevelMember), autoOffExpiry, gen, e.min, false)
+			return c.levelWriteLocked(e, m.(autoOffLevelMember), autoOffExpiry, gen, e.min)
 		}
 		return c.powerWriteLocked(e, autoOffExpiry, gen, false, nil, func() error { return m.powerWrite(false) })
 	})
@@ -901,8 +1021,17 @@ func (c *autoOffController) runReader(ctx context.Context, entries []*autoOffEnt
 			}
 			c.observe(ctx, e)
 		}
+		// The next wake timer is created only while the reader is still
+		// wanted, checked under the same mutex Close sets closed (and stops
+		// the readers) under: no timer is created after Close.
 		wake := make(chan struct{})
+		c.mu.Lock()
+		if c.closed || ctx.Err() != nil {
+			c.mu.Unlock()
+			return
+		}
 		cancel := c.afterFunc(autoOffObserveEvery, func() { close(wake) })
+		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			cancel()
@@ -915,10 +1044,15 @@ func (c *autoOffController) runReader(ctx context.Context, entries []*autoOffEnt
 // observe reads e's power output once and applies the reading, in one
 // controller-mutex operation, only if the controller is open, the reader not
 // cancelled, no write is in progress, writeSeq is unchanged since the read
-// started, and the read started after the trust window.
+// started, and the read started after the trust window. The read itself is
+// admitted only while the controller is open and the reader not cancelled.
+//
+// On an analog entry the reading is the level: a fresh one (no write during
+// the read) also confirms a matching pending level and is remembered as the
+// level to restore, whether or not it falls inside the trust window.
 func (c *autoOffController) observe(ctx context.Context, e *autoOffEntry) {
 	c.mu.Lock()
-	if c.closed || e.writing {
+	if c.closed || ctx.Err() != nil || e.writing {
 		c.mu.Unlock()
 		return
 	}
@@ -927,15 +1061,29 @@ func (c *autoOffController) observe(ctx context.Context, e *autoOffEntry) {
 	c.inflight++
 	c.mu.Unlock()
 
-	on, err := e.members[0].rawPowerState()
+	var on bool
+	var level int
+	var err error
+	if e.analog {
+		level, err = e.members[0].(autoOffLevelMember).rawLevel()
+		on = level > e.min
+	} else {
+		on, err = e.members[0].rawPowerState()
+	}
 	if hook := c.testHookAfterRead; hook != nil {
 		hook(e)
 	}
 
 	c.mu.Lock()
 	c.doneLocked()
-	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != seq ||
-		(e.trustSet && !start.After(e.trustUntil)) {
+	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != seq {
+		c.mu.Unlock()
+		return
+	}
+	if e.analog {
+		c.resolveLevelLocked(e, level, true)
+	}
+	if e.trustSet && !start.After(e.trustUntil) {
 		c.mu.Unlock()
 		return
 	}

@@ -51,7 +51,15 @@ type timedController struct {
 	// testHookBeforeDeviceLock, when set, runs in the unmanaged path just
 	// before the per-device lock is taken.
 	testHookBeforeDeviceLock func()
+	// testHookBeforeRevertDispatch, when set, runs in an unmanaged revert
+	// after it consumed its token and before it dispatches the write.
+	testHookBeforeRevertDispatch func()
 }
+
+// errTimedClosed is returned by a timed request on a device without an
+// auto-off entry once the instance's timed control is closed (instance being
+// torn down): nothing was read or written.
+var errTimedClosed = errors.New("timed control: instance closing, request refused")
 
 type pendingRevert struct {
 	cancel   func()
@@ -88,8 +96,7 @@ func (tc *timedController) SetValueFor(dev Controllable, state bool, d time.Dura
 	if e, m := tc.autoOff.managedDevice(dev); e != nil {
 		return tc.setValueForManaged(e, m, dev, state, d)
 	}
-	tc.setValueForDevice(dev, state, d)
-	return nil
+	return tc.setValueForDevice(dev, state, d)
 }
 
 func (tc *timedController) setValueForManaged(e *autoOffEntry, m autoOffMember, dev Controllable, state bool, d time.Duration) error {
@@ -154,7 +161,20 @@ func (tc *timedController) deviceLock(dev Controllable) *sync.Mutex {
 	return m
 }
 
-func (tc *timedController) setValueForDevice(dev Controllable, state bool, d time.Duration) {
+// isClosed reports the closed flag.
+func (tc *timedController) isClosed() bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.closed
+}
+
+// setValueForDevice is SetValueFor on a device without an auto-off entry. A
+// request is admitted only while the timed controller is open: it checks
+// closed right after taking the per-device lock (a request queued behind
+// another one finds the instance closed and does nothing) and again after
+// capturing the prior state, immediately before the write. A write already
+// in the device when Close runs completes, but registers no revert.
+func (tc *timedController) setValueForDevice(dev Controllable, state bool, d time.Duration) error {
 	name := dev.Name()
 	dm := tc.deviceLock(dev)
 	if hook := tc.testHookBeforeDeviceLock; hook != nil {
@@ -165,6 +185,10 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 
 	revertTo := !state
 	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		return errTimedClosed
+	}
 	existing, replacing := tc.pending[dev]
 	if replacing {
 		revertTo = existing.revertTo // preserve the original prior state
@@ -179,6 +203,9 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 			}
 		}
 	}
+	if tc.isClosed() {
+		return errTimedClosed
+	}
 
 	dev.SetValue(state)
 
@@ -190,7 +217,7 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	if tc.closed {
 		tc.mu.Unlock()
 		tc.logger.Debug("timed control: closed, no revert registered", "device", name)
-		return
+		return nil
 	}
 	if p, ok := tc.pending[dev]; ok {
 		p.cancel()
@@ -202,6 +229,7 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	tc.mu.Unlock()
 
 	tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
+	return nil
 }
 
 func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
@@ -218,6 +246,15 @@ func (tc *timedController) fireDeviceRevert(dev Controllable, token uint64) {
 	delete(tc.pending, dev)
 	tc.mu.Unlock()
 
+	if hook := tc.testHookBeforeRevertDispatch; hook != nil {
+		hook()
+	}
+	// A revert that consumed its token and has not dispatched yet respects
+	// closure as well.
+	if tc.isClosed() {
+		tc.logger.Debug("timed control: closed, revert not dispatched", "device", dev.Name())
+		return
+	}
 	tc.logger.Debug("timed control reverting", "device", dev.Name(), "revertTo", p.revertTo)
 	dev.SetValue(p.revertTo)
 }

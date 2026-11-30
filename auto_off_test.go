@@ -142,7 +142,7 @@ func TestAutoOffAC4_AnalogOnAfterOtherMemberLevel(t *testing.T) {
 			b.SetValue(true)
 			want := "40@0s"
 			if readFails {
-				want = "40@0s 100@1s"
+				want = "40@0s 40@1s" // written, at the entry's remembered 40
 			}
 			if got := h.ahist(a); got != want {
 				t.Fatalf("writes = %q, want %q", got, want)
@@ -320,8 +320,8 @@ func TestAutoOffAC4_TwoAnalogMembersOffThenOn(t *testing.T) {
 
 	a.SetValue(false)
 	h.clk.Advance(1 * sec)
-	b.SetValue(true)
-	if got, want := h.ahist(a), "0@0s 100@1s"; got != want {
+	b.SetValue(true) // restores the level remembered by A's off (the entry's)
+	if got, want := h.ahist(a), "0@0s 60@1s"; got != want {
 		t.Fatalf("writes = %q, want %q", got, want)
 	}
 }
@@ -1176,10 +1176,13 @@ func TestAutoOffCloseIdempotentAndNil(t *testing.T) {
 
 // ---- code review fixes ----
 
-// An analog-only "on" that writes nothing still invalidates an overlapping
-// reading: a read that sampled "off" before the outside switch-on and is
-// applied after the no-op must not clear the fresh deadline.
-func TestAutoOffAC4_AnalogNoopOnInvalidatesOverlappingRead(t *testing.T) {
+// An analog-only "on" that writes nothing still invalidates every
+// overlapping reading (the rule at noopOnLocked: it bumps writeSeq as a
+// write does): here a read that sampled "off" before the outside switch-on
+// and is applied after the no-op must not clear the fresh deadline. The rule
+// also discards an off sampled after the no-op's own read; see
+// TestAutoOffAC4_AnalogNoopOnDiscardsEveryOverlappingReadUntilNextPass.
+func TestAutoOffAC4_AnalogNoopOnInvalidatesEveryOverlappingRead(t *testing.T) {
 	h := newAOHarness(t, true)
 	m := h.analog("Lamp", "fake|a_out|1", 0)
 	h.setEntries(aspec(m, 10*sec))
@@ -1240,18 +1243,26 @@ func TestAutoOffCloseSecondCallWaitsForDrain(t *testing.T) {
 	}
 }
 
-// An analog-only expiry remembers the current level before writing the
-// minimum, as a manual off does: a level set from outside (wall dimmer) or
-// through another member is restored by the next on.
+// An analog-only expiry reads nothing: it writes the minimum as soon as it
+// has the slot. The level the next on restores is kept current without that
+// read: a level set from outside (wall dimmer) is remembered by the
+// observation pass that reads it, one set through another member by its
+// write.
 func TestAutoOffAnalogExpiryRemembersLevel(t *testing.T) {
-	t.Run("outside level", func(t *testing.T) {
+	t.Run("outside level, via an observation pass", func(t *testing.T) {
 		h := newAOHarness(t, true)
 		m := h.analog("Lamp", "fake|a_out|1", 0)
 		h.setEntries(aspec(m, 10*sec))
 		m.SetValue(true) // 100
 		h.clk.Advance(5 * sec)
 		m.out.SetHardware(40) // wall dimmer
-		h.clk.Advance(6 * sec)
+		h.observe(m)          // reads 40 (pending 100 timed out): remembered
+		reads := m.out.Reads()
+		h.clk.Advance(5 * sec) // expiry: no read
+		if m.out.Reads() != reads {
+			t.Fatal("the expiry read the level")
+		}
+		h.clk.Advance(1 * sec)
 		m.SetValue(true)
 		if got, want := h.ahist(m), "100@0s 0@10s 40@11s"; got != want {
 			t.Fatalf("writes = %q, want %q (restores the outside level)", got, want)
@@ -1278,26 +1289,6 @@ func TestAutoOffAnalogExpiryRemembersLevel(t *testing.T) {
 		h.clk.Advance(10 * sec)
 		if got, want := h.ahist(m), "100@0s 0@10s"; got != want {
 			t.Fatalf("writes = %q, want %q", got, want)
-		}
-	})
-	t.Run("close during the read: no setter call", func(t *testing.T) {
-		h := newAOHarness(t, true)
-		m := h.analog("Lamp", "fake|a_out|1", 0)
-		h.setEntries(aspec(m, 10*sec))
-		m.SetValue(true)
-		gate := m.out.BlockNextRead()
-		fs := h.clk.TakeDue(10 * sec)
-		done := make(chan struct{})
-		go func() { fs[0](); close(done) }()
-		recv(t, "expiry read", gate.Entered()) // the expiry's level read, inside the slot
-		closed := make(chan struct{})
-		go func() { h.c.Close(); close(closed) }()
-		waitFor(t, "closed", h.isClosed)
-		gate.Release()
-		recv(t, "expiry", done)
-		recv(t, "Close", closed)
-		if got, want := h.ahist(m), "100@0s"; got != want || m.out.Calls() != 1 {
-			t.Fatalf("writes = %q (%d calls), want %q: no setter call after Close", got, m.out.Calls(), want)
 		}
 	})
 	t.Run("superseded expiry reads nothing", func(t *testing.T) {
