@@ -208,9 +208,18 @@ type autoOffEntry struct {
 	// read from the output; hasLast is false until there is one.
 	lastLevel int
 	hasLast   bool
-	revert    *pendingRevert // timed control revert of a member (keyed by entry)
-	warnedAt  time.Time
-	warned    bool
+	// readSeq numbers the reads of an analog entry in the order they start
+	// (every reader: the observer, the members' Sync, GetState and
+	// GetBrightness, the state provider's raw read); readApplied is the
+	// highest one whose reading has updated pending and lastLevel. Reads
+	// overlap (they are made outside c.mu), so a read that started before
+	// one already applied is older than what was applied and updates
+	// neither (applySampleLocked).
+	readSeq     uint64
+	readApplied uint64
+	revert      *pendingRevert // timed control revert of a member (keyed by entry)
+	warnedAt    time.Time
+	warned      bool
 }
 
 // autoOffController owns the entries of one SwKit instance.
@@ -678,7 +687,7 @@ func (c *autoOffController) restoreLevelFor(e *autoOffEntry, lm autoOffLevelMemb
 // It does not take the slot.
 func (c *autoOffController) readEntryLevel(e *autoOffEntry, lm autoOffLevelMember) (int, error) {
 	c.mu.Lock()
-	seq, writing := e.writeSeq, e.writing
+	s := c.beginSampleLocked(e)
 	c.mu.Unlock()
 	raw, err := lm.rawLevel()
 	if err != nil {
@@ -686,7 +695,37 @@ func (c *autoOffController) readEntryLevel(e *autoOffEntry, lm autoOffLevelMembe
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.resolveLevelLocked(e, raw, !writing && !e.writing && e.writeSeq == seq), nil
+	return c.resolveLevelLocked(e, raw, c.applySampleLocked(e, s)), nil
+}
+
+// levelSample is what a read of an analog entry records under c.mu before
+// its driver call: the write generation it started in and its place in the
+// order of reads.
+type levelSample struct {
+	writeSeq uint64
+	writing  bool
+	readSeq  uint64
+}
+
+// beginSampleLocked starts a read of e. Callers hold c.mu.
+func (c *autoOffController) beginSampleLocked(e *autoOffEntry) levelSample {
+	e.readSeq++
+	return levelSample{writeSeq: e.writeSeq, writing: e.writing, readSeq: e.readSeq}
+}
+
+// applySampleLocked reports whether the reading of sample s is fresh, so it
+// may confirm the pending level and be remembered: no write to the entry
+// started or finished during the read (the write-generation guard), and no
+// read that started after it has been applied already (two overlapping
+// reads, the earlier one returning last, must not put its older level over
+// the newer one). A fresh sample becomes the highest applied. Callers hold
+// c.mu.
+func (c *autoOffController) applySampleLocked(e *autoOffEntry, s levelSample) bool {
+	if s.writing || e.writing || e.writeSeq != s.writeSeq || s.readSeq < e.readApplied {
+		return false
+	}
+	e.readApplied = s.readSeq
+	return true
 }
 
 // readEntryRawLevel is readEntryLevel for a caller that reports the driver's
@@ -698,7 +737,7 @@ func (c *autoOffController) readEntryLevel(e *autoOffEntry, lm autoOffLevelMembe
 // is returned unchanged.
 func (c *autoOffController) readEntryRawLevel(e *autoOffEntry, lm autoOffLevelMember) (int, error) {
 	c.mu.Lock()
-	seq, writing := e.writeSeq, e.writing
+	s := c.beginSampleLocked(e)
 	c.mu.Unlock()
 	raw, err := lm.rawLevel()
 	if err != nil {
@@ -706,12 +745,13 @@ func (c *autoOffController) readEntryRawLevel(e *autoOffEntry, lm autoOffLevelMe
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resolveLevelLocked(e, raw, !writing && !e.writing && e.writeSeq == seq)
+	c.resolveLevelLocked(e, raw, c.applySampleLocked(e, s))
 	return raw, nil
 }
 
 // resolveLevelLocked applies e's pending level to a raw reading. fresh means
-// no write to the entry started or finished during the read. The pending
+// no write to the entry started or finished during the read and no later
+// started read was applied before it (applySampleLocked). The pending
 // level is reported while its write is still inside the driver, and
 // otherwise until a fresh reading matches it (confirmation: an older read
 // cannot clear a newer write's level) or analogPendingTimeout has passed
@@ -1088,7 +1128,7 @@ func (c *autoOffController) observe(ctx context.Context, e *autoOffEntry) {
 		c.mu.Unlock()
 		return
 	}
-	seq := e.writeSeq
+	sample := c.beginSampleLocked(e)
 	start := c.now()
 	c.inflight++
 	c.mu.Unlock()
@@ -1108,12 +1148,15 @@ func (c *autoOffController) observe(ctx context.Context, e *autoOffEntry) {
 
 	c.mu.Lock()
 	c.doneLocked()
-	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != seq {
+	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != sample.writeSeq {
 		c.mu.Unlock()
 		return
 	}
 	if e.analog {
-		c.resolveLevelLocked(e, level, true)
+		// A level read that started before another read already applied
+		// (a state provider poll) leaves the pending and remembered levels
+		// to that newer reading.
+		c.resolveLevelLocked(e, level, c.applySampleLocked(e, sample))
 	}
 	if e.trustSet && !start.After(e.trustUntil) {
 		c.mu.Unlock()
