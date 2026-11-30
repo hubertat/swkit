@@ -60,11 +60,14 @@ type SwKit struct {
 	Shelly     *drivers.ShellyIO
 	Wago       *drivers.WagoIO
 
-	ioDrivers  map[string]drivers.IoDriver
-	mqttClient *mqtt.MqttClient
-	ticker     *time.Ticker
-	timed      *timedController
-	logger     *log.Logger
+	ioDrivers map[string]drivers.IoDriver
+	// extraDrivers are set up alongside the configured ones (tests inject
+	// fake drivers through it; it is never set from config).
+	extraDrivers []drivers.IoDriver
+	mqttClient   *mqtt.MqttClient
+	ticker       *time.Ticker
+	timed        *timedController
+	logger       *log.Logger
 }
 
 // SshServerConfig configures the SSH TUI server
@@ -313,6 +316,10 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 		sw.ioDrivers[sw.Wago.String()] = sw.Wago
 	}
 
+	for _, d := range sw.extraDrivers {
+		sw.ioDrivers[d.String()] = d
+	}
+
 	for _, driver := range sw.ioDrivers {
 		ioSlice[driver.String()] = []string{}
 	}
@@ -471,6 +478,15 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 		}
 
 		sw.buttons = append(sw.buttons, NewButton(button, eventEmitter, ctrlDevs, logger))
+	}
+
+	// Buttons subscribe to their inputs only now, after the last step that
+	// can fail: a Setup that returns an error has issued no button command.
+	// Nothing fallible may be added below this point.
+	for _, b := range sw.buttons {
+		if err := b.start(); err != nil {
+			logger.Warn("button could not subscribe to its input", "button", b.Name(), "err", err)
+		}
 	}
 
 	return nil

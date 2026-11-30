@@ -82,8 +82,11 @@ func (ou *Outlet) InitHk() *accessory.A {
 	return ou.hk.A
 }
 
+// Sync reconciles HomeKit with the output. Without an initialised accessory
+// (HomeKit disabled, no PIN configured, or before StartHomeKit ran) there is
+// nothing to sync.
 func (ou *Outlet) Sync(force bool) error {
-	if ou.disableHomekit {
+	if ou.disableHomekit || ou.hk == nil {
 		return nil
 	}
 

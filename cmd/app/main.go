@@ -83,15 +83,14 @@ func parseSwKit(configPath string) (*swkit.SwKit, error) {
 	return sk, nil
 }
 
-// startServices starts the sync ticker and HomeKit (if configured) for sk.
+// startServices starts HomeKit (if configured) and then the sync ticker for sk.
+//
+// The ticker starts only after StartHomeKit has returned: StartHomeKit runs
+// every device's InitHk synchronously (also when it then fails to start the
+// server), and a Sync running in the middle of an InitHk would see a
+// half-initialised accessory.
 func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time.Duration, forceEvery int, version string, logger *log.Logger) *appServices {
 	ctx, cancel := context.WithCancel(parentCtx)
-
-	done := make(chan struct{})
-	go func() {
-		sk.StartTicker(ctx, syncDuration, forceEvery)
-		close(done)
-	}()
 
 	var hkCancel func()
 	var hkErrCh <-chan error
@@ -104,6 +103,12 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 			logger.Info("HomeKit started", "pin", sk.HkPin)
 		}
 	}
+
+	done := make(chan struct{})
+	go func() {
+		sk.StartTicker(ctx, syncDuration, forceEvery)
+		close(done)
+	}()
 
 	return &appServices{
 		serviceCancel: cancel,

@@ -76,3 +76,66 @@ func TestLoadSwKitRejectsInvalidAutoOff(t *testing.T) {
 		t.Fatalf("loadSwKit error = %v, want the preflight error", err)
 	}
 }
+
+const servicesTestConfig = `{
+	"Name": "t",
+	"FakeDriver": {},
+	"Lights": [{"Name": "Hall", "DigitalOutName": "mock_driver|d_out|1"}],
+	"Outlets": [{"Name": "Fan", "DigitalOutName": "mock_driver|d_out|2"}],
+	"DimmableLights": [{"Name": "Desk", "DigitalOutName": "mock_driver|d_out|3", "AnalogOutName": "mock_driver|a_out|4"}]
+}`
+
+// runServicesBriefly starts services with a forced sync on every tick, lets
+// a few ticks run and stops them again.
+func runServicesBriefly(t *testing.T, sk *swkit.SwKit) {
+	t.Helper()
+	svcs := startServices(context.Background(), sk, time.Millisecond, 1, "test", log.New(nil))
+	time.Sleep(30 * time.Millisecond)
+	svcs.serviceCancel()
+	if svcs.hkCancel != nil {
+		svcs.hkCancel()
+	}
+	<-svcs.tickerDone
+	if svcs.hkErrCh != nil {
+		select {
+		case <-svcs.hkErrCh:
+		case <-time.After(5 * time.Second):
+			t.Error("HomeKit server did not stop")
+		}
+	}
+	if err := sk.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+// R2-F7, AC14 (partly): no HomeKit PIN, devices with HomeKit enabled, forced
+// sync on every tick: nothing panics.
+func TestStartServicesWithoutHomeKitPin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(servicesTestConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := loadSwKit(path, context.Background(), log.New(nil))
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	runServicesBriefly(t, sk)
+}
+
+// R10-F1, AC14 (partly): with a PIN, the sync ticker starts only after
+// StartHomeKit initialised every accessory, so a forced sync on the first
+// tick never sees a half-built accessory. Run with -race.
+func TestStartServicesWithHomeKitPin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(servicesTestConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := loadSwKit(path, context.Background(), log.New(nil))
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	sk.HkPin = "12344321"
+	sk.HkDirectory = t.TempDir()
+	sk.HkAddress = "127.0.0.1:0"
+	runServicesBriefly(t, sk)
+}

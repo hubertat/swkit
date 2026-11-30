@@ -32,11 +32,15 @@ type Button struct {
 	controlThis []ControlDevice
 
 	emitter drivers.PushEventEmitter
+	events  drivers.PushEvent // what start subscribes to
 	logger  *log.Logger
 
 	hk    *accessory.A
 	fault *characteristic.StatusFault
-	ss    *service.StatelessProgrammableSwitch
+	// ss is the HomeKit service, stored by InitHk. Push events can arrive
+	// before HomeKit starts, or with no HomeKit at all (no PIN), so the
+	// handler loads it atomically and skips publishing while it is nil.
+	ss atomic.Pointer[service.StatelessProgrammableSwitch]
 
 	// lastEventType and lastEventTime track the most recent push event.
 	// Written from driver goroutines, read from state polling — use atomics.
@@ -95,6 +99,10 @@ func ParseControlDeviceString(s string) (e drivers.PushEvent, act app.Action, er
 	return
 }
 
+// NewButton builds a button without subscribing to its input: nothing it
+// controls can be triggered until start is called. SwKit.Setup calls start
+// for every button only after its last fallible step, so a Setup that fails
+// has issued no button command.
 func NewButton(config ButtonConfig, emitter drivers.PushEventEmitter, control []ControlDevice, logger *log.Logger) *Button {
 	b := &Button{
 		name:           config.Name,
@@ -116,10 +124,16 @@ func NewButton(config ButtonConfig, emitter drivers.PushEventEmitter, control []
 		evs |= c.e
 	}
 
-	logger.Debug("button created", "name", config.Name, "emitter", emitter.String(), "controlDevices", len(control))
-	emitter.Subscribe(evs, b.HandlePushEvent)
+	b.events = evs
 
+	logger.Debug("button created", "name", config.Name, "emitter", emitter.String(), "controlDevices", len(control))
 	return b
+}
+
+// start subscribes the button to its input, after which push events run its
+// control actions (and reach HomeKit once InitHk ran).
+func (bu *Button) start() error {
+	return bu.emitter.Subscribe(bu.events, bu.HandlePushEvent)
 }
 
 func (bu *Button) Name() string {
@@ -141,14 +155,16 @@ func (bu *Button) HandlePushEvent(e drivers.PushEvent) {
 	bu.lastEventTime.Store(time.Now().UnixNano())
 	bu.logger.Debug("received push event", "button", bu.name, "event", e.String())
 
-	if !bu.disableHomekit {
+	// Publish to HomeKit only once its service exists; the control actions
+	// below run either way.
+	if ss := bu.ss.Load(); ss != nil && !bu.disableHomekit {
 		switch e {
 		case drivers.PushEventSinglePress:
-			bu.ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventSinglePress)
+			ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventSinglePress)
 		case drivers.PushEventDoublePress:
-			bu.ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventDoublePress)
+			ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventDoublePress)
 		case drivers.PushEventLongPress:
-			bu.ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventLongPress)
+			ss.ProgrammableSwitchEvent.SetValue(characteristic.ProgrammableSwitchEventLongPress)
 		}
 	}
 
@@ -179,12 +195,14 @@ func (bu *Button) InitHk() *accessory.A {
 		SerialNumber: fmt.Sprintf("button:%s", bu.emitter.String()),
 	}, accessory.TypeProgrammableSwitch)
 
-	bu.ss = service.NewStatelessProgrammableSwitch()
+	ss := service.NewStatelessProgrammableSwitch()
 	bu.fault = characteristic.NewStatusFault()
 	bu.fault.SetValue(characteristic.StatusFaultNoFault)
 
-	bu.ss.AddC(bu.fault.C)
-	bu.hk.AddS(bu.ss.S)
+	ss.AddC(bu.fault.C)
+	bu.hk.AddS(ss.S)
+	// Published last, fully built, for HandlePushEvent.
+	bu.ss.Store(ss)
 
 	bu.logger.Debug("homekit accessory initialized", "button", bu.name)
 	return bu.hk

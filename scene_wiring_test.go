@@ -181,7 +181,9 @@ func TestButtonDrivesScene(t *testing.T) {
 
 	emitter := &fakeEmitter{}
 	ctrl := []ControlDevice{{dev: scene, e: drivers.PushEventSinglePress, verb: "toggle"}}
-	NewButton(ButtonConfig{Name: "B", DisableHomekit: true}, emitter, ctrl, logger)
+	if err := NewButton(ButtonConfig{Name: "B", DisableHomekit: true}, emitter, ctrl, logger).start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
 
 	emitter.emit(drivers.PushEventSinglePress) // 0 -> 1
 	if on, _ := a.GetState(); !on {

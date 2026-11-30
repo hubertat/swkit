@@ -89,9 +89,11 @@ func (li *Light) Name() string {
 
 // Sync() is called periodically by swkit managing server to sync from drivers io
 // If subscribe model is available and used this should be skipped
-// If there is no homekit, there is no internal state - skip
+// If there is no homekit, there is no internal state - skip. That includes a
+// light whose accessory was never initialised (no HomeKit PIN configured, or
+// a sync before StartHomeKit ran).
 func (li *Light) Sync(force bool) (err error) {
-	if li.disableHomekit {
+	if li.disableHomekit || li.hk == nil {
 		return nil
 	}
 
