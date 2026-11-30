@@ -106,7 +106,8 @@ func buildHkServer(t *testing.T, sw *SwKit) *hap.Server {
 // remoteReq is a HomeKit controller's request, for SetValueRequest.
 func remoteReq() *http.Request { return httptest.NewRequest("PUT", "/characteristics", nil) }
 
-// hapRaceEnv enables TestHapRace_RemoteWriteVsExpiryCallback.
+// hapRaceEnv enables TestHapRace_RemoteWriteVsExpiryCallback when it is
+// exactly "1" (any other value, "0" included, skips it).
 const hapRaceEnv = "SWKIT_HAP_RACE"
 
 // Reproduction of a race inside github.com/brutella/hap v0.0.35 (see
@@ -120,7 +121,7 @@ const hapRaceEnv = "SWKIT_HAP_RACE"
 // SWKIT_HAP_RACE=1 go test -race -run TestHapRace . to check a dependency
 // fix (it passes under -race once hap reads the value under its lock).
 func TestHapRace_RemoteWriteVsExpiryCallback(t *testing.T) {
-	if os.Getenv(hapRaceEnv) == "" {
+	if os.Getenv(hapRaceEnv) != "1" {
 		t.Skip("known data race in github.com/brutella/hap v0.0.35 (notification.go reads c.Val without its lock); set " + hapRaceEnv + "=1 to run")
 	}
 	r := newAORig(t)
