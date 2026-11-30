@@ -679,6 +679,44 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r14; none rejected or deferred. Round 12 reviewed r13 and found no blocking finding. r14 differs from r13 only by the fixes for that round's findings and has not had a review round of its own.
 
+## Round 13
+
+Date: 2026-11-30\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r14 @ f2cfd2f
+
+### Round 12 follow-up
+
+- **R12-F1 — Resolved for blocked activations and items still in the queue.** The selection log precedes the FIFO wait, stop logs the queued drops, and r14 accurately describes the Wago write error that the light path discards. The dequeued shutdown case remains in R13-F1. `plan.md:364–385,772–778`, `scene.go:300–348`, `actions.go:12–19`, `light.go:140–143`, `drivers/wago_driver.go:831–843`.
+- **R12-F2 — Resolved.** The closed-scene error comes from the pre-selection path, and both provider actions return it through the existing HTTP error branch while preserving acknowledgement after a selection. `plan.md:333–345,705–709`, `scene.go:295–309,339–348,435–447`, `state_provider.go:625–658,673–696`, `server/control_server.go:310–321,355–367`.
+- **R12-F3 — Resolved.** `Next` samples under the scheduler mutex and AC12 covers the overlapping scan. The provider's earlier snapshot timestamp is independent of that sample. `plan.md:392–415,738–741`, `state_provider.go:186–212,226–255`, `server/control_server.go:223–231`, `server/web_server.go:175–182`.
+- **R12-F4 — Resolved for the initial wake repaint.** The live-only rule hides the cached line when `resume()` sets `connecting` before repaint. A poll already in flight can clear that gate before a post-wake poll returns (R13-F2). `plan.md:508,779–785`, `presto/src/app.py:185–196,497–512`, `presto/src/model.py:574–616`, `presto/src/ui.py:345–353`.
+
+### Findings and dispositions
+
+#### R13-F1 — Major — Shutdown can exit before a dequeued drop is logged
+
+The reporting table promises a log for every handed-over occurrence, but stop drains only the queues and leaves an item already taken by a worker to that worker. Pause a worker just after dequeue, then shut down with an idle ticker and drivers. The shutdown paths can finish and return while the worker is still paused before its scene call reaches admission. The occurrence was removed from the queue, selected no state and can disappear from the audit log. AC17 covers a second item still in the queue, which the stop path can account for. `plan.md:207–222,292–306,364–379,772–778`, `scene.go:295–309`, `cmd/app/main.go:370–412`, `swkit.go:523–540`.
+
+Have stop account for all unselected occurrences, including any taken by a worker, with ownership ordered against selection and drop reporting so each item is logged once. Pause a worker after dequeue in AC17 and assert that its drop is logged before shutdown can return, with no duplicate after release.
+
+**Disposition:** Fixed in r15. `StopScheduler` logs every unselected occurrence, queued or in a worker's hand, before it returns; the worker then logs nothing (AC17).
+
+#### R13-F2 — Minor — A poll started before wake can restore an old schedule line
+
+The live-only display rule assumes that a live snapshot after wake came from a fresh poll. The polling loop checks `asleep` before starting a request, and sleep leaves an in-flight request running. On wake, `resume()` sets the gate, but `Model.poll()` clears it on receiving any successful response. A held response carrying the pre-sleep schedule reproduced the transition from `connecting` to `live` in the current model. If its schedule fields changed since the cached snapshot, the scene detail is repainted and can show an occurrence that already fired. An identical response also leaves the model version unchanged, and the UI's `connecting` to `live` transition invalidates only the header when the status text is unchanged. `plan.md:508,779–785`, `presto/src/app.py:172–196,497–512`, `presto/src/model.py:518–540,566–616`, `presto/src/ui.py:355–366,414–425`.
+
+Keep the schedule line gated until a successful poll started after wake and invalidate the scene detail when that gate changes. Extend AC18 with an in-flight pre-wake response and a fresh response whose device fields are unchanged.
+
+**Disposition:** Fixed in r15. The Presto line stays hidden until a successful poll started after the wake, and the detail screen is repainted when that gate opens (AC18).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): both findings dispositioned as fixed in r15; none rejected or deferred. Round 13 reviewed r14 and found no blocking finding. r15 differs from r14 only by the fixes for that round's findings and has not had a review round of its own.
+
 ## Decisions
 
 - **D1 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q13.** "add info regarding scheduled runs on Presto as well". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c. Applied in r13: the Presto scene detail screen shows the next scheduled change (UI table, step 12, AC18).

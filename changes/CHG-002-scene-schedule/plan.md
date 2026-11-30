@@ -1,6 +1,6 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Ready for approval
-Revision: r14
+Revision: r15
 Approved: None
 Related: None
 Blocked on: None
@@ -371,12 +371,17 @@ the due time:
 | the scene path then returned an error | Warn, a second line | the worker, if the call returns |
 | skipped: scene not at state 0 (`OnlyFromOff`) | Info | the worker |
 | dropped at admission (too late, clock, clock went back, stopped) | Warn | the worker |
-| dropped from a queue (overflow; still queued at stop) | Warn | the scheduler: `StopScheduler` empties every queue and logs each item, without waiting for a worker |
+| dropped from a queue (overflow) | Warn | the scheduler |
+| not yet selected at stop: still queued, or taken by a worker that has not reached admission | Warn | the scheduler: `StopScheduler` logs each such item before it returns, without waiting for a worker |
 
 So an attempt is on record even when the activation then blocks in a device
 call and never returns, and work queued behind it is logged at stop. Each
-drop has one owner: an item still in a queue belongs to the scheduler, one
-already taken by a worker to that worker.
+drop is logged once (R13-F1): a worker takes an item from its queue under
+the scheduler mutex and the scheduler records it as "in hand" until
+admission. `StopScheduler`, under the same mutex, logs every queued and
+every in-hand item as dropped and marks it reported; a worker that reaches
+admission afterwards finds the scheduler stopped and its item already
+reported, and logs nothing.
 
 What the log cannot show: several device paths discard a failed driver write
 without returning or logging it (for example `Light.SetValue` on a Wago
@@ -505,7 +510,7 @@ Fields:
 | TUI (`config_editor_scene.go`, `tui.go`) | Read-only schedule lines per state, next attempt, and the schedule status line (Q12, Q16); saves keep the fields. |
 | Diagnostics UI (`app.js`) | Next scheduled change on scene rows; status banner when waiting for the clock. |
 | Control UI (`control.js`) | Next scheduled change on the scene tile/row (Q13). |
-| Presto (`presto/src`) | Scene detail screen: one line with the next scheduled change, "Evening 16:12" (state name and the `HH:MM` printed from `schedule_next_local`, with the weekday when `schedule_next_in_ms` is more than 18 h), read-only. Nothing is shown when the fields are absent (no schedule, or an older controller), or whenever the snapshot is not live: stale polls, and the time between waking the panel and its first fresh poll, when the model reports `connecting` over a cached snapshot (R12-F4). `model.py` passes the three fields through; the mock server and model test are updated (Q13, D1). It is a separate deployment (`presto/deploy.sh`). |
+| Presto (`presto/src`) | Scene detail screen: one line with the next scheduled change, "Evening 16:12" (state name and the `HH:MM` printed from `schedule_next_local`, with the weekday when `schedule_next_in_ms` is more than 18 h), read-only. Nothing is shown when the fields are absent (no schedule, or an older controller), or whenever the snapshot is not live: stale polls, and from waking the panel until a successful poll that was *started after* the wake has arrived (R12-F4, R13-F2). A poll already in flight when the panel went to sleep does not count, although the model turns `live` on it; the panel keeps its own gate for this line and repaints the scene detail when the gate opens, even if the device fields did not change. `model.py` passes the three fields through; the mock server and model test are updated (Q13, D1). It is a separate deployment (`presto/deploy.sh`). |
 | Agent tools | Both serializers (`agent/tools_info.go`, `agent/tools_device.go`) include the next attempt for scenes. |
 
 ### Rollout and rollback (R1-F12)
@@ -774,12 +779,16 @@ tests run with `-race`.
   reason produce the lines and levels of the reporting table, naming scene,
   state, entry and due time. With a scene blocked in a device call, its
   selected line is already logged; `StopScheduler` then logs the occurrence
-  queued behind it as dropped, once, without waiting. — scheduler tests with
+  queued behind it as dropped, once, without waiting. With a worker paused
+  just after taking an item, `StopScheduler` logs that item as dropped
+  before it returns, and the worker logs nothing more when released. — scheduler tests with
   a captured logger and a blocking fake.
 - AC18: Presto. The model test passes with and without the three
   `schedule_next_*` fields; in the simulator the scene detail screen shows
   the next scheduled change, with the weekday when it is more than 18 h
   away, and nothing for a scene without one. After the panel resumes with a
   cached snapshot whose occurrence passed while polling was paused, the line
-  is hidden until the first fresh poll. — `presto/sim` tests and
+  is hidden until the first fresh poll: a response to a poll started before
+  the wake does not show it, and a response to one started after shows it
+  again even when the device fields are unchanged. — `presto/sim` tests and
   screenshots by the agent, user confirms on the panel.

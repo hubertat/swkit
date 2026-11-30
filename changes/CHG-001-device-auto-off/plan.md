@@ -1,6 +1,6 @@
 # CHG-001 — Auto off for switchable devices
 Status: Ready for approval
-Revision: r12
+Revision: r13
 Approved: None
 Related: None
 Blocked on: None
@@ -217,12 +217,20 @@ different `timerGen` and writes nothing (R1-F1, R4-F2).
 under the controller mutex once it has the slot. On a closed controller it
 returns without any driver call, read or write; otherwise it is counted in
 flight for `Close` until it releases the slot, so its reads are inside the
-bounded drain as well (R10-F3). The provider reads a device again after a
-command to report its new state (`ToggleDevice` and the set, brightness and
-timed paths). For a member device that read goes through the controller
-too: refused without a driver call when the controller is closed (the
-provider then returns a failed result), counted in flight otherwise
-(R11-F1).
+bounded drain as well (R10-F3). For member devices the controller's command entry points tell the
+provider whether the command was refused because the controller is closed;
+the provider then returns a failed result. The provider reads a device
+again after a toggle or a brightness command to report its new state; for a
+member device that read goes through the controller too: refused without a
+driver call when it is closed, counted in flight otherwise (R11-F1). `set`
+and `set_for` keep acknowledging the requested state without a read, as
+today (R12-F3).
+
+An analog-only command may read the level inside the slot before it writes
+(to decide whether to write, or to remember the current level). `Close` can
+run during that read, so admission is checked again after it, immediately
+before the driver setter; a command refused there makes no setter call
+(R12-F1).
 
 **Relative brightness on an analog-only light (R11-F2).**
 `adjust_brightness` in the provider and the `brightness_up`/`brightness_down`
@@ -374,7 +382,13 @@ orders two timed requests for one device, from prior-state capture through
 the write to revert registration. That ordering is kept for devices without
 an entry, and for every device when the controller is not enabled, by a
 per-device mutex held over the same span (R11-F3); it is not held across
-other devices' driver calls.
+other devices' driver calls. Because `tc.mu` is no longer held across the
+write, `Close` could clear the map while such a request is still writing
+and the request would then register a revert on the closed instance. The
+timed controller therefore gets its own `closed` flag under `tc.mu`:
+`Close` sets it and cancels the entries in one step, and registration
+checks it and creates no timer when it is set. This holds for every device,
+with auto-off enabled or not (R12-F2).
 
 - `SetValueFor(dev, state, d)`: take the slot; determine the revert target
   (the pending revert's target if it replaces one, else the effective power
@@ -669,7 +683,13 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   emitter was never subscribed and no on or off was written. A `Toggle` and
   a `set_for` waiting for the slot while `Close` runs make no driver call,
   read or write, when they get it; the same toggle issued through the
-  provider returns a failed result and makes no driver call either. GPIO fence,
+  provider returns a failed result and makes no driver call either. An
+  analog-only command held in its preliminary level read while `Close` runs
+  makes no setter call when the read is released. A timed request on a
+  device without an entry, held in its initial write while `Close` runs,
+  registers no revert when the write returns; the same with the controller
+  not enabled. A `set` and a `set_for` through the provider on a lagging
+  driver acknowledge the requested state. GPIO fence,
   tested on the GPIO driver with its memory access stubbed: with a pin read
   and a pin write each held just before the access while the bound expires
   and `Close` runs, neither touches the mapping after unmap; both return an

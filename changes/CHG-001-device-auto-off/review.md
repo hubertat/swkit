@@ -851,6 +851,51 @@ Outcome: Ready for approval
 
 Planner follow-up (2026-11-30): all three findings dispositioned as fixed in r12; none rejected or deferred. Round 11 reviewed r11 and found no blocking finding. r12 differs from r11 only by the fixes for that round's findings and has not had a review round of its own.
 
+## Round 12
+
+Date: 2026-11-30
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r12 @ f2cfd2f
+
+### Round 11 follow-up
+
+- **R11-F1 — Resolved.** The controller now gates the provider's separate toggle readback, and AC9 exercises refusal through the provider with zero driver calls. [plan.md:220](plan.md#L220), [plan.md:670](plan.md#L670), [state_provider.go:661](../../state_provider.go#L661), [state_provider.go:889](../../state_provider.go#L889).
+- **R11-F2 — Resolved.** Both relative-brightness paths now read, calculate and write under the analog-only output slot. AC4 covers a dim-down on either side of expiry, using the trusted off level when expiry wins. [plan.md:227](plan.md#L227), [plan.md:586](plan.md#L586), [state_provider.go:748](../../state_provider.go#L748), [actions.go:26](../../actions.go#L26), [dimmable_light.go:207](../../dimmable_light.go#L207).
+- **R11-F3 — Resolved for overlapping requests.** The per-device mutex preserves ordering from prior-state capture through revert registration, and AC8 checks this on both the unmanaged and disabled-controller paths. [plan.md:368](plan.md#L368), [plan.md:652](plan.md#L652), [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:73](../../timed_control.go#L73).
+
+### Findings and dispositions
+
+#### R12-F1 — Major — An analog-only command can start its write after shutdown closes admission
+
+The power-write core checks `closed` before calling the reused `SetValue` body. On an analog-only light that body can enter a driver read to decide whether to write or to remember the current level. Wago's analog read waits on the driver's mutex, and the subsequent setter acquires it separately. If `Close` runs during the read, the plan lets the old command proceed from that read to its first driver write. With the controller drain exhausted, the write can race driver teardown. Q13 accepts late completion of writes already inside a driver, and AC9 exercises those writes and commands waiting for the slot. A command already holding the slot but still reading is a separate case. [plan.md:87](plan.md#L87), [plan.md:164](plan.md#L164), [plan.md:183](plan.md#L183), [plan.md:418](plan.md#L418), [plan.md:655](plan.md#L655), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:397](../../dimmable_light.go#L397), [dimmable_light.go:408](../../dimmable_light.go#L408), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889).
+
+**Suggested fix.** Keep the preliminary read under the slot and require write admission after it, immediately before the driver setter. In AC9, close the controller with an analog-only command held in the preliminary read and verify that releasing the read makes no setter call.
+
+Disposition: Fixed in r13. Admission is checked again after an analog-only command's preliminary read, immediately before the setter (AC9).
+
+#### R12-F2 — Major — The timed rework can register an unmanaged revert after teardown
+
+Today an unmanaged request already in `SetValue` holds `tc.mu` through revert registration. `Close` acquires that same mutex before cancelling all entries, so it sees the revert from that request. The rework makes `tc.mu` map-only and orders unmanaged requests with per-device locks. The closed check at revert registration is specified in the managed power-write path. On the unmanaged path, `Close` can now clear the map while the initial write is still in progress, then the returning request can register a new revert on the old instance. A Grenton revert can still reach the hardware because its driver close leaves writes available. This affects an unmanaged output even when other outputs in the daemon use auto-off. [plan.md:145](plan.md#L145), [plan.md:201](plan.md#L201), [plan.md:368](plan.md#L368), [plan.md:411](plan.md#L411), [timed_control.go:46](../../timed_control.go#L46), [timed_control.go:64](../../timed_control.go#L64), [timed_control.go:78](../../timed_control.go#L78), [swkit.go:523](../../swkit.go#L523), [drivers/grentonio_driver.go:52](../../drivers/grentonio_driver.go#L52), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349).
+
+**Suggested fix.** Apply the registration-versus-close check to unmanaged reverts as well, including when auto-off is disabled. Exercise shutdown during an unmanaged timed write and verify that the returning request leaves no revert.
+
+Disposition: Fixed in r13. The timed controller has its own `closed` flag under `tc.mu`, checked at revert registration for every device (AC9).
+
+#### R12-F3 — Minor — The provider readback rule can change set and timed acknowledgements
+
+Commands groups `set` and `set_for` with toggle and brightness as paths that read the device again. `SetDevice` and `SetDeviceValueFor` currently return the requested state directly. The control server exposes that result as `is_on`, and the agent uses it to report what it set. Implementing the rule literally could make an accepted on report off on a lagging driver and add a blocking read to both paths. [plan.md:220](plan.md#L220), [state_provider.go:690](../../state_provider.go#L690), [state_provider.go:718](../../state_provider.go#L718), [state_provider.go:756](../../state_provider.go#L756), [state_provider.go:826](../../state_provider.go#L826), [server/control_server.go:355](../../server/control_server.go#L355), [agent/tools_device.go:159](../../agent/tools_device.go#L159).
+
+**Suggested fix.** Apply the readback guard to toggle and brightness. Preserve the requested-state acknowledgement for accepted `set` and `set_for` operations and use the managed command result to report refusals.
+
+Disposition: Fixed in r13. The readback guard applies to toggle and brightness; `set` and `set_for` keep the requested-state acknowledgement and report refusals from the command result (AC9).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): all three findings dispositioned as fixed in r13; none rejected or deferred. Round 12 reviewed r12 and found no blocking finding. r13 differs from r12 only by the fixes for that round's findings and has not had a review round of its own.
+
 ## Decisions
 
 - **D1 (user, 2026-11-30, plan r12 @ 56e9f3c) — Q3.** Expected behaviour, in the user's words: "timer running, device is set OFF (from whatever source): timer cancelled" and "timer running, device get ON signal - timer is reset, no parallel timer just reset and start again". Source: user message in the planning conversation, 2026-11-30, answering the approval request for r12 @ 56e9f3c.
