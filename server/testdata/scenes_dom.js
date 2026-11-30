@@ -1,11 +1,11 @@
 // Minimal DOM stub for running the real Scene Studio (web_static/scenes.js)
-// under node, for the Go tests in web_static_scenes_test.go. It implements
-// only what scenes.js uses: elements, text nodes, attributes, classes,
+// or control page script (control_static/control.js) under node, for the Go
+// tests in web_static_scenes_test.go. It implements only what those use: elements, text nodes, attributes, classes,
 // events, <dialog>, a small selector matcher (compound selectors and
 // comma lists, no combinators) and a scripted fetch. It is not a browser:
 // layout is fixed and nothing is painted.
 //
-// Usage: node scenes_dom.js <scenes.js> <scenario.js>
+// Usage: node scenes_dom.js <script.js> <scenario.js>
 // The scenario is the body of an async function with T (helpers below) in
 // scope; whatever it returns is printed as JSON.
 'use strict';
@@ -32,6 +32,7 @@ class Node {
         this.childNodes.push(c);
         return c;
     }
+    append(...cs) { cs.forEach(c => this.appendChild(typeof c === 'string' ? new Text(c) : c)); }
     replaceChildren(...cs) {
         this.childNodes.forEach(c => { c.parentNode = null; });
         this.childNodes = [];
@@ -199,8 +200,11 @@ class Document extends Element {
     constructor() {
         super('#document');
         this.activeElement = null;
+        this.hidden = false;
+        this.documentElement = new Element('html');
+        this.appendChild(this.documentElement);
         this.body = new Element('body');
-        this.appendChild(this.body);
+        this.documentElement.appendChild(this.body);
     }
     createElement(tag) { return new Element(tag); }
     createTextNode(s) { return new Text(String(s)); }
@@ -272,8 +276,8 @@ const T = {
 };
 globalThis.T = T;
 
-const [scenesPath, scenarioPath] = process.argv.slice(2);
-vm.runInThisContext(fs.readFileSync(scenesPath, 'utf8'), { filename: scenesPath });
+const [scriptPath, scenarioPath] = process.argv.slice(2);
+vm.runInThisContext(fs.readFileSync(scriptPath, 'utf8'), { filename: scriptPath });
 const scenario = new Function('T', 'return (async function () {\n' + fs.readFileSync(scenarioPath, 'utf8') + '\n})();');
 scenario(T).then(out => {
     process.stdout.write(JSON.stringify(out === undefined ? null : out));

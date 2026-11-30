@@ -922,8 +922,12 @@ function renderSheet(fresh) {
 
     // Rebuild the controls only when what they show changes, never on the
     // once-a-second tick: replacing a button mid-tap would swallow the tap.
+    // The scene's "Scheduled" row is not part of that: its text changes on
+    // its own (the weekday appears or goes at 18 h), so it is patched in
+    // place and the command button stays mounted.
     const body = document.getElementById('sheet-body');
-    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.auto_off_seconds, dev.scene_index, dev.scene_next, dev.scene_state, scheduleNext(dev), dev.last_event_type,
+    const sched = scheduleNext(dev);
+    const sig = [dev.index, dev.name, s.on, s.onKnown, s.sync, s.bri, dev.auto_off_seconds, dev.scene_index, dev.scene_next, dev.scene_state, dev.last_event_type,
         s.kind === 'input' ? Math.floor(eventAge(dev) / 5000) : 0].join('|');
     const activeRange = body.querySelector('.range[data-active]');
     if (activeRange && !fresh) {
@@ -931,7 +935,10 @@ function renderSheet(fresh) {
         if (val) val.textContent = activeRange.value + '%';
         return;
     }
-    if (!fresh && sig === sheetSig) return;
+    if (!fresh && sig === sheetSig) {
+        patchSheetSchedule(body, sched);
+        return;
+    }
     sheetSig = sig;
 
     const offline = s.sync === 'offline';
@@ -991,7 +998,7 @@ function renderSheet(fresh) {
                 h('dt', null, 'Active'), h('dd', null, dev.scene_state || '—'),
                 h('dt', null, 'Position'), h('dd', null, ((dev.scene_index || 0) + 1) + ' of ' + (dev.scene_count || '?')),
                 nextTap ? [h('dt', null, 'Next tap'), h('dd', null, nextTap)] : null,
-                scheduleNext(dev) ? [h('dt', null, 'Scheduled'), h('dd', null, scheduleNext(dev))] : null),
+                h('dt', { 'data-sched-label': '', hidden: !sched }, 'Scheduled'), h('dd', { 'data-sched-value': '', hidden: !sched }, sched)),
             next));
     } else {
         parts.push(h('dl', { class: 'kv' },
@@ -1004,6 +1011,17 @@ function renderSheet(fresh) {
         parts.push(h('p', { class: 'sheet-type' }, 'HomeKit reports a fault on this device.'));
     }
     body.replaceChildren(...parts);
+}
+
+// patchSheetSchedule updates the scene sheet's "Scheduled" row in place
+// (hidden when there is no next scheduled change).
+function patchSheetSchedule(body, sched) {
+    const dt = body.querySelector('[data-sched-label]');
+    const dd = body.querySelector('[data-sched-value]');
+    if (!dt || !dd) return;
+    dt.hidden = !sched;
+    dd.hidden = !sched;
+    if (dd.textContent !== sched) dd.textContent = sched;
 }
 
 // ---------- toasts ----------

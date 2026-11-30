@@ -77,17 +77,23 @@ func TestSceneStudioParseScheduleAtSharedCases(t *testing.T) {
 // Skipped when node is not installed.
 func runScenesScenario(t *testing.T, scenario string, out any) {
 	t.Helper()
+	runDOMScenario(t, "web_static/scenes.js", scenesFixture+scenario, out)
+}
+
+// runDOMScenario runs scenario against the script under the stub DOM.
+func runDOMScenario(t *testing.T, script, scenario string, out any) {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed")
 	}
 	path := filepath.Join(t.TempDir(), "scenario.js")
-	if err := os.WriteFile(path, []byte(scenesFixture+scenario), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(scenario), 0644); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	res, err := exec.CommandContext(ctx, node, "testdata/scenes_dom.js", "web_static/scenes.js", path).CombinedOutput()
+	res, err := exec.CommandContext(ctx, node, "testdata/scenes_dom.js", script, path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node: %v\n%s", err, res)
 	}
@@ -433,5 +439,62 @@ return { toasts: toasts, confirm: T.confirms, kept: kept, payload: posts.length 
 	}
 	if loc, _ := out.Payload["Location"].(map[string]any); loc["Latitude"] != 52.2297 {
 		t.Errorf("Location not kept: %v", out.Payload["Location"])
+	}
+}
+
+// Review finding 10: in the control page's detail sheet, a change of the
+// schedule text alone (here the weekday disappearing as the next change
+// comes within 18 h) patches the "Scheduled" row in place and keeps the
+// "Next state" button mounted, so a tap spanning the refresh is not lost.
+// A change the controls show (the scene index) still rebuilds them.
+func TestControlSheetScheduleRowPatchedInPlace(t *testing.T) {
+	var out struct {
+		Before, After, Hidden string
+		SameButton, Rebuilt  bool
+		HiddenRow            bool
+	}
+	runDOMScenario(t, "control_static/control.js", `
+for (const id of ['sheet-title', 'sheet-type', 'sheet-status', 'sheet-body']) {
+  const el = document.createElement('div'); el.setAttribute('id', id); document.body.appendChild(el);
+}
+const body = document.getElementById('sheet-body');
+lastOkAt = Date.now();
+snapshotAt = Date.now();
+const dev = { index: 0, name: 'Porch', type: 'scene', controllable: true, is_healthy: true, is_on: true,
+  scene_index: 1, scene_count: 2, scene_next: 0, scene_state: 'Evening',
+  schedule_next_local: '2026-12-01T16:12:00+01:00', schedule_next_in_ms: 18 * 3600 * 1000 + 2000, schedule_next_state: 'Off' };
+devices = new Map([[0, dev]]);
+sheetIndex = 0;
+renderSheet(true);
+const btn = T.button('Next state', body);
+// The Scheduled value: the dd after the "Scheduled" dt.
+const schedDD = () => { const dt = T.byText('dt', 'Scheduled', body)[0]; if (!dt) return null; const sib = dt.parentNode.childNodes; return sib[sib.indexOf(dt) + 1]; };
+const before = (schedDD() || {}).textContent;
+T.advance(5000); // now within 18 h: the weekday goes
+lastOkAt = Date.now();
+renderSheet();
+const after = (schedDD() || {}).textContent;
+const same = body.contains(btn);
+// No schedule any more: the row is hidden, the button stays.
+delete dev.schedule_next_local;
+renderSheet();
+const hiddenRow = !schedDD() || (schedDD().hidden && T.byText('dt', 'Scheduled', body)[0].hidden);
+const stillSame = body.contains(btn);
+// A change of what the controls show rebuilds them.
+dev.scene_index = 0; dev.scene_state = 'Off';
+renderSheet();
+return { before: before, after: after, sameButton: same && stillSame, hiddenRow: hiddenRow, rebuilt: !body.contains(btn) };
+`, &out)
+	if out.Before != "Off Tue 16:12" || out.After != "Off 16:12" {
+		t.Errorf("scheduled row %q then %q, want \"Off Tue 16:12\" then \"Off 16:12\"", out.Before, out.After)
+	}
+	if !out.SameButton {
+		t.Error("a schedule-only change replaced the sheet's Next state button")
+	}
+	if !out.HiddenRow {
+		t.Error("the Scheduled row is not hidden once there is no next change")
+	}
+	if !out.Rebuilt {
+		t.Error("a scene index change did not rebuild the controls")
 	}
 }
