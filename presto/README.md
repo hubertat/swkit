@@ -35,6 +35,7 @@ It has the same scope and the same honesty rules as the web control UI
 | `state_error` shown as unknown, never as off | Same ("?" icon, "State unknown") |
 | Page greys out with a banner when polls stop | The header turns red with the age of the data and a Retry button; "on" tiles are muted |
 | Long-press: detail sheet with On/Off, brightness, presets, "on/off for" timers, scene stepping, plain-language sync status | Same sheet, sized for fingers |
+| "Switches off in 12m" for a device with an auto-off timer, counted down locally between polls; hidden while a command is pending, the state is unknown or the device is offline, and while the data is stale or "Updating…" | In the detail sheet's status line; same rules (needs a controller that sends `auto_off_in_ms`) |
 | Two-tap "All off" per section | Same |
 | Button tiles show the last press and when it happened | Same; a fresh press lights the tile blue for 3 s, and optionally flashes the LEDs on the back |
 | Display styles (tiles/list/compact), light/dark theme | Not applicable: one layout tuned for the 480×480 panel, dark theme |

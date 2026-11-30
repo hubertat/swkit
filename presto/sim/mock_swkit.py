@@ -21,7 +21,7 @@ REPORT_DELAY = (0.6, 1.6)
 TOGGLE_TIMEOUT = 20   # seconds idle before a scene's next toggle returns to state 0
 
 DEVICES = [
-    {"name": "Kitchen", "type": "light"},
+    {"name": "Kitchen", "type": "light", "auto_off_seconds": 600},
     {"name": "Living room", "type": "dimmable_light", "brightness": 60, "is_on": True},
     {"name": "Hallway", "type": "light", "is_on": True},
     {"name": "Bedroom lamp", "type": "dimmable_light", "brightness": 30},
@@ -31,7 +31,7 @@ DEVICES = [
     {"name": "Garage", "type": "light", "is_healthy": False},
     {"name": "Office desk", "type": "light"},
     {"name": "Coffee machine", "type": "outlet", "is_on": True},
-    {"name": "Fan", "type": "outlet"},
+    {"name": "Fan", "type": "outlet", "auto_off_seconds": 1800},
     {"name": "Evening", "type": "scene", "scene_states": ["Off", "Dim", "Bright"]},
     {"name": "Movie", "type": "scene", "scene_states": ["Off", "On"]},
     {"name": "Hall switch", "type": "button"},
@@ -49,6 +49,17 @@ def init():
         d["scene_index"] = 0       # selected state (published at toggle time)
         d["changed_at"] = time.time()
         d["last_event_time"] = None
+        # The mock's auto-off: AutoOffSeconds is the period; switching on
+        # (or on again) starts it, off clears it.
+        d["auto_off_at"] = None
+        if d.get("auto_off_seconds") and d["is_on"]:
+            d["auto_off_at"] = time.time() + d["auto_off_seconds"]
+
+
+def set_on(d, on):
+    """The device reports its new state; any on (also on again) restarts the period."""
+    d["is_on"] = on
+    d["auto_off_at"] = time.time() + d["auto_off_seconds"] if on and d.get("auto_off_seconds") else None
 
 
 def later(fn):
@@ -75,6 +86,14 @@ def snapshot():
             "controllable": t != "button", "has_brightness": t == "dimmable_light",
             "brightness": d["brightness"],
         }
+        if d.get("auto_off_seconds"):
+            r["auto_off_seconds"] = d["auto_off_seconds"]
+            if d["is_on"] and d["auto_off_at"]:
+                if now >= d["auto_off_at"]:
+                    d.update(is_on=False, auto_off_at=None)
+                    r["is_on"] = False
+                else:
+                    r["auto_off_in_ms"] = max(1, int((d["auto_off_at"] - now) * 1000))
         if d.get("state_error"):
             r["state_error"] = d["state_error"]
         if t == "scene":
@@ -141,20 +160,20 @@ class Handler(BaseHTTPRequestHandler):
                     # Selected (and published) now; the lights follow after the delay.
                     nxt = next_state(d)
                     d.update(scene_index=nxt, changed_at=time.time())
-                    later(lambda: d.update(is_on=nxt != 0))
+                    later(lambda: set_on(d, nxt != 0))
                     return self.reply(200, {"device_name": d["name"], "action": action, "is_on": nxt != 0, "scene_index": nxt})
                 else:
                     v = not d["is_on"]
-                    later(lambda: d.update(is_on=v))
+                    later(lambda: set_on(d, v))
             elif action in ("set", "set_for"):
                 v = bool(body.get("value"))
-                later(lambda: d.update(is_on=v))
+                later(lambda: set_on(d, v))
                 if action == "set_for":
                     prev = d["is_on"]
-                    threading.Timer(int(body.get("seconds", 0)), lambda: d.update(is_on=prev)).start()
+                    threading.Timer(int(body.get("seconds", 0)), lambda: set_on(d, prev)).start()
             elif action == "set_brightness":
                 v = max(0, min(100, int(body.get("value", 0))))
-                later(lambda: d.update(brightness=v, is_on=v > 0))
+                later(lambda: (d.update(brightness=v), set_on(d, v > 0)))
             else:
                 return self.reply(404, text="not found")
         self.reply(200, {"device_name": d["name"], "action": action, "is_on": d["is_on"]})

@@ -95,6 +95,11 @@ async def tour(d):
     await d.shot("lights-pending")
     await d.wait(2.5)
     await d.shot("lights-confirmed")
+    await d.long_press(*SLOT[0])          # Kitchen (auto off 10 min, now on): countdown
+    await d.wait(0.4)
+    await d.shot("sheet-auto-off")
+    await d.tap(*SHEET_CLOSE)
+    await d.wait(0.3)
     await d.drag(240, 330, 240, 150)      # swipe up: next screen
     await d.wait(0.4)
     await d.shot("lights-screen2")
