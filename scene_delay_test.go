@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -115,11 +116,18 @@ func TestSceneCloseCancelsPendingSteps(t *testing.T) {
 		t.Error("a delayed step ran after Close")
 	}
 
-	// A closed scene still applies immediate steps but schedules nothing.
+	// A closed scene does nothing (Q20): no immediate step, nothing
+	// scheduled, no state selected, ErrSceneClosed.
 	before := len(ft.timers)
-	sc.Activate(1)
+	a.SetValue(false)
+	if err := sc.Activate(1); !errors.Is(err, ErrSceneClosed) {
+		t.Errorf("Activate on a closed scene = %v, want ErrSceneClosed", err)
+	}
 	if len(ft.timers) != before {
 		t.Error("a closed scene scheduled new delayed steps")
+	}
+	if on, _ := a.GetState(); on {
+		t.Error("a closed scene applied an immediate step")
 	}
 }
 
