@@ -450,6 +450,8 @@ type fakeIoDriver struct {
 	setupIos []string
 	closeFn  func() error
 	closed   bool
+	// now, when set, is the clock of every output created afterwards.
+	now func() time.Time
 }
 
 var _ drivers.IoDriver = (*fakeIoDriver)(nil)
@@ -503,6 +505,9 @@ func (d *fakeIoDriver) GetRgbwOutput(id string) (drivers.RgbwOutput, error) {
 	o, ok := d.rgbws[id]
 	if !ok {
 		o = newFakeRgbwOutput(drivers.GetIoIdString(d.name, drivers.IoTypeRgbwOutput, id))
+		if d.now != nil {
+			o.SetClock(d.now)
+		}
 		d.rgbws[id] = o
 	}
 	return o, nil
@@ -519,6 +524,9 @@ func (d *fakeIoDriver) Digital(id string) *fakeDigitalOutput {
 	o, ok := d.digital[id]
 	if !ok {
 		o = newFakeDigitalOutput(drivers.GetIoIdString(d.name, drivers.IoTypeDigitalOutput, id), false)
+		if d.now != nil {
+			o.SetClock(d.now)
+		}
 		d.digital[id] = o
 	}
 	return o
@@ -531,6 +539,9 @@ func (d *fakeIoDriver) Analog(id string) *fakeAnalogOutput {
 	o, ok := d.analog[id]
 	if !ok {
 		o = newFakeAnalogOutput(drivers.GetIoIdString(d.name, drivers.IoTypeAnalogOutput, id), 0, 100, 0)
+		if d.now != nil {
+			o.SetClock(d.now)
+		}
 		d.analog[id] = o
 	}
 	return o

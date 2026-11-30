@@ -3,6 +3,7 @@ package swkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -658,16 +659,50 @@ func (p *SwKitProvider) ToggleDevice(index int) app.ControlResult {
 		}
 	}
 
-	device.Toggle()
+	if err := toggleDevice(device); err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "toggle", Error: err}
+	}
 
 	// Get new state by reading from the device
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "toggle", Error: err}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "toggle",
 		NewState:   newState,
 	}
+}
+
+// deviceCommander is the error-returning command variant of the switchable
+// devices: it returns errAutoOffClosed when an auto-off member's command was
+// refused because the instance is closing (nothing was read or written).
+type deviceCommander interface {
+	setValue(on bool) error
+	toggle() error
+}
+
+// brightnessCommander is the error-returning SetBrightness (DimmableLight).
+type brightnessCommander interface {
+	setBrightness(pct int) error
+}
+
+func toggleDevice(device Controllable) error {
+	if c, ok := device.(deviceCommander); ok {
+		return c.toggle()
+	}
+	device.Toggle()
+	return nil
+}
+
+func setDeviceValue(device Controllable, state bool) error {
+	if c, ok := device.(deviceCommander); ok {
+		return c.setValue(state)
+	}
+	device.SetValue(state)
+	return nil
 }
 
 // SetDevice sets the device at the given index to the given state
@@ -687,7 +722,11 @@ func (p *SwKitProvider) SetDevice(index int, state bool) app.ControlResult {
 		}
 	}
 
-	device.SetValue(state)
+	// Acknowledges the requested state without a read, as before (R12-F3);
+	// only a refusal (instance closing) is a failed result.
+	if err := setDeviceValue(device, state); err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: actionName(state), Error: err}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),
@@ -715,9 +754,18 @@ func (p *SwKitProvider) SetDeviceBrightness(index int, pct int) app.ControlResul
 		}
 	}
 
-	dimmable.SetBrightness(pct)
+	if bc, ok := device.(brightnessCommander); ok {
+		if err := bc.setBrightness(pct); err != nil {
+			return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+		}
+	} else {
+		dimmable.SetBrightness(pct)
+	}
 
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+	}
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "brightness",
@@ -745,17 +793,28 @@ func (p *SwKitProvider) AdjustDeviceBrightness(index int, delta int) app.Control
 		}
 	}
 
-	cur, err := dimmable.GetBrightness()
-	if err != nil {
-		return app.ControlResult{
-			DeviceName: device.Name(),
-			Action:     "brightness",
-			Error:      err,
+	if adj, ok := device.(brightnessAdjuster); ok {
+		// One command (read, compute, write); fails on a read error or a
+		// refusal, as the two steps below do on a read error.
+		if err := adj.adjustBrightness(delta); err != nil {
+			return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
 		}
+	} else {
+		cur, err := dimmable.GetBrightness()
+		if err != nil {
+			return app.ControlResult{
+				DeviceName: device.Name(),
+				Action:     "brightness",
+				Error:      err,
+			}
+		}
+		dimmable.SetBrightness(cur + delta) // SetBrightness clamps to 0-100
 	}
-	dimmable.SetBrightness(cur + delta) // SetBrightness clamps to 0-100
 
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+	}
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "brightness",
@@ -891,36 +950,62 @@ func (p *SwKitProvider) getControllableByIndex(index int) (Controllable, string,
 	return nil, "", "", fmt.Errorf("device index %d out of range", index)
 }
 
-// getDeviceState reads the current on/off state from the device
-func (p *SwKitProvider) getDeviceState(device Controllable) bool {
+// getDeviceState reads the current on/off state from the device, after a
+// toggle or a brightness command. For an auto-off member the read goes
+// through the controller (R11-F1): refused without a driver call when the
+// instance is closing (errAutoOffClosed, the only error returned), counted
+// in flight otherwise. A failed read reports off, as before.
+func (p *SwKitProvider) getDeviceState(device Controllable) (bool, error) {
+	if m, ok := device.(autoOffMember); ok {
+		if handled, state, err := autoOffOf(device).readState(m, func() (bool, error) { return readDeviceState(device) }); handled {
+			if errors.Is(err, errAutoOffClosed) {
+				return false, err
+			}
+			return err == nil && state, nil
+		}
+	}
+	state, err := readDeviceState(device)
+	return err == nil && state, nil
+}
+
+// readDeviceState is the device's own on/off reading.
+func readDeviceState(device Controllable) (bool, error) {
 	switch d := device.(type) {
 	case *Light:
 		if d.output != nil {
-			if state, err := d.output.GetState(); err == nil {
-				return state
-			}
+			return d.output.GetState()
 		}
 	case *ColorLight:
 		if d.onDigitalOut != nil {
-			if state, err := d.onDigitalOut.GetState(); err == nil {
-				return state
-			}
+			return d.onDigitalOut.GetState()
 		}
 	case *DimmableLight:
 		// GetState covers both the digital-output and analog-only wiring.
-		if state, err := d.GetState(); err == nil {
-			return state
-		}
+		return d.GetState()
 	case *Outlet:
 		if d.output != nil {
-			if state, err := d.output.GetState(); err == nil {
-				return state
-			}
+			return d.output.GetState()
 		}
 	case *Scene:
-		return d.CurrentState() != 0
+		return d.CurrentState() != 0, nil
 	}
-	return false
+	return false, nil
+}
+
+// autoOffOf is the auto-off controller a switchable device was built with
+// (nil for other devices, or one built outside Setup).
+func autoOffOf(device Controllable) *autoOffController {
+	switch d := device.(type) {
+	case *Light:
+		return d.autoOff
+	case *ColorLight:
+		return d.autoOff
+	case *DimmableLight:
+		return d.autoOff
+	case *Outlet:
+		return d.autoOff
+	}
+	return nil
 }
 
 func actionName(state bool) string {

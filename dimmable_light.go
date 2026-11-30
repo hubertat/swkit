@@ -95,7 +95,14 @@ type DimmableLight struct {
 	fault      *characteristic.StatusFault
 
 	lock sync.Mutex
+
+	// autoOff: see Light.autoOff. For an analog-only member every analog
+	// command (power and brightness) goes through the entry's slot, which
+	// then serialises them in place of cmdMu.
+	autoOff *autoOffController
 }
+
+var _ autoOffLevelMember = (*DimmableLight)(nil)
 
 // analogPendingTimeout bounds how long readLevel prefers a written level over
 // a differing readback. Drivers report analog state asynchronously (Wago only
@@ -208,25 +215,78 @@ func (dl *DimmableLight) updateBrightness(newBrightness int) {
 // independent. Analog-only, brightness is the On state: 0 switches the light
 // off and anything above 0 switches it on.
 func (dl *DimmableLight) SetBrightness(pct int) {
+	_ = dl.setBrightness(pct)
+}
+
+// setBrightness is SetBrightness returning errAutoOffClosed when a member's
+// command was refused (instance closing); driver errors are logged, as
+// SetBrightness has always done.
+//
+// Analog-only, on an auto-off member, the level is the power: the write is a
+// power write through the controller. With a separate power output the
+// level is written here, outside the auto-off slot, and only after it has
+// succeeded does touch restart a running period (Q4).
+func (dl *DimmableLight) setBrightness(pct int) error {
 	if pct < 0 {
 		pct = 0
 	}
 	if pct > 100 {
 		pct = 100
 	}
+	if dl.onOut == nil {
+		if handled, err := dl.autoOff.setLevelPct(dl, pct); handled {
+			dl.logger.Debug("setting dimmable light brightness", "dimmableLight", dl.name, "brightness", pct)
+			return autoOffCommandResult(dl.logger, dl.name, err)
+		}
+	}
 	min, max := dl.briOut.GetMinMax()
 	native := convertIntRange(pct, 0, 100, min, max)
 	dl.logger.Debug("setting dimmable light brightness", "dimmableLight", dl.name, "brightness", pct, "native", native)
 
 	dl.cmdMu.Lock()
-	defer dl.cmdMu.Unlock()
-	if err := dl.writeLevel(native, true); err != nil {
+	err := dl.writeLevel(native, true)
+	dl.cmdMu.Unlock()
+	if err != nil {
 		dl.logger.Error("failed to set dimmable light brightness", "dimmableLight", dl.name, "err", err)
+		return nil
 	}
+	if dl.onOut != nil {
+		// The write landed; a refusal here (instance closing) changes nothing.
+		dl.autoOff.touch(dl)
+	}
+	return nil
+}
+
+// errBrightnessRead marks a relative brightness change that failed because
+// the current level could not be read (nothing was written).
+var errBrightnessRead = errors.New("read brightness")
+
+// adjustBrightness changes the brightness by delta percentage points,
+// clamped to 0-100 (brightness_up/down, adjust_brightness). It returns
+// errBrightnessRead (wrapped) when the current level cannot be read, and
+// errAutoOffClosed when refused; driver write errors are logged.
+//
+// On an analog-only auto-off member the read, the computation and the write
+// happen under the entry's slot (R11-F2); otherwise as two steps, as before.
+func (dl *DimmableLight) adjustBrightness(delta int) error {
+	if dl.onOut == nil {
+		if handled, err := dl.autoOff.adjustLevelPct(dl, delta); handled {
+			if errors.Is(err, errBrightnessRead) {
+				return err
+			}
+			return autoOffCommandResult(dl.logger, dl.name, err)
+		}
+	}
+	cur, err := dl.GetBrightness()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBrightnessRead, err)
+	}
+	return dl.setBrightness(cur + delta) // clamps to 0-100
 }
 
 // writeLevel writes native to the analog output. Callers hold cmdMu (or are
-// the constructor), so writes and their bookkeeping never interleave.
+// the constructor, or hold the auto-off slot of an analog-only member), so
+// writes and their bookkeeping never interleave.
 //
 // The bookkeeping is recorded before the driver call, not after it: once the
 // write starts, a concurrent readLevel (Sync, the state API) must already
@@ -390,17 +450,26 @@ func (dl *DimmableLight) GetBrightness() (int, error) {
 // current level first) and on restores the remembered level; switching on a
 // light that is already on leaves its level unchanged.
 func (dl *DimmableLight) SetValue(state bool) {
+	_ = dl.setValue(state)
+}
+
+// setValue: see Light.setValue.
+func (dl *DimmableLight) setValue(state bool) error {
 	dl.logger.Debug("setting dimmable light value", "dimmableLight", dl.name, "state", state)
+	if handled, err := dl.autoOff.setPower(dl, state); handled {
+		return autoOffCommandResult(dl.logger, dl.name, err)
+	}
 	if dl.onOut != nil {
 		if err := dl.onOut.Set(state); err != nil {
 			dl.logger.Error("failed to set dimmable light on state", "dimmableLight", dl.name, "err", err)
 		}
-		return
+		return nil
 	}
 	dl.cmdMu.Lock()
 	defer dl.cmdMu.Unlock()
 	current, err := dl.readLevel(true)
 	dl.setAnalogOnlyLocked(state, current, err)
+	return nil
 }
 
 // setAnalogOnlyLocked switches an analog-only light given its current level
@@ -424,6 +493,15 @@ func (dl *DimmableLight) setAnalogOnlyLocked(state bool, current int, readErr er
 }
 
 func (dl *DimmableLight) Toggle() {
+	_ = dl.toggle()
+}
+
+// toggle: see Light.toggle. On a member the direction comes from the entry's
+// effective state under its slot.
+func (dl *DimmableLight) toggle() error {
+	if handled, err := dl.autoOff.toggle(dl); handled {
+		return autoOffCommandResult(dl.logger, dl.name, err)
+	}
 	if dl.onOut == nil {
 		// Read and switch as one command, so concurrent toggles alternate
 		// instead of both acting on the same reading.
@@ -432,11 +510,11 @@ func (dl *DimmableLight) Toggle() {
 		current, err := dl.readLevel(true)
 		if err != nil {
 			dl.logger.Debug("toggle failed to get current state", "dimmableLight", dl.name, "err", err)
-			return
+			return nil
 		}
 		dl.logger.Debug("toggling dimmable light", "dimmableLight", dl.name, "oldState", dl.isOnLevel(current), "newState", !dl.isOnLevel(current))
 		dl.setAnalogOnlyLocked(!dl.isOnLevel(current), current, nil)
-		return
+		return nil
 	}
 	currentState, err := dl.GetState()
 	if err == nil {
@@ -445,4 +523,48 @@ func (dl *DimmableLight) Toggle() {
 	} else {
 		dl.logger.Debug("toggle failed to get current state", "dimmableLight", dl.name, "err", err)
 	}
+	return nil
+}
+
+// ---- autoOffMember / autoOffLevelMember; only the controller calls these ----
+
+// powerWrite writes the power state: the digital output, or analog-only the
+// remembered level or the minimum (the controller makes analog-only power
+// writes as level writes and does not call this for them).
+func (dl *DimmableLight) powerWrite(on bool) error {
+	if dl.onOut != nil {
+		return dl.onOut.Set(on)
+	}
+	min, _ := dl.briOut.GetMinMax()
+	if on {
+		return dl.writeLevel(dl.restoreLevel(), false)
+	}
+	return dl.writeLevel(min, false)
+}
+
+// rawPowerState is the driver's own reading of the power output: the digital
+// output, or analog-only whether the raw level (not readLevel) is above the
+// minimum.
+func (dl *DimmableLight) rawPowerState() (bool, error) {
+	if dl.onOut != nil {
+		return dl.onOut.GetState()
+	}
+	native, err := dl.briOut.GetState()
+	if err != nil {
+		return false, err
+	}
+	return dl.isOnLevel(native), nil
+}
+
+// rawLevel is the driver's raw native level, without the pending-level logic.
+func (dl *DimmableLight) rawLevel() (int, error) { return dl.briOut.GetState() }
+
+// levelRange is the analog output's native (min, max).
+func (dl *DimmableLight) levelRange() (int, int) { return dl.briOut.GetMinMax() }
+
+// rememberLevel records native as the level to restore, if above the minimum.
+func (dl *DimmableLight) rememberLevel(native int) {
+	dl.levelMu.Lock()
+	defer dl.levelMu.Unlock()
+	dl.rememberLevelLocked(native)
 }

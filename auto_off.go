@@ -684,7 +684,7 @@ func (c *autoOffController) adjustLevelPct(m autoOffLevelMember, delta int) (han
 	return true, c.withSlot(e, func() error {
 		cur, err := c.effectiveLevelLocked(e, m)
 		if err != nil {
-			return fmt.Errorf("read brightness: %w", err)
+			return fmt.Errorf("%w: %w", errBrightnessRead, err)
 		}
 		pct := clampPct(convertIntRange(cur, e.min, e.max, 0, 100) + delta)
 		native := convertIntRange(pct, 0, 100, e.min, e.max)
@@ -709,6 +709,25 @@ func (c *autoOffController) touch(m autoOffMember) (handled bool, err error) {
 		}
 		return nil
 	})
+}
+
+// autoOffCommandResult turns the result of a member device's command into
+// what the device's command variant returns: errAutoOffClosed (the command
+// was refused, nothing was read or written) is returned so callers such as
+// the provider can report a failed result; any other error (a driver
+// rejection, an unknown state for a toggle) is logged and dropped, as the
+// devices' commands have always dropped them.
+func autoOffCommandResult(logger *log.Logger, name string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errAutoOffClosed):
+		logger.Debug("command refused, instance closing", "device", name)
+		return err
+	default:
+		logger.Error("command failed", "device", name, "err", err)
+		return nil
+	}
 }
 
 // readState is the provider's readback of a member device after a command

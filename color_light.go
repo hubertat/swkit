@@ -35,6 +35,9 @@ type ColorLight struct {
 	fault *characteristic.StatusFault
 
 	lock sync.Mutex
+
+	// autoOff: see Light.autoOff.
+	autoOff *autoOffController
 }
 
 func NewColorLight(config ColorLightConfig, dOut drivers.DigitalOutput, rgbwOut drivers.RgbwOutput, logger *log.Logger) *ColorLight {
@@ -92,7 +95,7 @@ func (cl *ColorLight) updateBrightness(newBrightness int) {
 	saturation := cl.hk.Lightbulb.Saturation.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(hue, saturation, newBrightness))
-	cl.rgbwOut.Set(r, g, b, w)
+	cl.writeRgbw(r, g, b, w)
 }
 
 // updateHue is called when Hue state is changed by some kind of controller device
@@ -102,7 +105,7 @@ func (cl *ColorLight) updateHue(newHue float64) {
 	brightness := cl.hk.Lightbulb.Brightness.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(newHue, saturation, brightness))
-	cl.rgbwOut.Set(r, g, b, w)
+	cl.writeRgbw(r, g, b, w)
 }
 
 // updateSaturation is called when Saturation state is changed by some kind of controller device
@@ -112,7 +115,17 @@ func (cl *ColorLight) updateSaturation(newSaturation float64) {
 	brightness := cl.hk.Lightbulb.Brightness.Value()
 
 	r, g, b, w := rgbToRgbw(hsvToRgb(hue, newSaturation, brightness))
-	cl.rgbwOut.Set(r, g, b, w)
+	cl.writeRgbw(r, g, b, w)
+}
+
+// writeRgbw writes the colour output. It is separate from the power output,
+// so the write is made outside the auto-off slot; once it has succeeded, a
+// running auto-off period is restarted (Q4).
+func (cl *ColorLight) writeRgbw(r, g, b, w uint8) {
+	if err := cl.rgbwOut.Set(r, g, b, w); err != nil {
+		return
+	}
+	cl.autoOff.touch(cl)
 }
 
 // Sync() is called periodically by swkit managing server to sync from drivers io
@@ -159,11 +172,32 @@ func (cl *ColorLight) GetState() (bool, error) {
 }
 
 func (cl *ColorLight) SetValue(state bool) {
-	cl.logger.Debug("setting color light value", "colorLight", cl.name, "state", state)
-	cl.onDigitalOut.Set(state)
+	_ = cl.setValue(state)
 }
 
+// setValue: see Light.setValue.
+func (cl *ColorLight) setValue(state bool) error {
+	cl.logger.Debug("setting color light value", "colorLight", cl.name, "state", state)
+	if handled, err := cl.autoOff.setPower(cl, state); handled {
+		return autoOffCommandResult(cl.logger, cl.name, err)
+	}
+	cl.onDigitalOut.Set(state)
+	return nil
+}
+
+// powerWrite and rawPowerState: see Light.
+func (cl *ColorLight) powerWrite(on bool) error     { return cl.onDigitalOut.Set(on) }
+func (cl *ColorLight) rawPowerState() (bool, error) { return cl.onDigitalOut.GetState() }
+
 func (cl *ColorLight) Toggle() {
+	_ = cl.toggle()
+}
+
+// toggle: see Light.toggle.
+func (cl *ColorLight) toggle() error {
+	if handled, err := cl.autoOff.toggle(cl); handled {
+		return autoOffCommandResult(cl.logger, cl.name, err)
+	}
 	currentState, err := cl.onDigitalOut.GetState()
 	if err == nil {
 		cl.logger.Debug("toggling color light", "colorLight", cl.name, "oldState", currentState, "newState", !currentState)
@@ -171,4 +205,5 @@ func (cl *ColorLight) Toggle() {
 	} else {
 		cl.logger.Debug("toggle failed to get current state", "colorLight", cl.name, "err", err)
 	}
+	return nil
 }

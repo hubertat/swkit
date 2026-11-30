@@ -68,6 +68,53 @@ type SwKit struct {
 	ticker       *time.Ticker
 	timed        *timedController
 	logger       *log.Logger
+
+	// autoOff is built by Setup. autoOffEnabled is set by EnableAutoOff
+	// before Setup: only the daemon enables auto-off (Q12).
+	autoOff        *autoOffController
+	autoOffEnabled bool
+	// clockHooks, when set (tests only), replaces the clock and timers of
+	// the controllers and lights Setup builds.
+	clockHooks *swkitClockHooks
+}
+
+// swkitClockHooks is a test clock for the auto-off and timed controllers.
+type swkitClockHooks struct {
+	now       func() time.Time
+	afterFunc func(d time.Duration, f func()) (cancel func())
+}
+
+// EnableAutoOff makes the next Setup run auto-off timers. The daemon calls it
+// on every config it sets up (start and reload); the standalone TUI does not,
+// so two processes never enforce timers on the same hardware (Q12). Without
+// it, configured periods are held for display only and devices behave as
+// they would without auto-off.
+func (sw *SwKit) EnableAutoOff() {
+	sw.autoOffEnabled = true
+}
+
+// AutoOffDeadline reports the running auto-off deadline of the first
+// switchable device named name (the deadline of its power output), if any.
+func (sw *SwKit) AutoOffDeadline(name string) (time.Time, bool) {
+	var members []autoOffMember
+	for _, d := range sw.lights {
+		members = append(members, d)
+	}
+	for _, d := range sw.colorLights {
+		members = append(members, d)
+	}
+	for _, d := range sw.dimmableLights {
+		members = append(members, d)
+	}
+	for _, d := range sw.outlets {
+		members = append(members, d)
+	}
+	for _, m := range members {
+		if m.Name() == name {
+			return sw.autoOff.deadlineOf(m)
+		}
+	}
+	return time.Time{}, false
 }
 
 // SshServerConfig configures the SSH TUI server
@@ -283,12 +330,37 @@ func (sw *SwKit) resolveControllable(name string) (Controllable, bool) {
 	return nil, false
 }
 
-func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
+func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) (err error) {
 	if err := sw.Preflight(); err != nil {
 		return errors.Join(err, errors.New("invalid config"))
 	}
 	sw.logger = logger
 	sw.timed = newTimedController(logger)
+	// The auto-off controller exists before any device, so every device
+	// command is routed from the moment the device is built. A Setup that
+	// fails closes it (second guard after the deferred button subscription,
+	// R9-F1): nothing it admitted can arm a timer on a failed candidate.
+	sw.autoOff = newAutoOffController(logger, sw.autoOffEnabled)
+	if h := sw.clockHooks; h != nil {
+		sw.autoOff.now, sw.autoOff.afterFunc = h.now, h.afterFunc
+		sw.timed.afterFunc = h.afterFunc
+	}
+	sw.timed.autoOff = sw.autoOff
+	defer func() {
+		if err != nil {
+			sw.autoOff.Close()
+		}
+	}()
+	var aoSpecs []autoOffMemberSpec
+	aoSpec := func(m autoOffMember, seconds int, power fmt.Stringer, drv drivers.IoDriver) autoOffMemberSpec {
+		return autoOffMemberSpec{
+			Member:      m,
+			Period:      time.Duration(seconds) * time.Second,
+			PowerOutput: power.String(),
+			Driver:      drv.String(),
+			TrustWindow: autoOffTrustWindowFor(drv),
+		}
+	}
 	sw.ioDrivers = make(map[string]drivers.IoDriver)
 	ioSlice := map[string][]string{}
 
@@ -360,7 +432,10 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 			return errors.Join(err, fmt.Errorf("failed to get digital output for light %s", light.Name))
 		}
 
-		sw.lights = append(sw.lights, NewLight(light, dOut, logger))
+		li := NewLight(light, dOut, logger)
+		li.autoOff = sw.autoOff
+		sw.lights = append(sw.lights, li)
+		aoSpecs = append(aoSpecs, aoSpec(li, light.AutoOffSeconds, dOut, driver))
 	}
 
 	for _, outlet := range sw.Outlets {
@@ -374,7 +449,10 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 			return errors.Join(err, fmt.Errorf("failed to get digital output for outlet %s", outlet.Name))
 		}
 
-		sw.outlets = append(sw.outlets, NewOutlet(outlet, dOut, logger))
+		ou := NewOutlet(outlet, dOut, logger)
+		ou.autoOff = sw.autoOff
+		sw.outlets = append(sw.outlets, ou)
+		aoSpecs = append(aoSpecs, aoSpec(ou, outlet.AutoOffSeconds, dOut, driver))
 	}
 
 	for _, coloLight := range sw.ColorLights {
@@ -387,6 +465,7 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 		if err != nil {
 			return errors.Join(err, fmt.Errorf("failed to get digital output for color light %s", coloLight.Name))
 		}
+		powerDriver := driver
 
 		ioName, driver, err = sw.getDriverAndNameForIo(coloLight.RgbwOutName, drivers.IoTypeRgbwOutput)
 		if err != nil {
@@ -398,18 +477,23 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 			return errors.Join(err, fmt.Errorf("failed to get rgbw for color light %s", coloLight.Name))
 		}
 
-		sw.colorLights = append(sw.colorLights, NewColorLight(coloLight, dOut, rgbw, logger))
+		cl := NewColorLight(coloLight, dOut, rgbw, logger)
+		cl.autoOff = sw.autoOff
+		sw.colorLights = append(sw.colorLights, cl)
+		aoSpecs = append(aoSpecs, aoSpec(cl, coloLight.AutoOffSeconds, dOut, powerDriver))
 	}
 
 	for _, dimLight := range sw.DimmableLights {
 		// The digital output is optional: without one the analog output
 		// also switches the light on/off (see DimmableLight).
 		var dOut drivers.DigitalOutput
+		var dDriver drivers.IoDriver
 		if dimLight.DigitalOutName != "" {
 			ioName, driver, err := sw.getDriverAndNameForIo(dimLight.DigitalOutName, drivers.IoTypeDigitalOutput)
 			if err != nil {
 				return errors.Join(err, fmt.Errorf("failed to get driver and name for io %s", dimLight.DigitalOutName))
 			}
+			dDriver = driver
 
 			dOut, err = driver.GetDigitalOutput(ioName)
 			if err != nil {
@@ -426,7 +510,27 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 			return errors.Join(err, fmt.Errorf("failed to get analog output for dimmable light %s", dimLight.Name))
 		}
 
-		sw.dimmableLights = append(sw.dimmableLights, NewDimmableLight(dimLight, dOut, aOut, logger))
+		dl := NewDimmableLight(dimLight, dOut, aOut, logger)
+		dl.autoOff = sw.autoOff
+		if h := sw.clockHooks; h != nil {
+			dl.now = h.now
+		}
+		sw.dimmableLights = append(sw.dimmableLights, dl)
+		if dOut != nil {
+			s := aoSpec(dl, dimLight.AutoOffSeconds, dOut, dDriver)
+			s.LevelOutput = aOut.String()
+			aoSpecs = append(aoSpecs, s)
+		} else {
+			s := aoSpec(dl, dimLight.AutoOffSeconds, aOut, driver)
+			s.AnalogOnly = true
+			aoSpecs = append(aoSpecs, s)
+		}
+	}
+
+	// One auto-off entry per managed power output, before scenes and buttons
+	// can reach any device (Q11 warnings: shared outputs, mixed roles).
+	for _, w := range sw.autoOff.setEntries(aoSpecs) {
+		logger.Warn(w)
 	}
 
 	// Scenes are built after all physical devices exist, since they reference
@@ -489,6 +593,9 @@ func (sw *SwKit) Setup(ctx context.Context, logger *log.Logger) error {
 		}
 	}
 
+	// Observation starts last, bound to the Setup context (enabled only).
+	sw.autoOff.Start(ctx)
+
 	return nil
 }
 
@@ -541,7 +648,10 @@ func (sw *SwKit) SetDeviceValueFor(dev Controllable, state bool, d time.Duration
 	return sw.timed.SetValueFor(dev, state, d)
 }
 
+// Close stops auto-off (bounded wait for driver calls in flight, Q13), timed
+// control and scenes, then closes the drivers.
 func (sw *SwKit) Close() (err error) {
+	sw.autoOff.Close()
 	if sw.timed != nil {
 		sw.timed.Close()
 	}

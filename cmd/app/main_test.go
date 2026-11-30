@@ -179,3 +179,128 @@ func TestStartServicesWithHomeKitPin(t *testing.T) {
 		t.Fatal("StartHomeKit was not called")
 	}
 }
+
+const autoOffServicesConfig = `{
+	"Name": "t",
+	"FakeDriver": {},
+	"Lights": [{"Name": "Hall", "DigitalOutName": "mock_driver|d_out|1", "AutoOffSeconds": 600}],
+	"Outlets": [{"Name": "Fan", "DigitalOutName": "mock_driver|d_out|2", "AutoOffSeconds": 600}]
+}`
+
+func loadAutoOffConfig(t *testing.T) *swkit.SwKit {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(autoOffServicesConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := loadSwKit(path, context.Background(), log.New(nil))
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	return sk
+}
+
+// waitDeadline waits (real time, bounded) until the device has a deadline;
+// the observer reads every 500 ms.
+func waitDeadline(t *testing.T, sk *swkit.SwKit, name string) time.Time {
+	t.Helper()
+	limit := time.Now().Add(5 * time.Second)
+	for {
+		if at, ok := sk.AutoOffDeadline(name); ok {
+			return at
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("no auto-off deadline for %s", name)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// AC2 (timers armed): a reload rejected by the preflight leaves the running
+// instance's auto-off timers in place.
+func TestAutoOffAC2_FailedReloadKeepsTimers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeConfig(t, path, "60")
+	logger := log.New(nil)
+	current, err := loadSwKit(path, context.Background(), logger)
+	if err != nil {
+		t.Fatalf("loadSwKit: %v", err)
+	}
+	t.Cleanup(func() { _ = current.Close() })
+	provider := swkit.NewStateProvider(current)
+	configProvider := swkit.NewConfigProvider(current, path)
+	if res := provider.SetDevice(0, true); res.Error != nil {
+		t.Fatal(res.Error)
+	}
+	armed, ok := current.AutoOffDeadline("Hall")
+	if !ok {
+		t.Fatal("no deadline after switching on")
+	}
+
+	tickerDone := make(chan struct{})
+	close(tickerDone)
+	svcs := &appServices{serviceCancel: func() {}, tickerDone: tickerDone}
+	writeConfig(t, path, "86401")
+	gotSk, _ := performReload(path, current, provider, configProvider, svcs, context.Background(), time.Second, 1, "test", logger)
+	if gotSk != current {
+		t.Fatal("instance replaced")
+	}
+	if at, ok := current.AutoOffDeadline("Hall"); !ok || !at.Equal(armed) {
+		t.Fatalf("deadline after the rejected reload = %v %v, want %v", at, ok, armed)
+	}
+}
+
+// AC14: through startServices with no HomeKit PIN, a Light and an Outlet
+// with HomeKit enabled and a forced sync on every tick: nothing panics, and
+// an outside switch-on (here the raw output, like a wall switch) and a
+// command each get a deadline.
+func TestAutoOffAC14_StartServicesNoPin(t *testing.T) {
+	sk := loadAutoOffConfig(t)
+	svcs := startServices(context.Background(), sk, time.Millisecond, 1, "test", log.New(nil))
+	defer func() {
+		svcs.serviceCancel()
+		<-svcs.tickerDone
+		if err := sk.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	out, err := sk.FakeDriver.GetDigitalOutput("2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Set(true); err != nil { // outside swkit's devices
+		t.Fatal(err)
+	}
+	waitDeadline(t, sk, "Fan")
+
+	provider := swkit.NewStateProvider(sk)
+	if res := provider.ToggleDevice(0); res.Error != nil || !res.NewState {
+		t.Fatalf("toggle = %+v", res)
+	}
+	if _, ok := sk.AutoOffDeadline("Hall"); !ok {
+		t.Fatal("no deadline from the toggle")
+	}
+}
+
+// AC14: through startServices with a PIN, auto-off enabled (observer
+// running) and a forced sync on the first tick, with provider commands in
+// parallel: nothing panics, -race is clean. (State snapshots are left out:
+// GetState reads the devices' isFaulty flag, which Sync writes unguarded, a
+// race that predates auto-off.)
+func TestAutoOffAC14_StartServicesWithPin(t *testing.T) {
+	sk := loadAutoOffConfig(t)
+	sk.HkPin = "12344321"
+	sk.HkDirectory = t.TempDir()
+	sk.HkAddress = "127.0.0.1:0"
+	provider := swkit.NewStateProvider(sk)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			provider.ToggleDevice(i % 2)
+		}
+	}()
+	runServicesBriefly(t, sk)
+	<-done
+}

@@ -34,6 +34,9 @@ type Outlet struct {
 	fault *characteristic.StatusFault
 
 	lock sync.Mutex
+
+	// autoOff: see Light.autoOff.
+	autoOff *autoOffController
 }
 
 func NewOutlet(config OutletConfig, dOut drivers.DigitalOutput, logger *log.Logger) *Outlet {
@@ -135,16 +138,38 @@ func (ou *Outlet) GetState() (bool, error) {
 }
 
 func (ou *Outlet) SetValue(state bool) {
+	_ = ou.setValue(state)
+}
+
+// setValue: see Light.setValue.
+func (ou *Outlet) setValue(state bool) error {
 	ou.logger.Debug("setting outlet value", "outlet", ou.name, "state", state)
+	if handled, err := ou.autoOff.setPower(ou, state); handled {
+		return autoOffCommandResult(ou.logger, ou.name, err)
+	}
 	ou.output.Set(state)
+	return nil
 }
 
 func (ou *Outlet) Toggle() {
+	_ = ou.toggle()
+}
+
+// toggle: see Light.toggle.
+func (ou *Outlet) toggle() error {
+	if handled, err := ou.autoOff.toggle(ou); handled {
+		return autoOffCommandResult(ou.logger, ou.name, err)
+	}
 	oldState, err := ou.output.GetState()
 	if err != nil {
 		ou.logger.Debug("toggle failed to get current state", "outlet", ou.name, "err", err)
-		return
+		return nil
 	}
 	ou.logger.Debug("toggling outlet", "outlet", ou.name, "oldState", oldState, "newState", !oldState)
 	ou.SetValue(!oldState)
+	return nil
 }
+
+// powerWrite and rawPowerState: see Light.
+func (ou *Outlet) powerWrite(on bool) error     { return ou.output.Set(on) }
+func (ou *Outlet) rawPowerState() (bool, error) { return ou.output.GetState() }

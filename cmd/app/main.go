@@ -55,7 +55,8 @@ type appServices struct {
 }
 
 // loadSwKit reads the config file, unmarshals it, runs the hardware-free
-// Preflight and then Setup.
+// Preflight and then Setup, with auto-off enabled (the daemon is the only
+// program that runs auto-off timers, Q12).
 func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
 	sk, err := parseSwKit(configPath)
 	if err != nil {
@@ -64,6 +65,7 @@ func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swk
 	if err := sk.Preflight(); err != nil {
 		return nil, err
 	}
+	sk.EnableAutoOff()
 	if err := sk.Setup(ctx, logger); err != nil {
 		return nil, err
 	}
@@ -158,7 +160,9 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 		logger.Error("error closing old SwKit drivers", "err", closeErr)
 	}
 
-	// Now set up new drivers and MQTT connections.
+	// Now set up new drivers and MQTT connections, with auto-off enabled
+	// before Setup so it governs devices from the moment they exist.
+	newSk.EnableAutoOff()
 	if err := newSk.Setup(parentCtx, logger); err != nil {
 		logger.Error("reload failed (setup error), no active config — restart required", "err", err)
 		return currentSk, svcs
