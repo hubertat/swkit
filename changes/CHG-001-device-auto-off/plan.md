@@ -1,9 +1,9 @@
 # CHG-001 — Auto off for switchable devices
 Status: Draft
-Revision: r9
+Revision: r10
 Approved: None
 Related: None
-Blocked on: independent review of r9
+Blocked on: independent review of r10
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -58,7 +58,8 @@ Intended outcome, with the limits swkit can actually keep (N = the period):
 - An off-then-on outside swkit that happens entirely between two readings
   looks like "still on": the running timer continues from the first
   switch-on.
-- An off that the driver rejects is tried again at once-a-minute pace. An off
+- An off that the driver rejects is tried again after min(N, 60 s), and so
+  on, unless the device is read as off or commanded in between. An off
   the driver accepted but the device did not carry out is tried again one
   full period after swkit next successfully reads the device as on (Q14); if
   the driver's state cannot be read, that second attempt waits until it can.
@@ -80,7 +81,7 @@ Intended outcome, with the limits swkit can actually keep (N = the period):
 | Q7 | Presto panel | Include a read-only "off in 12m" on the device detail screen in this change. It is a separate deployment (`presto/deploy.sh`) and can be dropped to a follow-up without affecting the rest. | User | Step 10 only | Assumed: include |
 | Q8 | One-off override from the UI ("keep on this time", "cancel timer") | Not in this change. Workaround: switch on again to restart the period. Can be a follow-up change. | User | Nothing | Assumed: excluded |
 | Q9 | ColorLights in the config editors | Neither editor can edit ColorLights today (they are not part of `app.EditableConfig`), and no built-in driver currently provides an RGBW output, so a ColorLight cannot be set up from a real config at all. The field and runtime behaviour are added for uniformity and covered by constructor-level tests; editing stays by hand in `config.json`. This is an exception to "all levels". | User | Editor scope, AC1/AC12 wording | Assumed (R1-F12) |
-| Q10 | How long swkit trusts its own last accepted write to an output over driver readings | 30 s, a heuristic rather than a bound: longer than Grenton's 20 s state cache and a normal Shelly MQTT round trip, but a Shelly that misses an output report keeps serving its old cached state as healthy until its next status (up to 5 min), which then falls under Q15 (R8-F5); for Wago `max(30 s, 2 × poll interval)`. Needed because drivers report a write late. Consequence: for that window after any swkit write to an output, a change made to it outside swkit is not noticed; it is noticed at the first usable reading afterwards. | Agent | Step 3 | Resolved in r5 (R1-F7, R2-F3, R3-F1) |
+| Q10 | How long swkit trusts its own last accepted write to an output over driver readings | 30 s, a heuristic rather than a bound: longer than Grenton's 20 s state cache and a normal Shelly MQTT round trip, but a Shelly that misses an output report keeps serving its old cached state as healthy for as long as no report touches that output (the 5 min refresh is per device, and partial status updates postpone it), which falls under Q15 (R8-F5, R9-F5); for Wago `max(30 s, 2 × poll interval)`. Needed because drivers report a write late. Consequence: for that window after any swkit write to an output, a change made to it outside swkit is not noticed; it is noticed at the first usable reading afterwards. | Agent | Step 3 | Resolved in r5 (R1-F7, R2-F3, R3-F1) |
 | Q11 | Several devices on one power output; one load reachable through different outputs | Same output: one shared timer, shortest period, every device on that output takes part, warning at `Setup`. Different outputs for one physical load are not recognised as one; configure auto-off on one of them. One analog output used as *brightness* by one device and as *power* by another, analog-only, device is not supported with auto-off: `Setup` warns, and brightness writes through the first device are then seen only by reading, like a wall switch. | User | Entry model, AC11 | Assumed (R1-F9, R2-F8, R3-F5) |
 | Q12 | Standalone TUI binary (`cmd/tui`) | Auto-off does **not** run there, only in the daemon (which enables it before `Setup`, so before buttons or any interface can reach the devices). The standalone TUI shows the setting and says timers are not running in this program. Two processes enforcing timers on the same hardware would interfere (one can cut short a period the other just renewed). | User | Step 5, AC14 | Assumed (R1-F10, R4-F8) |
 | Q13 | Reload while writes are stuck in a driver | `Close` waits up to 10 s for writes already inside a driver, then proceeds. At most one such write per output can exist; each (on or off) may still reach the hardware after the new instance started, as any in-flight command can today. Everything queued behind them is refused. The alternative, waiting without limit, would let one wedged driver block config reload. | User | "Shutdown and reload", AC9 | Assumed (R2-F4, R3-F6, R4-F4) |
@@ -223,10 +224,12 @@ share it, with one addition:
 
 1. inside the trust window after an accepted *off*, the light counts as off
    and the on is written (a stale positive reading must not swallow it);
-2. otherwise the entry's pending level decides: the last level written
+2. otherwise, if the driver read fails, the on is written, pending level or
+   not, as `readLevel` returns the error first today (R9-F6);
+3. otherwise the entry's pending level decides: the last level written
    through any member, used until the driver reads it back or
    `analogPendingTimeout` (3 s, unchanged) has passed;
-3. otherwise the driver reading decides; if it fails, the on is written.
+4. otherwise the driver reading decides.
 
 A trusted *on* is not evidence here. If the driver accepted an on that the
 light never carried out, a second on more than 3 s later sees the off
@@ -240,7 +243,8 @@ removed in the same result operation; when it is rejected the revert stays,
 so a revert to off still gets its chance (R7-F4).
 
 **Readings (R1-F7, R2-F1).** A reading is applied, in one controller-mutex
-operation, only if no write to the entry is in progress, `writeSeq` is
+operation, only if the controller is not closed (R9-F4), no write to the
+entry is in progress, `writeSeq` is
 unchanged since the read started, and the read started after `trustUntil`:
 
 | Reading | No deadline | Deadline running |
@@ -318,6 +322,21 @@ PIN configured and `DisableHomekit` false the daemon's first forced sync
 panics today (`light.go:90`, `outlet.go:82`). They get the guard `ColorLight`
 already has (return when the accessory is nil).
 
+`Button.HandlePushEvent` has the same problem (R9-F2): it writes to its
+HomeKit service, which exists only after `InitHk`, before running its
+control actions, so an event before HomeKit starts, or at any time with no
+PIN, panics. The service pointer becomes an atomic that `InitHk` stores;
+the handler publishes the HomeKit event only when it is set and always runs
+the control actions.
+
+**State callbacks (R9-F3).** `InitHk` of `Light` and `Outlet` registers an
+`onStateUpdate` callback on the output while an expiry may already be
+writing to it (observation starts before HomeKit). Wago's setter and
+Shelly's status handler read that callback under their mutex (`mu`,
+`ioMu`), but registration assigns it without. Registration takes the same
+mutex in both drivers; this joins the prerequisites, with a `-race` test of
+an expiry write across the registration.
+
 **Timed control (R1-F3, R2-F2, R3-F4, R4-F6).** For a member device, every
 `timedController` operation runs inside the entry's slot and its bookkeeping
 is keyed by the entry; for other devices it is keyed by the device object and
@@ -344,15 +363,16 @@ that arrives while an expiry holds the slot runs after it, complete with its
 revert. When a revert and an expiry are due at the same instant either order
 is possible and both end consistently (AC8).
 
-**Failed `Setup` (R8-F1).** Buttons subscribe as they are constructed, so a
-command can be admitted and a timer armed before a later part of `Setup`
-fails (for example a later button naming a missing device). `Setup`
-therefore closes the controller on every error return, with the same `Close`
-as below: nothing further is admitted, timers, reverts and readers are
-cancelled, in-flight writes get the bounded wait. A failed candidate's
-buttons may stay subscribed as today, but their commands to member devices
-are refused and write nothing. A write the candidate already had inside a
-driver falls under Q13.
+**Buttons and failed `Setup` (R8-F1, R9-F1).** Today `NewButton` subscribes
+to its input as it is constructed, so one button can act on hardware before
+a later part of `Setup` fails (for example a later button naming a missing
+device); an on issued that way would lose its deadline with the failed
+candidate. Subscription is therefore split from construction: `Setup`
+builds and resolves every button first and subscribes them all
+(`Button.start()`) only after its last fallible step, immediately before
+starting observation. A candidate whose `Setup` fails has issued no button
+command. As a second guard `Setup` still closes the controller on every
+error return, with the same `Close` as below.
 
 **Shutdown and reload (R1-F2, R2-F4, R3-F6, R4-F4).** `Close` marks the
 controller closed, cancels timers and readers, then waits up to
@@ -523,7 +543,8 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   analog-only on that the driver accepted while the reading stays off,
   followed by a second on 10 s later (inside the trust window), is written
   to the driver again; an on within 3 s of a level written through another
-  member of the same output writes nothing and keeps that level; an on
+  member of the same output writes nothing and keeps that level, but is
+  written when the driver read fails in that time; an on
   inside the trust window of an accepted off is written even when the
   reading still shows a positive level. On a light with a separate power
   output, an accepted brightness or colour change restarts a running period
@@ -556,8 +577,10 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   it is picked up at the next poll instead (Q17). — tests with lagging
   fakes.
 - AC7: Off delivery. (a) A rejected expiry write is tried again after
-  min(N, 60 s) until accepted, with one Warn; a newer command in between
-  supersedes it. (b) An accepted off after which the device still reads on
+  min(N, 60 s), repeatedly while the deadline stays, until accepted, with
+  one Warn; a newer command in between supersedes it, and an eligible off
+  reading between a rejected expiry and its retry clears the deadline so no
+  further off is written. (b) An accepted off after which the device still reads on
   past the trust window gets a new full period and a second off at its end
   (Q14); so does a fake that skips writes equal to its stale cache; if reads
   fail for a while after the off, the new period starts at the first
@@ -600,11 +623,12 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   returns anyway and exactly those two writes land later (Q13), and when they
   return they set no deadline and register no revert. A `set_for` paused
   after its write result is published and before it registers its revert,
-  with `Close` run in between, registers nothing and leaves no timer. Failed
-  setup: with an injected push-event emitter that delivers an on command
-  during `Setup` and a later button that fails to resolve, `Setup` returns
-  the error, no expiry of that instance is written afterwards, and a later
-  command through the still-subscribed button writes nothing. GPIO fence,
+  with `Close` run in between, registers nothing and leaves no timer. A reading
+  that returned "on" from the driver before `Close` and is applied after it
+  creates no deadline and no timer. Failed setup: with an injected
+  push-event emitter that delivers an event as soon as it is subscribed, and
+  a later button that fails to resolve, `Setup` returns the error, the
+  emitter was never subscribed and no on or off was written. GPIO fence,
   tested on the GPIO driver with its memory access stubbed: with a pin read
   and a pin write each held just before the access while the bound expires
   and `Close` runs, neither touches the mapping after unmap; both return an
@@ -635,7 +659,10 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   remaining time; both agent tools report the fields; Presto model test
   passes with and without the fields. — handler, agent and `presto/sim`
   tests.
-- AC14: Entry points. Through the daemon's `startServices` with no HomeKit
+- AC14: Entry points. A button with `DisableHomekit` false whose emitter
+  fires at subscription, before HomeKit initialisation and with no PIN
+  configured, does not panic, performs its control action and the device
+  gets its deadline. Through the daemon's `startServices` with no HomeKit
   PIN and a Light and an Outlet whose `DisableHomekit` is false: forced sync
   ticks do not panic, a device found on at start and an outside switch-on get
   a deadline. A command issued through the provider at the first moment the

@@ -669,4 +669,83 @@ Outcome: Blocking findings R8-F1 and R8-F2.
 
 Planner follow-up (2026-11-30): all five findings dispositioned as fixed in r9; none rejected or deferred. r9 goes to Round 9.
 
+## Round 9
+
+Date: 2026-11-30
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r9 @ 511a2fd
+
+### Round 8 follow-up
+
+- **R8-F1 — Resolved for orphaned auto-off callbacks.** Closing the controller on all `Setup` errors cancels the candidate's timers and refuses subsequent managed writes from already-subscribed buttons. An on that completed before the failure remains a separate problem (R9-F1). [plan.md:347](plan.md#L347), [swkit.go:465](../../swkit.go#L465), [swkit.go:470](../../swkit.go#L470), [button.go:120](../../button.go#L120), [cmd/app/main.go:137](../../cmd/app/main.go#L137).
+- **R8-F2 — Resolved for the reported sequence.** Trusted on alone cannot suppress a repeat on after the three-second pending level expires, and a no-op leaves trust unchanged. The pending-level rule still needs the read-error case in R9-F6. [plan.md:192](plan.md#L192), [plan.md:220](plan.md#L220), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:408](../../dimmable_light.go#L408), [drivers/shelly_driver.go:856](../../drivers/shelly_driver.go#L856), [mqtt/mqtt_rpc.go:175](../../mqtt/mqtt_rpc.go#L175).
+- **R8-F3 — Resolved.** The brightness write stays outside the power slot, and r9 now allows a shared Wago mutex to delay expiry. AC4 uses different drivers for the independent-write case. [plan.md:273](plan.md#L273), [plan.md:528](plan.md#L528), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [drivers/wago_driver.go:889](../../drivers/wago_driver.go#L889).
+- **R8-F4 — Resolved.** Registration checks `closed` under the controller mutex used for cancellation, closing the gap where the current timed controller can schedule a revert after its cancellation pass. AC9 puts `Close` in that gap. [plan.md:197](plan.md#L197), [plan.md:601](plan.md#L601), [timed_control.go:66](../../timed_control.go#L66), [timed_control.go:78](../../timed_control.go#L78).
+- **R8-F5 — Partially resolved.** The 30-second window is now a heuristic and the commanded outcome allows a later eligible off reading to disarm. Q10 still gives the Shelly component cache a five-minute upper bound (R9-F5). [plan.md:44](plan.md#L44), [plan.md:83](plan.md#L83), [drivers/shelly_driver.go:282](../../drivers/shelly_driver.go#L282), [drivers/shelly/shelly_device.go:340](../../drivers/shelly/shelly_device.go#L340).
+
+### Findings and dispositions
+
+#### R9-F1 — Blocking — A failed setup can leave a managed load energized without its deadline
+
+The first button subscribes during `Setup` and can finish an on action on a managed outlet before a later button fails resolution. The r9 failure cleanup then cancels the outlet's only deadline. On reload, the old instance has already been closed, and the failed candidate never reaches publication or starts its observer. An outlet dependent on swkit for auto-off can therefore stay on indefinitely even with a responsive driver. Q13 covers a write still in the driver at shutdown. This write completed before cleanup began, and AC9 currently checks that its expiry never writes. [plan.md:347](plan.md#L347), [plan.md:594](plan.md#L594), [swkit.go:433](../../swkit.go#L433), [swkit.go:465](../../swkit.go#L465), [button.go:120](../../button.go#L120), [button.go:155](../../button.go#L155), [cmd/app/main.go:132](../../cmd/app/main.go#L132).
+
+**Suggested fix.** Finish all fallible setup work before any button can dispatch a hardware action. For example, resolve and validate every button before subscribing the first one. Keep the controller close guard for failure cleanup. In AC9, verify that the candidate issues no on in the failed setup case. AC14 can still exercise an event fired at subscription after validation on successful setup.
+
+Disposition: Fixed in r10. Button subscription is split from construction and happens after the last fallible step of `Setup`, so a failed candidate has issued no command; the close-on-error guard stays (AC9).
+
+#### R9-F2 — Major — An early button event can panic before reaching the managed device
+
+The plan counts on button dispatch during `Setup` and supports the daemon without a HomeKit PIN. `NewButton` subscribes immediately, but the event handler accesses `bu.ss` before dispatching the control action whenever the button's `DisableHomekit` is false. `InitHk` creates `bu.ss` later, and the daemon skips HomeKit startup altogether without a PIN. A supported single press in either interval can panic before the power write. A fixture with `DisableHomekit: true` would pass AC14 while missing the default configuration. [plan.md:134](plan.md#L134), [plan.md:315](plan.md#L315), [plan.md:638](plan.md#L638), [button.go:120](../../button.go#L120), [button.go:139](../../button.go#L139), [button.go:182](../../button.go#L182), [cmd/app/main.go:94](../../cmd/app/main.go#L94), [swkit.go:626](../../swkit.go#L626).
+
+**Suggested fix.** Make publishing to the HomeKit button service conditional on synchronized service readiness. Keep device actions available before that service exists. Exercise a default-enabled button before HomeKit initialization and with no PIN.
+
+Disposition: Fixed in r10 as a prerequisite: the button publishes to its HomeKit service only once it exists (atomic pointer) and always runs its control actions (AC14).
+
+#### R9-F3 — Major — Automatic off can race HomeKit callback registration
+
+The observer starts at the end of `Setup`, before accessory initialization. An already-on Wago output can get a one-second deadline and expire while `StartHomeKit` is registering the Light or Outlet callback on that output. The Wago setter reads and calls `onStateUpdate` under the driver mutex, but callback registration assigns it without the mutex. For Shelly, an expiry-triggered status notification can likewise read `onStateUpdate` under `ioMu` while registration assigns it without synchronization. The prerequisites cover cached state and Shelly device pointers, leaving these startup writes and notifications outside the race coverage. [plan.md:134](plan.md#L134), [plan.md:307](plan.md#L307), [cmd/app/main.go:195](../../cmd/app/main.go#L195), [cmd/app/main.go:344](../../cmd/app/main.go#L344), [light.go:71](../../light.go#L71), [outlet.go:76](../../outlet.go#L76), [drivers/wago_driver.go:846](../../drivers/wago_driver.go#L846), [drivers/wago_driver.go:857](../../drivers/wago_driver.go#L857), [drivers/shelly_driver.go:693](../../drivers/shelly_driver.go#L693), [drivers/shelly_driver.go:770](../../drivers/shelly_driver.go#L770).
+
+**Suggested fix.** Include callback publication and lookup in the synchronization prerequisites, or order initialization and automatic writes so these paths cannot overlap. Exercise expiry across the registration boundary with the race detector.
+
+Disposition: Fixed in r10 as a prerequisite: Wago and Shelly register `onStateUpdate` under the mutex their readers hold, with a `-race` test.
+
+#### R9-F4 — Minor — An observer result can create a deadline after shutdown cancellation
+
+The reading rule checks `writing`, `writeSeq` and `trustUntil`. Observation discards reads that return after cancellation. A Wago state read can already have returned on and the observer can be paused before it acquires the controller mutex. `Close` can then set `closed` and cancel timers. If the observer resumes and passes the stated checks, it creates a fresh timer after the cancellation pass. Even if the bounded drain waits for that observer and the callback eventually refuses to write, the timer can retain the closed instance for a full period. [plan.md:242](plan.md#L242), [plan.md:285](plan.md#L285), [plan.md:357](plan.md#L357), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [swkit.go:523](../../swkit.go#L523).
+
+**Suggested fix.** Check shutdown state when applying a read under the same mutex that closes admission. Add a teardown case that pauses after the driver read returns and before its result is applied.
+
+Disposition: Fixed in r10. Applying a reading checks `closed` under the controller mutex (AC9).
+
+#### R9-F5 — Minor — Shelly's component cache has no five-minute freshness bound
+
+Q10 says a healthy old output bit can survive until the next status, with a five-minute bound. The driver only requests a full status after more than five minutes without a device refresh. Partial status updates advance the device-wide timestamp without necessarily touching the output bit. They can keep that bit healthy and postpone the full request indefinitely. Q15 already gives the user the decision about trusting that bit. Q10's bound understates the duration of the assumption. [plan.md:83](plan.md#L83), [plan.md:88](plan.md#L88), [drivers/shelly_driver.go:30](../../drivers/shelly_driver.go#L30), [drivers/shelly_driver.go:282](../../drivers/shelly_driver.go#L282), [drivers/shelly/shelly_device.go:52](../../drivers/shelly/shelly_device.go#L52), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222), [drivers/shelly/shelly_device.go:305](../../drivers/shelly/shelly_device.go#L305), [drivers/shelly/shelly_device.go:340](../../drivers/shelly/shelly_device.go#L340).
+
+**Suggested fix.** Describe the five minutes as the device-wide idle refresh threshold and say that a cached component bit can remain healthy beyond it. Keep the 30-second heuristic and the user decision in Q15.
+
+Disposition: Fixed in r10 by wording in Q10: no five-minute bound is claimed.
+
+#### R9-F6 — Minor — A pending level can suppress an on after a read error
+
+The analog-only no-op rule gives an unconfirmed positive level precedence within three seconds and only explicitly writes on a read error in the fallback. Today's `readLevel` returns a driver error before looking at its pending level, and `setAnalogOnlyLocked` then attempts the requested on. Wago can return a stale-state error within that three-second window, and Shelly can return a health error from a failed write to another component on the same unit. With an active pending level, the r9 ordering can acknowledge and renew an on without attempting the recovery write. [plan.md:220](plan.md#L220), [plan.md:520](plan.md#L520), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:408](../../dimmable_light.go#L408), [drivers/wago_driver.go:874](../../drivers/wago_driver.go#L874), [drivers/shelly/shelly_device.go:52](../../drivers/shelly/shelly_device.go#L52), [drivers/shelly/shelly_device.go:182](../../drivers/shelly/shelly_device.go#L182).
+
+**Suggested fix.** Preserve the existing write-on-read-error behavior even with a pending level. Add that case to AC4 while keeping the shared pending-level behavior for successful lagging reads.
+
+Disposition: Fixed in r10. A failed driver read makes the on write happen even with a pending level, as today (AC4).
+
+#### R9-F7 — Minor — The rejected-expiry guarantee conflicts with the reading rule
+
+The intended outcome promises once-a-minute retries, the write table schedules `min(N, 60 s)`, and AC7(a) says retries continue until accepted. Under the reading table, an eligible off reading clears the scheduled retry. For example, a Wago write can return an error while the cached reading remains usable, and a later successful poll can observe an outside off before the retry. The level-based rule then correctly stops retrying. The current wording would lead a test or implementation to require another off anyway. [plan.md:61](plan.md#L61), [plan.md:195](plan.md#L195), [plan.md:242](plan.md#L242), [plan.md:558](plan.md#L558), [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:839](../../drivers/wago_driver.go#L839).
+
+**Suggested fix.** State the `min(N, 60 s)` cadence consistently and make AC7(a) conditional on the retry deadline remaining active. Cover an eligible off reading between a rejected expiry and its scheduled retry.
+
+Disposition: Fixed in r10 by wording: retries follow min(N, 60 s) while the deadline stays; an eligible off reading ends them (AC7 a).
+
+### Outcome
+
+Outcome: Blocking finding R9-F1.
+
+Planner follow-up (2026-11-30): all seven findings dispositioned as fixed in r10; none rejected or deferred. r10 goes to Round 10.
+
 ## Decisions

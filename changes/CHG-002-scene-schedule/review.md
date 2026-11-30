@@ -490,4 +490,50 @@ Outcome: Blocking finding R8-F1.
 
 Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r9; none rejected or deferred. r9 goes to Round 9.
 
+## Round 9
+
+Date: 2026-11-30\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r9 @ 511a2fd
+
+### Round 8 follow-up
+
+- **R8-F1 — Resolved.** Passing the recorded waiting state across runtime replacement lets the first plausible sample establish the new baseline even below the old mark. AC7(o) checks attempts on both sides of that baseline. `plan.md:259–268,640–643`, `cmd/app/main.go:118–152`.
+- **R8-F2 — Resolved.** A read in either API can race with the recovery sample, and `Next` now honors the recorded waiting state until that sample arrives. AC12 checks the intervening read. `plan.md:344–353,699–701`, `state_provider.go:186–194,252–255`, `server/web_server.go:175–177`, `server/control_server.go:223–231`.
+- **R8-F3 — Resolved.** Q21 discloses partial writes and independent SIGHUP reads on the in-place path, and AC3 checks that a failed fallback leaves memory and revision unchanged and keeps the backup. `plan.md:74,455–464,590–593`, `config_provider.go:185–205,276–286,303–321`, `cmd/app/main.go:69–79,118–123,216–223`.
+- **R8-F4 — Resolved for loss of an explicit ACL.** Copying a source ACL or retaining the inode on fallback preserves that ACL. A replacement can also inherit access that the source lacks. See R9-F1. `plan.md:445–454,593–597`, `config_provider.go:276–286`, `cmd/tui/main.go:73–79`.
+
+### Findings and dispositions
+
+#### R9-F1 — Blocking — Atomic save can give a new reader access to an existing config
+
+The save recipe creates a temporary inode in the target directory and copies the source's extended attributes onto it (`plan.md:419–429,439–454`). On Linux that inode can inherit its own access ACL from a directory default ACL. Take an existing mode-0640 config with no extended ACL and a directory default ACL that grants a named user outside the config's group read access. The source's attribute list has no ACL entry. The inherited named grant can stay effective with mode 0640 because the group mode bits correspond to the ACL mask. After rename that user can read the live config, including `HkPin`. The current `os.WriteFile` updates the existing inode and preserves its access controls. `config_provider.go:276–286`, `swkit.go:46–49`. [Linux acl(5)](https://man7.org/linux/man-pages/man5/acl.5.html#OBJECT_CREATION_AND_DEFAULT_ACLs)
+
+Require private staging and matching access controls before replacement, including removing an inherited access ACL when the source has none. Use Q21's in-place fallback if the saver cannot preserve the source's access controls. Extend AC3 to verify effective access with an explicit source ACL and with an ACL-free source in a directory whose default ACL would give another user access.
+
+**Disposition:** Resolved in r10 by removing atomic replacement from this change (Q21, user-owned): the save stays the in-place write of today, so access to the file cannot change; only the publish order is fixed. The limit R2-F7 raised (a damaged file after a failed write, a reload reading a partial file) is stated in Q21 with its recovery path, the backup.
+
+#### R9-F2 — Major — A large clock correction can hide the actual next attempt
+
+`Next` searches after the old mark for every plausible read below it (`plan.md:344–365,683–685`). The dispatcher resets that mark on its first sample more than 25 hours behind it (`plan.md:224–229,243–251`). For example, with the mark at November 30 08:02, a read at November 28 07:59 before the loop wakes omits a one-time rule due on November 28 at 08:00. The loop can sample at 07:59, reset the mark and attempt that rule on time. Both HTTP handlers can take this read independently, through the provider's scene projection. `state_provider.go:186–194,252–255,590–602`, `server/web_server.go:175–177,215–243`, `server/control_server.go:223–231,257–268`.
+
+Limit the after-old-mark forecast to short rewinds. While a large correction awaits a scheduling sample, report that the next attempt is unavailable until the baseline is reset. Add an AC12 read before and after the reset.
+
+**Disposition:** Fixed in r10. Behind the mark by more than 25 h, `Next` reports no next attempt with a clock-corrected status until the scheduler resets its baseline (AC12).
+
+#### R9-F3 — Major — The symlink permission requirement conflicts with the in-place fallback
+
+Q21 and rollout say that a symlinked config save fails when the daemon cannot write the target directory. The same plan says that every non-Linux save writes in place as today, and that a hard-linked Linux target also uses the in-place path (`plan.md:74,430–438,445–454,482–487,582–597`). Today a write through the link can succeed when the target file and the directory beside the configured link are writable, even if the target's directory is read-only to the process. The standalone TUI accepts the configured path and uses the same provider. `config_provider.go:210–214,276–286,303–320`, `cmd/tui/main.go:23,73–79`.
+
+State whether the directory requirement applies only to replacement or also gates in-place saves. Align Q21, rollout and AC3 with that choice. If fallback keeps today's permissions, cover an in-place save through the link as well as a replacement that fails on the target directory.
+
+**Disposition:** Resolved in r10 with R9-F1: there is no replacement path and no new directory requirement; a save through a symlink behaves as today (AC3).
+
+### Outcome
+
+Outcome: Blocking finding R9-F1.
+
+Planner follow-up (2026-11-30): R9-F2 fixed in r10; R9-F1 and R9-F3 resolved by taking atomic save out of scope, which reopens the residual limit of R2-F7 as a stated, user-owned limit (Q21). None rejected or deferred. r10 goes to Round 10.
+
 ## Decisions
