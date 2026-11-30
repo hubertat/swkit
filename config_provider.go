@@ -271,11 +271,79 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 	return nil
 }
 
-// configFromEditLocked returns a shallow copy of the running SwKit whose
-// editable fields are replaced by config (deep copies, schedule entries
-// normalised). p.sw itself is not modified. Callers must hold p.mu.
-func (p *SwKitConfigProvider) configFromEditLocked(config app.EditableConfig) *SwKit {
-	next := *p.sw
+// swkitConfigFile is the configuration as written to the file: exactly the
+// exported fields of SwKit, with the same names, types and JSON tags
+// (TestSwKitConfigFileMirrorsSwKit keeps the two in step). A save builds
+// one of these field by field instead of copying the live SwKit, whose
+// unexported runtime fields (the ticker, drivers, the scheduler, ...) are
+// written by other goroutines without p.mu; a struct copy would read them
+// all. The marshal goes through a generic map, so the bytes do not depend
+// on the field order here.
+type swkitConfigFile struct {
+	Name string
+
+	Lights         []LightConfig
+	ColorLights    []ColorLightConfig
+	DimmableLights []DimmableLightConfig
+	Outlets        []OutletConfig
+	Buttons        []ButtonConfig
+	Scenes         []SceneConfig
+
+	Location *app.Location `json:",omitempty"`
+
+	HkPin       string
+	HkDirectory string
+	HkAddress   string
+	HkDebug     bool
+
+	SshServer     *SshServerConfig     `json:",omitempty"`
+	WebServer     *WebServerConfig     `json:",omitempty"`
+	ControlServer *ControlServerConfig `json:",omitempty"`
+	Agent         *AgentConfig         `json:",omitempty"`
+
+	Mcp23017   *drivers.McpIO
+	Gpio       *drivers.GpIO
+	Grenton    *drivers.GrentonIO
+	FakeDriver *drivers.MockIoDriver
+	Shelly     *drivers.ShellyIO
+	Wago       *drivers.WagoIO
+}
+
+// configFileOf copies the configuration fields of sw, and only those.
+// Callers must hold p.mu (the editable fields are published under it).
+func configFileOf(sw *SwKit) swkitConfigFile {
+	return swkitConfigFile{
+		Name:           sw.Name,
+		Lights:         sw.Lights,
+		ColorLights:    sw.ColorLights,
+		DimmableLights: sw.DimmableLights,
+		Outlets:        sw.Outlets,
+		Buttons:        sw.Buttons,
+		Scenes:         sw.Scenes,
+		Location:       sw.Location,
+		HkPin:          sw.HkPin,
+		HkDirectory:    sw.HkDirectory,
+		HkAddress:      sw.HkAddress,
+		HkDebug:        sw.HkDebug,
+		SshServer:      sw.SshServer,
+		WebServer:      sw.WebServer,
+		ControlServer:  sw.ControlServer,
+		Agent:          sw.Agent,
+		Mcp23017:       sw.Mcp23017,
+		Gpio:           sw.Gpio,
+		Grenton:        sw.Grenton,
+		FakeDriver:     sw.FakeDriver,
+		Shelly:         sw.Shelly,
+		Wago:           sw.Wago,
+	}
+}
+
+// configFromEditLocked returns the file configuration of the running SwKit
+// with its editable fields replaced by config (deep copies, schedule
+// entries normalised). It reads only configuration fields of p.sw, never
+// its runtime state, and does not modify it. Callers must hold p.mu.
+func (p *SwKitConfigProvider) configFromEditLocked(config app.EditableConfig) *swkitConfigFile {
+	next := configFileOf(p.sw)
 
 	next.Lights = make([]LightConfig, len(config.Lights))
 	for i, l := range config.Lights {
