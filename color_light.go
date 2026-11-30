@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
@@ -25,7 +26,7 @@ type ColorLightConfig struct {
 type ColorLight struct {
 	name           string
 	disableHomekit bool
-	isFaulty       bool
+	isFaulty       atomic.Bool
 
 	onDigitalOut drivers.DigitalOutput
 	rgbwOut      drivers.RgbwOutput
@@ -145,12 +146,12 @@ func (cl *ColorLight) Sync(force bool) (err error) {
 	var briErr error
 	if onErr != nil || rgbwErr != nil || briErr != nil {
 		err = errors.Join(errors.New("failed to get one of ColorLight io values: On, rgbw, Brighntess"), onErr, rgbwErr, briErr)
-		cl.isFaulty = true
+		cl.isFaulty.Store(true)
 		cl.fault.SetValue(characteristic.StatusFaultGeneralFault)
 		return
 	}
 
-	cl.isFaulty = false
+	cl.isFaulty.Store(false)
 	cl.fault.SetValue(characteristic.StatusFaultNoFault)
 
 	cl.hk.Lightbulb.On.SetValue(onState)

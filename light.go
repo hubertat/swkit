@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
@@ -24,7 +25,7 @@ type LightConfig struct {
 type Light struct {
 	name           string
 	disableHomekit bool
-	isFaulty       bool
+	isFaulty       atomic.Bool
 
 	output       drivers.DigitalOutput
 	withCallback bool
@@ -104,17 +105,17 @@ func (li *Light) Sync(force bool) (err error) {
 
 	if li.withCallback && !force {
 		if li.output.IsHealthy() {
-			if li.isFaulty {
+			if li.isFaulty.Load() {
 				li.logger.Debug("light health restored", "light", li.name)
 			}
 			li.fault.SetValue(characteristic.StatusFaultNoFault)
-			li.isFaulty = false
+			li.isFaulty.Store(false)
 		} else {
-			if !li.isFaulty {
+			if !li.isFaulty.Load() {
 				li.logger.Debug("light became faulty", "light", li.name)
 			}
 			li.fault.SetValue(characteristic.StatusFaultGeneralFault)
-			li.isFaulty = true
+			li.isFaulty.Store(true)
 		}
 		return nil
 	}
@@ -126,13 +127,13 @@ func (li *Light) Sync(force bool) (err error) {
 
 	if err != nil {
 		li.fault.SetValue(characteristic.StatusFaultGeneralFault)
-		li.isFaulty = true
+		li.isFaulty.Store(true)
 		li.logger.Debug("sync failed to get state", "light", li.name, "err", err)
 		return errors.Wrap(err, "Sync failed on output.GetState()")
 	}
 
 	li.fault.SetValue(characteristic.StatusFaultNoFault)
-	li.isFaulty = false
+	li.isFaulty.Store(false)
 
 	if onState != li.hk.Lightbulb.On.Value() {
 		li.logger.Debug("sync detected state mismatch, updating homekit", "light", li.name, "hwState", onState, "hkState", li.hk.Lightbulb.On.Value())

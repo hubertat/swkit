@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
@@ -24,7 +25,7 @@ type OutletConfig struct {
 type Outlet struct {
 	name           string
 	disableHomekit bool
-	isFaulty       bool
+	isFaulty       atomic.Bool
 
 	output       drivers.DigitalOutput
 	withCallback bool
@@ -95,16 +96,16 @@ func (ou *Outlet) Sync(force bool) error {
 
 	if ou.withCallback && !force {
 		if ou.output.IsHealthy() {
-			if ou.isFaulty {
+			if ou.isFaulty.Load() {
 				ou.logger.Debug("outlet health restored", "outlet", ou.name)
 			}
-			ou.isFaulty = false
+			ou.isFaulty.Store(false)
 			ou.fault.SetValue(characteristic.StatusFaultNoFault)
 		} else {
-			if !ou.isFaulty {
+			if !ou.isFaulty.Load() {
 				ou.logger.Debug("outlet became faulty", "outlet", ou.name)
 			}
-			ou.isFaulty = true
+			ou.isFaulty.Store(true)
 			ou.fault.SetValue(characteristic.StatusFaultGeneralFault)
 		}
 		return nil
@@ -116,13 +117,13 @@ func (ou *Outlet) Sync(force bool) error {
 	onState, err := ou.output.GetState()
 	if err != nil {
 		ou.fault.SetValue(characteristic.StatusFaultGeneralFault)
-		ou.isFaulty = true
+		ou.isFaulty.Store(true)
 		ou.logger.Debug("sync failed to get state", "outlet", ou.name, "err", err)
 		return errors.Wrap(err, "Sync failed for Outlet, GetState failed")
 	}
 
 	ou.fault.SetValue(characteristic.StatusFaultNoFault)
-	ou.isFaulty = false
+	ou.isFaulty.Store(false)
 
 	if onState != ou.hk.Outlet.On.Value() {
 		ou.logger.Debug("sync detected state mismatch, updating homekit", "outlet", ou.name, "hwState", onState, "hkState", ou.hk.Outlet.On.Value())

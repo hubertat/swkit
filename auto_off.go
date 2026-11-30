@@ -28,18 +28,32 @@ import (
 //
 // Lock order (hard rule):
 //
-//	autoOffEntry.slot → timedController device lock (unmanaged devices only,
-//	never together with a slot) → DimmableLight.cmdMu → leaves
+//	timedController device lock (unmanaged path) → Scene.applyMu →
+//	autoOffEntry.slot → DimmableLight.cmdMu → leaves
 //	leaves: autoOffController.mu → timedController.mu
 //
 // entry.slot serialises everything that writes power to the output or
-// changes its timer (commands, expiry, timed-control operations, touch). It
-// is the only lock held across a driver call. autoOffController.mu and
-// timedController.mu are leaves: held only for short state changes, never
-// across a driver call or while waiting for a slot. The single nesting of
-// the two leaves is revert registration, which reads timedController.closed
-// under autoOffController.mu (registerRevert); timedController.mu is never
-// held while taking autoOffController.mu.
+// changes its timer (commands, expiry, timed-control operations, touch).
+// The per-device timed lock of the unmanaged path is held across that
+// device's SetValue: for a Light or Outlet that is a plain driver write (no
+// slot, it is not a member), but for a scene it is Scene.SetValue, which
+// holds the scene's applyMu and, through the step devices' commands, takes
+// their slots and makes their driver calls. Locks on the left are therefore
+// held across driver calls and across slots; the reverse never happens: a
+// slot holder only calls the member's raw output methods (powerWrite,
+// rawPowerState, rawLevel, writeLevel, rememberLevel, restoreLevel) and the
+// controller's own leaves, never a device's or scene's command path, a
+// timedController device lock or applyMu, so there is no cycle. Within the
+// slot, a driver call holds no lock other than the slot (and those to its
+// left). The cmdMu of an analog-only member is replaced by its slot and is
+// never taken under it.
+//
+// autoOffController.mu and timedController.mu are leaves: held only for
+// short state changes, never across a driver call or while waiting for a
+// slot, and nothing is logged under them. The single nesting of the two
+// leaves is revert registration, which reads timedController.closed under
+// autoOffController.mu (registerRevert); timedController.mu is never held
+// while taking autoOffController.mu.
 
 const (
 	// autoOffTrust is how long swkit trusts its own last accepted write to
@@ -194,8 +208,11 @@ type autoOffController struct {
 	periods  map[autoOffMember]time.Duration
 	inflight int           // slot holders and admitted reads
 	drained  chan struct{} // closed when inflight drops to 0 after Close
-	stopRead context.CancelFunc
-	token    uint64 // revert tokens
+	// closeDone is closed when the first Close has finished its bounded
+	// drain; later Close calls wait on it.
+	closeDone chan struct{}
+	stopRead  context.CancelFunc
+	token     uint64 // revert tokens
 
 	// testHookAfterRead, when set, runs in observe after the driver read
 	// returned and before its result is applied.
@@ -510,13 +527,16 @@ func (c *autoOffController) powerWriteLocked(e *autoOffEntry, kind autoOffWriteK
 
 // noopOnLocked publishes an accepted analog-only "on" that wrote nothing
 // because the light is already on: the deadline is renewed, trust is
-// unchanged (nothing was written, so no reading is kept out).
+// unchanged (nothing was written, so no later reading is kept out). writeSeq
+// is bumped all the same, so a reading whose read started before this
+// decision (and may have sampled "off") cannot clear the fresh deadline.
 func (c *autoOffController) noopOnLocked(e *autoOffEntry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return errAutoOffClosed
 	}
+	e.writeSeq++
 	c.setDeadlineLocked(e, c.now().Add(e.period))
 	return nil
 }
@@ -755,6 +775,25 @@ func (c *autoOffController) expire(e *autoOffEntry, gen uint64) {
 	err := c.withSlot(e, func() error {
 		m := e.members[0]
 		if e.analog {
+			// As a manual off does, remember the current level first, so the
+			// next on restores a level set from outside (wall dimmer, another
+			// member). It is the entry's, so every member remembers it.
+			// Best effort: a read error is ignored. The read is skipped for a
+			// superseded expiry, and admission (closed, timerGen) is checked
+			// again in powerWriteLocked, after the read and immediately before
+			// the setter.
+			c.mu.Lock()
+			current := !c.closed && !e.deadline.IsZero() && e.timerGen == gen
+			c.mu.Unlock()
+			if current {
+				if cur, err := c.effectiveLevelLocked(e, m.(autoOffLevelMember)); err == nil {
+					for _, mm := range e.members {
+						if lm, ok := mm.(autoOffLevelMember); ok {
+							lm.rememberLevel(cur)
+						}
+					}
+				}
+			}
 			return c.levelWriteLocked(e, m.(autoOffLevelMember), autoOffExpiry, gen, e.min, false)
 		}
 		return c.powerWriteLocked(e, autoOffExpiry, gen, false, nil, func() error { return m.powerWrite(false) })
@@ -894,20 +933,28 @@ func (c *autoOffController) observe(ctx context.Context, e *autoOffEntry) {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.doneLocked()
-	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != seq {
+	if err != nil || c.closed || ctx.Err() != nil || e.writing || e.writeSeq != seq ||
+		(e.trustSet && !start.After(e.trustUntil)) {
+		c.mu.Unlock()
 		return
 	}
-	if e.trustSet && !start.After(e.trustUntil) {
-		return
-	}
+	var started, cleared bool
 	switch {
 	case on && e.deadline.IsZero():
 		c.setDeadlineLocked(e, c.now().Add(e.period))
-		c.logger.Debug("auto-off: output read on, timer started", "output", e.output, "period", e.period)
+		started = true
 	case !on && !e.deadline.IsZero():
 		c.clearDeadlineLocked(e)
+		cleared = true
+	}
+	c.mu.Unlock()
+
+	// Logged after unlocking: the controller mutex is a leaf.
+	switch {
+	case started:
+		c.logger.Debug("auto-off: output read on, timer started", "output", e.output, "period", e.period)
+	case cleared:
 		c.logger.Debug("auto-off: output read off, timer cleared", "output", e.output)
 	}
 }
@@ -925,10 +972,16 @@ func (c *autoOffController) Close() {
 	}
 	c.mu.Lock()
 	if c.closed {
+		// A later call waits for the first call's drain (same channel, same
+		// bound), so a caller that closes drivers next never skips it.
+		done := c.closeDone
 		c.mu.Unlock()
+		<-done
 		return
 	}
 	c.closed = true
+	c.closeDone = make(chan struct{})
+	defer close(c.closeDone)
 	for _, e := range c.entries {
 		c.clearDeadlineLocked(e)
 		c.dropRevertLocked(e)

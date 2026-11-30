@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/brutella/hap/accessory"
@@ -60,7 +61,7 @@ var _ Dimmable = (*DimmableLight)(nil)
 type DimmableLight struct {
 	name           string
 	disableHomekit bool
-	isFaulty       bool
+	isFaulty       atomic.Bool
 
 	onOut  drivers.DigitalOutput // nil for an analog-only light
 	briOut drivers.AnalogOutput
@@ -397,12 +398,12 @@ func (dl *DimmableLight) Sync(force bool) (err error) {
 	}
 	if onErr != nil || briErr != nil {
 		err = errors.Join(errors.New("failed to get one of DimmableLight io values: On, Brightness"), onErr, briErr)
-		dl.isFaulty = true
+		dl.isFaulty.Store(true)
 		dl.fault.SetValue(characteristic.StatusFaultGeneralFault)
 		return
 	}
 
-	dl.isFaulty = false
+	dl.isFaulty.Store(false)
 	dl.fault.SetValue(characteristic.StatusFaultNoFault)
 
 	dl.hk.Lightbulb.On.SetValue(onState)

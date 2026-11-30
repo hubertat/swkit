@@ -110,7 +110,9 @@ func (tc *timedController) setValueForManaged(e *autoOffEntry, m autoOffMember, 
 			hook()
 		}
 		if !c.registerRevert(tc, e, dev, revertTo, d) {
-			tc.logger.Debug("timed control: closed, no revert registered", "device", name)
+			// The write landed but the instance closed before the revert
+			// could be registered: the device stays as written.
+			tc.logger.Warn("timed control: instance closing, write applied but no revert registered", "device", name, "state", state, "revertTo", revertTo)
 			return nil
 		}
 		tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
@@ -179,8 +181,8 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	}
 
 	tc.mu.Lock()
-	defer tc.mu.Unlock()
 	if tc.closed {
+		tc.mu.Unlock()
 		tc.logger.Debug("timed control: closed, no revert registered", "device", name)
 		return
 	}
@@ -191,6 +193,7 @@ func (tc *timedController) setValueForDevice(dev Controllable, state bool, d tim
 	token := tc.token
 	cancel := tc.afterFunc(d, func() { tc.fireDeviceRevert(dev, token) })
 	tc.pending[dev] = &pendingRevert{cancel: cancel, revertTo: revertTo, token: token, dev: dev}
+	tc.mu.Unlock()
 
 	tc.logger.Debug("timed control scheduled", "device", name, "state", state, "duration", d, "revertTo", revertTo)
 }

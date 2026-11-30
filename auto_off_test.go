@@ -1151,3 +1151,144 @@ func TestAutoOffCloseIdempotentAndNil(t *testing.T) {
 	h.c.Close()
 	h.c.Close()
 }
+
+// ---- code review fixes ----
+
+// An analog-only "on" that writes nothing still invalidates an overlapping
+// reading: a read that sampled "off" before the outside switch-on and is
+// applied after the no-op must not clear the fresh deadline.
+func TestAutoOffAC4_AnalogNoopOnInvalidatesOverlappingRead(t *testing.T) {
+	h := newAOHarness(t, true)
+	m := h.analog("Lamp", "fake|a_out|1", 0)
+	h.setEntries(aspec(m, 10*sec))
+
+	gate := m.out.BlockNextRead()
+	done := make(chan struct{})
+	go func() { h.observe(m); close(done) }()
+	<-gate.Entered()      // the read sampled "off"
+	m.out.SetHardware(60) // outside switch-on to a positive level
+	h.clk.Advance(1 * sec)
+	m.SetValue(true) // already on: no write, deadline set
+	if n := m.out.Calls(); n != 0 {
+		t.Fatalf("no-op on wrote %d times", n)
+	}
+	h.wantDeadline(m, 11*sec)
+	gate.Release()
+	recv(t, "observe", done)
+	h.wantDeadline(m, 11*sec)
+}
+
+// A second Close waits for the first one's bounded drain instead of
+// returning while a write is still inside the driver.
+func TestAutoOffCloseSecondCallWaitsForDrain(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		name := "write released"
+		if bound {
+			name = "bound expires"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newAOHarness(t, true)
+			m := h.digital("Fan", "fake|d_out|1", false)
+			h.setEntries(dspec(m, 10*sec))
+
+			gate := m.out.BlockNextWrite()
+			go m.SetValue(true)
+			recv(t, "write", gate.Entered())
+
+			first, second := make(chan struct{}), make(chan struct{})
+			go func() { h.c.Close(); close(first) }()
+			waitFor(t, "close wait timer", func() bool { return h.clk.Pending() == 1 })
+			go func() { h.c.Close(); close(second) }()
+			for _, ch := range []chan struct{}{first, second} {
+				select {
+				case <-ch:
+					t.Fatal("Close returned while a write is in flight")
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			if bound {
+				h.clk.Advance(autoOffCloseWait)
+			} else {
+				gate.Release()
+			}
+			recv(t, "first Close", first)
+			recv(t, "second Close", second)
+			gate.Release()
+		})
+	}
+}
+
+// An analog-only expiry remembers the current level before writing the
+// minimum, as a manual off does: a level set from outside (wall dimmer) or
+// through another member is restored by the next on.
+func TestAutoOffAnalogExpiryRemembersLevel(t *testing.T) {
+	t.Run("outside level", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.analog("Lamp", "fake|a_out|1", 0)
+		h.setEntries(aspec(m, 10*sec))
+		m.SetValue(true) // 100
+		h.clk.Advance(5 * sec)
+		m.out.SetHardware(40) // wall dimmer
+		h.clk.Advance(6 * sec)
+		m.SetValue(true)
+		if got, want := h.ahist(m), "100@0s 0@10s 40@11s"; got != want {
+			t.Fatalf("writes = %q, want %q (restores the outside level)", got, want)
+		}
+	})
+	t.Run("other member", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		a := h.analog("A", "fake|a_out|1", 0)
+		b := h.analogOn("B", a.out)
+		h.setEntries(aspec(a, 10*sec), aspec(b, 0))
+		h.c.setLevelPct(b, 50)
+		h.clk.Advance(11 * sec)
+		a.SetValue(true)
+		if got, want := h.ahist(a), "50@0s 0@10s 50@11s"; got != want {
+			t.Fatalf("writes = %q, want %q", got, want)
+		}
+	})
+	t.Run("read error ignored", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.analog("Lamp", "fake|a_out|1", 0)
+		h.setEntries(aspec(m, 10*sec))
+		m.SetValue(true)
+		m.out.SetReadError(errors.New("unreadable"))
+		h.clk.Advance(10 * sec)
+		if got, want := h.ahist(m), "100@0s 0@10s"; got != want {
+			t.Fatalf("writes = %q, want %q", got, want)
+		}
+	})
+	t.Run("close during the read: no setter call", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.analog("Lamp", "fake|a_out|1", 0)
+		h.setEntries(aspec(m, 10*sec))
+		m.SetValue(true)
+		gate := m.out.BlockNextRead()
+		fs := h.clk.TakeDue(10 * sec)
+		done := make(chan struct{})
+		go func() { fs[0](); close(done) }()
+		recv(t, "expiry read", gate.Entered()) // the expiry's level read, inside the slot
+		closed := make(chan struct{})
+		go func() { h.c.Close(); close(closed) }()
+		waitFor(t, "closed", h.isClosed)
+		gate.Release()
+		recv(t, "expiry", done)
+		recv(t, "Close", closed)
+		if got, want := h.ahist(m), "100@0s"; got != want || m.out.Calls() != 1 {
+			t.Fatalf("writes = %q (%d calls), want %q: no setter call after Close", got, m.out.Calls(), want)
+		}
+	})
+	t.Run("superseded expiry reads nothing", func(t *testing.T) {
+		h := newAOHarness(t, true)
+		m := h.analog("Lamp", "fake|a_out|1", 0)
+		h.setEntries(aspec(m, 10*sec))
+		m.SetValue(true)
+		fs := h.clk.TakeDue(10 * sec) // expiry held before the slot
+		m.SetValue(true)              // renewal: the held expiry is superseded
+		reads := m.out.Reads()
+		fs[0]()
+		if m.out.Reads() != reads {
+			t.Fatal("a superseded expiry read the level")
+		}
+	})
+}

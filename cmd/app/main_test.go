@@ -284,10 +284,8 @@ func TestAutoOffAC14_StartServicesNoPin(t *testing.T) {
 }
 
 // AC14: through startServices with a PIN, auto-off enabled (observer
-// running) and a forced sync on the first tick, with provider commands in
-// parallel: nothing panics, -race is clean. (State snapshots are left out:
-// GetState reads the devices' isFaulty flag, which Sync writes unguarded, a
-// race that predates auto-off.)
+// running) and a forced sync on the first tick, with provider commands and
+// state snapshots in parallel: nothing panics, -race is clean.
 func TestAutoOffAC14_StartServicesWithPin(t *testing.T) {
 	sk := loadAutoOffConfig(t)
 	sk.HkPin = "12344321"
@@ -301,6 +299,17 @@ func TestAutoOffAC14_StartServicesWithPin(t *testing.T) {
 			provider.ToggleDevice(i % 2)
 		}
 	}()
+	// State snapshots (GetState reads isFaulty, which Sync writes) while the
+	// sync ticker runs; bounded to the services' lifetime below.
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		start := time.Now()
+		for time.Since(start) < 25*time.Millisecond {
+			_ = provider.GetState()
+		}
+	}()
 	runServicesBriefly(t, sk)
 	<-done
+	<-polled
 }
