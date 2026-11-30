@@ -47,16 +47,17 @@ type Event struct {
 // false) when the sun does not cross the altitude in that direction in the
 // interval: polar day or night, or the first or last day of a polar season.
 //
-// Which interval a crossing belongs to is decided by the crossing itself, to
-// a millisecond, before any rounding: the first millisecond (on the lattice
-// of the Unix epoch) at which the sun is at or above (upward) or below
-// (downward) the altitude must lie in [dayStart, dayEnd). So consecutive
-// intervals never report one crossing twice or lose it, and a crossing just
-// before dayEnd belongs to this interval. The reported instant is resolved to
-// one second: the first whole second on the far side of the crossing, or,
-// when that second is dayEnd or later, the whole second just before the
-// crossing, so the instant always lies in the interval. When an interval
-// contains more than one crossing in a direction, the first is returned.
+// Which interval a crossing belongs to is decided by the crossing itself,
+// before any rounding: near a bound, by the sign of the altitude function at
+// the bound (see place). A crossing strictly inside [dayStart, dayEnd)
+// belongs to it however close to dayEnd it is; one exactly at dayStart
+// belongs to it and one exactly at dayEnd to the next interval. So
+// consecutive intervals never report one crossing twice or lose it. The
+// reported instant is resolved to one second and always lies in the
+// interval: the first whole second on the far side of the crossing, or,
+// when that second is dayEnd or later, the last whole second before dayEnd.
+// When an interval contains more than one crossing in a direction, the
+// first is returned.
 func Crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64) (up, down Event) {
 	return crossings(dayStart, dayEnd, lat, lon, altitude, true)
 }
@@ -154,6 +155,16 @@ func crossings(dayStart, dayEnd time.Time, lat, lon, altitude float64, refine bo
 // says, hi on the other) and decides whether it belongs to [dayStart,
 // dayEnd). It returns the reported instant (see Crossings) and true when it
 // does.
+//
+// When the one-second bracket straddles a bound, membership is decided by
+// the sign of the altitude function at the bound itself, never by a rounded
+// instant: an upward crossing (the first instant at or above the altitude)
+// lies before a bound exactly when the function is already strictly above
+// there, a downward one (the first instant below) exactly when it is
+// already below. So a crossing strictly inside the interval belongs to it
+// however close to dayEnd it is, one exactly at dayStart belongs to it, one
+// exactly at dayEnd belongs to the next interval, and adjacent intervals
+// apply the same test at their shared bound.
 func place(lo, hi time.Time, loAbove bool, dayStart, dayEnd time.Time, f func(time.Time) float64) (time.Time, bool) {
 	lo, hi = bisectRoot(lo, hi, loAbove, f, time.Second)
 	if !lo.Before(dayStart) && hi.Before(dayEnd) {
@@ -162,17 +173,28 @@ func place(lo, hi time.Time, loAbove bool, dayStart, dayEnd time.Time, f func(ti
 	if !lo.Before(dayEnd) || hi.Before(dayStart) {
 		return time.Time{}, false // clearly outside
 	}
-	// The bracket straddles a bound: decide by the first millisecond on the
-	// far side.
-	_, r := bisectRoot(lo, hi, loAbove, f, time.Millisecond)
-	if r.Before(dayStart) || !r.Before(dayEnd) {
-		return time.Time{}, false
+	upward := !loAbove
+	crossedBy := func(t time.Time) bool {
+		if v := f(t); upward {
+			return v > 0
+		} else {
+			return v < 0
+		}
 	}
-	if hi.Before(dayEnd) {
-		return hi, true
+	if lo.Before(dayStart) && crossedBy(dayStart) {
+		return time.Time{}, false // crossed before dayStart
 	}
-	if s := r.Truncate(time.Second); !s.Before(dayStart) {
-		return s, true
+	if !hi.Before(dayEnd) && !crossedBy(dayEnd) {
+		return time.Time{}, false // not crossed before dayEnd
+	}
+	// An instant in the interval: the first whole second on the far side,
+	// or the last whole second before dayEnd when that is dayEnd or later.
+	r := hi
+	if !r.Before(dayEnd) {
+		r = ceilSecond(dayEnd).Add(-time.Second)
+	}
+	if r.Before(dayStart) {
+		r = dayStart
 	}
 	return r, true
 }
