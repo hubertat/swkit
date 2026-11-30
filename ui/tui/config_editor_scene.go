@@ -489,12 +489,64 @@ func (ce *ConfigEditor) viewEditScene(theme Theme) string {
 	}
 	for i, st := range scene.States {
 		fields = append(fields, ce.renderSceneStateRow(theme, st, sceneStateFieldOffset+i))
+		fields = append(fields, ce.renderStateScheduleLines(theme, st, "      ")...)
 	}
 
 	content := strings.Join(fields, "\n")
 	result := theme.Box.Width(55).Render(content)
 	result += ce.viewStatus(theme)
 	return result
+}
+
+// SetScheduleInfo updates the scene scheduler's status and whether the
+// scenes' next times are forecasts (a program that does not run schedules),
+// shown read-only on the scene screen.
+func (ce *ConfigEditor) SetScheduleInfo(status string, forecastOnly bool) {
+	ce.scheduleStatus = status
+	ce.scheduleForecastOnly = forecastOnly
+}
+
+// renderStateScheduleLines lists a state's schedule entries, read-only
+// (they are edited in the web Scene Studio; a TUI save keeps them).
+func (ce *ConfigEditor) renderStateScheduleLines(theme Theme, st app.SceneStateEditConfig, indent string) []string {
+	var lines []string
+	for _, e := range st.Schedules {
+		lines = append(lines, indent+theme.Muted.Render("at ")+theme.Secondary.Render(scheduleEntryText(e)))
+	}
+	return lines
+}
+
+// renderSceneScheduleInfo is the scene's next scheduled change from the
+// live state (the runtime next attempt in the daemon, a forecast in the
+// standalone TUI) and the scheduler status when it is not running normally.
+// Nothing for a scene with no schedules.
+func (ce *ConfigEditor) renderSceneScheduleInfo(theme Theme, scene *app.SceneEditConfig) []string {
+	has := false
+	for _, st := range scene.States {
+		if len(st.Schedules) > 0 {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return nil
+	}
+	label := "Next scheduled: "
+	if ce.scheduleForecastOnly {
+		label = "Next (forecast): "
+	}
+	next := theme.Muted.Render("none")
+	for _, d := range ce.deviceStates {
+		if d.Type == app.DeviceTypeScene && d.Name == scene.Name && !d.SceneNextScheduleAt.IsZero() {
+			next = theme.Primary.Render(d.ScheduleNextStateName()) + " " + formatScheduleNext(d.SceneNextScheduleAt, time.Now())
+			break
+		}
+	}
+	lines := []string{"  " + theme.Secondary.Render(label) + next}
+	if ce.scheduleStatus != "" {
+		lines = append(lines, "  "+theme.Secondary.Render("Schedules: ")+theme.Error.Render(ce.scheduleStatus))
+	}
+	return lines
 }
 
 // renderSceneSettings shows the scene's device list (field 1; Enter opens
@@ -513,10 +565,10 @@ func (ce *ConfigEditor) renderSceneSettings(theme Theme, scene *app.SceneEditCon
 	if scene.ToggleTimeoutSeconds > 0 {
 		timeout = theme.Primary.Render(app.FormatStepDelay(time.Duration(scene.ToggleTimeoutSeconds) * time.Second))
 	}
-	return []string{
+	return append([]string{
 		prefix + theme.Secondary.Render("Devices: ") + devices,
 		"  " + theme.Secondary.Render("Back to off after: ") + timeout,
-	}
+	}, ce.renderSceneScheduleInfo(theme, scene)...)
 }
 
 // viewSceneDevices renders the scene device checklist. The candidate rows
@@ -607,6 +659,12 @@ func (ce *ConfigEditor) viewEditSceneState(theme Theme) string {
 	}
 	for i, act := range state.Actions {
 		fields = append(fields, ce.renderSceneAction(theme, act, 1+i))
+	}
+
+	if len(state.Schedules) > 0 {
+		fields = append(fields, "", theme.BoxTitle.Render("Schedules"))
+		fields = append(fields, ce.renderStateScheduleLines(theme, state, "  ")...)
+		fields = append(fields, theme.Muted.Render("  Edit schedules in the web Scene Studio."))
 	}
 
 	content := strings.Join(fields, "\n")

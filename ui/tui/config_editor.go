@@ -186,6 +186,10 @@ type ConfigEditor struct {
 	wizardDeviceCursor     int
 	wizardEventCursor      int
 	deviceStates           []app.DeviceState // updated by SetDeviceStates()
+	// Scene scheduler status and whether next times are forecasts
+	// (app.AppState.ScheduleStatus / ScheduleForecastOnly); SetScheduleInfo.
+	scheduleStatus       string
+	scheduleForecastOnly bool
 
 	// Clear dialog state
 	clearCursor int         // cursor for clear option selection
