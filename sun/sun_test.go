@@ -1,0 +1,183 @@
+package sun
+
+import (
+	"testing"
+	"time"
+	_ "time/tzdata" // zone rules for the site-local civil days, on any host
+)
+
+// civilDay returns the bounds of a local civil date (no DST transition falls
+// at midnight in the zones used here).
+func civilDay(t *testing.T, zone string, y int, m time.Month, d int) (time.Time, time.Time) {
+	t.Helper()
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatalf("load %s: %v", zone, err)
+	}
+	return time.Date(y, m, d, 0, 0, 0, 0, loc), time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+}
+
+func utc(y int, m time.Month, d, hh, mm int) time.Time {
+	return time.Date(y, m, d, hh, mm, 0, 0, time.UTC)
+}
+
+// TestReferenceVectors checks sunrise and sunset against the published NOAA
+// and USNO outputs listed in changes/CHG-002-scene-schedule/research.md §1,
+// within ±60 s (the sources are rounded to the minute).
+func TestReferenceVectors(t *testing.T) {
+	const tolerance = 60 * time.Second
+	cases := []struct {
+		name      string
+		zone      string
+		date      [3]int
+		lat, lon  float64
+		rise, set time.Time
+	}{
+		{"NOAA UK 2024-02-29", "Europe/London", [3]int{2024, 2, 29}, 52.917, -3.583, utc(2024, 2, 29, 7, 3), utc(2024, 2, 29, 17, 52)},
+		{"NOAA UK 2024-03-20", "Europe/London", [3]int{2024, 3, 20}, 52.917, -3.583, utc(2024, 3, 20, 6, 16), utc(2024, 3, 20, 18, 28)},
+		{"NOAA UK 2024-06-21", "Europe/London", [3]int{2024, 6, 21}, 52.917, -3.583, utc(2024, 6, 21, 3, 49), utc(2024, 6, 21, 20, 44)},
+		{"NOAA UK 2024-09-22", "Europe/London", [3]int{2024, 9, 22}, 52.917, -3.583, utc(2024, 9, 22, 6, 1), utc(2024, 9, 22, 18, 12)},
+		{"NOAA UK 2024-12-21", "Europe/London", [3]int{2024, 12, 21}, 52.917, -3.583, utc(2024, 12, 21, 8, 25), utc(2024, 12, 21, 16, 0)},
+		{"NOAA London 2026-06-21", "Europe/London", [3]int{2026, 6, 21}, 51.5074, -0.1278, utc(2026, 6, 21, 3, 43), utc(2026, 6, 21, 20, 22)},
+		{"NOAA Honolulu 2025-06-21", "Pacific/Honolulu", [3]int{2025, 6, 21}, 21.3, -157.85, utc(2025, 6, 21, 15, 50), utc(2025, 6, 22, 5, 16)},
+		{"USNO Norway 2006-03-20", "Europe/Oslo", [3]int{2006, 3, 20}, 60 + 47.0/60, 9 + 3.0/60, utc(2006, 3, 20, 5, 26), utc(2006, 3, 20, 17, 38)},
+		{"USNO Norway 2006-06-21", "Europe/Oslo", [3]int{2006, 6, 21}, 60 + 47.0/60, 9 + 3.0/60, utc(2006, 6, 21, 1, 50), utc(2006, 6, 21, 21, 1)},
+		{"USNO Norway 2006-12-21", "Europe/Oslo", [3]int{2006, 12, 21}, 60 + 47.0/60, 9 + 3.0/60, utc(2006, 12, 21, 8, 34), utc(2006, 12, 21, 14, 10)},
+		{"USNO Florida 2025-01-21", "America/New_York", [3]int{2025, 1, 21}, 29 + 50.0/60, -(82 + 37.0/60), utc(2025, 1, 21, 12, 25), utc(2025, 1, 21, 22, 59)},
+	}
+	for _, c := range cases {
+		start, end := civilDay(t, c.zone, c.date[0], time.Month(c.date[1]), c.date[2])
+		up, down := Crossings(start, end, c.lat, c.lon, SunriseAltitude)
+		if !up.OK || !down.OK {
+			t.Errorf("%s: missing event: sunrise %v, sunset %v", c.name, up.OK, down.OK)
+			continue
+		}
+		dr, ds := up.Time.Sub(c.rise), down.Time.Sub(c.set)
+		t.Logf("%s: sunrise %s (error %+.0fs), sunset %s (error %+.0fs)",
+			c.name, up.Time.UTC().Format("15:04:05"), dr.Seconds(), down.Time.UTC().Format("15:04:05"), ds.Seconds())
+		if dr.Abs() > tolerance {
+			t.Errorf("%s: sunrise %s, want %s ±60s", c.name, up.Time.UTC(), c.rise)
+		}
+		if ds.Abs() > tolerance {
+			t.Errorf("%s: sunset %s, want %s ±60s", c.name, down.Time.UTC(), c.set)
+		}
+	}
+}
+
+// TestPolarDays: Tromsø has no sunrise or sunset at either solstice, no civil
+// twilight crossing at midsummer, and both dawn and dusk at midwinter.
+func TestPolarDays(t *testing.T) {
+	const lat, lon = 69.6492, 18.9553
+	for _, d := range []time.Month{time.June, time.December} {
+		start, end := civilDay(t, "Europe/Oslo", 2026, d, 21)
+		up, down := Crossings(start, end, lat, lon, SunriseAltitude)
+		if up.OK || down.OK {
+			t.Errorf("Tromsø 2026-%02d-21: sunrise %v %v, sunset %v %v; want none", d, up.OK, up.Time, down.OK, down.Time)
+		}
+		dawn, dusk := Crossings(start, end, lat, lon, CivilTwilightAltitude)
+		wantTwilight := d == time.December
+		if dawn.OK != wantTwilight || dusk.OK != wantTwilight {
+			t.Errorf("Tromsø 2026-%02d-21: dawn %v, dusk %v; want %v", d, dawn.OK, dusk.OK, wantTwilight)
+		}
+		if wantTwilight && !dawn.Time.Before(dusk.Time) {
+			t.Errorf("Tromsø December: dawn %s not before dusk %s", dawn.Time, dusk.Time)
+		}
+	}
+	// Polar day is above the threshold, polar night below.
+	if a := Altitude(time.Date(2026, 6, 21, 0, 0, 0, 0, time.UTC), lat, lon); a <= SunriseAltitude {
+		t.Errorf("Tromsø midsummer midnight altitude %.2f, want above the horizon", a)
+	}
+	if a := Altitude(time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC), lat, lon); a >= SunriseAltitude {
+		t.Errorf("Tromsø midwinter noon altitude %.2f, want below the horizon", a)
+	}
+}
+
+// TestGrazingDay: just inside the polar circle the winter-solstice sun clears
+// the horizon for a few minutes around noon, entirely between two 15-minute
+// grid samples. Extremum refinement finds both crossings; a grid-only search
+// does not.
+func TestGrazingDay(t *testing.T) {
+	const lat, lon = 67.393, 1.5
+	start, end := utc(2026, 12, 21, 0, 0), utc(2026, 12, 22, 0, 0)
+	up, down := Crossings(start, end, lat, lon, SunriseAltitude)
+	if !up.OK || !down.OK {
+		t.Fatalf("grazing day: sunrise %v, sunset %v; want both", up.OK, down.OK)
+	}
+	t.Logf("grazing day: sunrise %s, sunset %s UTC", up.Time.Format("15:04:05"), down.Time.Format("15:04:05"))
+	if d := up.Time.Sub(utc(2026, 12, 21, 11, 48)).Abs(); d > 2*time.Minute {
+		t.Errorf("grazing sunrise %s, want about 11:48 UTC", up.Time)
+	}
+	if d := down.Time.Sub(utc(2026, 12, 21, 11, 56)).Abs(); d > 2*time.Minute {
+		t.Errorf("grazing sunset %s, want about 11:56 UTC", down.Time)
+	}
+	if up.Time.Truncate(gridStep) != down.Time.Truncate(gridStep) {
+		t.Fatalf("test premise: both crossings should fall between the same grid samples")
+	}
+	gu, gd := crossings(start, end, lat, lon, SunriseAltitude, false)
+	if gu.OK || gd.OK {
+		t.Errorf("grid-only search unexpectedly found the grazing crossings")
+	}
+}
+
+// TestBoundaryAttribution: a crossing that resolves exactly to the end of one
+// interval is reported by the next interval only, at its start.
+func TestBoundaryAttribution(t *testing.T) {
+	const lat, lon = 52.2297, 21.0122
+	_, set := Crossings(utc(2026, 11, 30, 0, 0), utc(2026, 12, 1, 0, 0), lat, lon, SunriseAltitude)
+	if !set.OK {
+		t.Fatal("no sunset in Warsaw")
+	}
+	b := set.Time
+	if _, d := Crossings(b.Add(-6*time.Hour), b, lat, lon, SunriseAltitude); d.OK {
+		t.Errorf("interval ending at the crossing reported it at %s", d.Time)
+	}
+	if _, d := Crossings(b, b.Add(6*time.Hour), lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b) {
+		t.Errorf("interval starting at the crossing: got %v %s, want %s", d.OK, d.Time, b)
+	}
+	// Moving the boundary one second either way moves the crossing with it.
+	if _, d := Crossings(b.Add(-6*time.Hour), b.Add(time.Second), lat, lon, SunriseAltitude); !d.OK || !d.Time.Equal(b) {
+		t.Errorf("interval ending one second after the crossing: got %v %s", d.OK, d.Time)
+	}
+	if _, d := Crossings(b.Add(time.Second), b.Add(6*time.Hour), lat, lon, SunriseAltitude); d.OK {
+		t.Errorf("interval starting one second after the crossing reported %s", d.Time)
+	}
+}
+
+// TestFirstCrossingPerDirection: over a 48-hour interval the first sunrise and
+// sunset are reported.
+func TestFirstCrossingPerDirection(t *testing.T) {
+	const lat, lon = 52.2297, 21.0122
+	start := utc(2026, 11, 30, 0, 0)
+	up1, down1 := Crossings(start, start.Add(24*time.Hour), lat, lon, SunriseAltitude)
+	up2, down2 := Crossings(start, start.Add(48*time.Hour), lat, lon, SunriseAltitude)
+	if !up2.Time.Equal(up1.Time) || !down2.Time.Equal(down1.Time) {
+		t.Errorf("48h interval: got %s/%s, want first-day %s/%s", up2.Time, down2.Time, up1.Time, down1.Time)
+	}
+}
+
+// TestTwilightOrdering: civil dawn precedes sunrise and dusk follows sunset by
+// roughly 40-50 minutes in Warsaw.
+func TestTwilightOrdering(t *testing.T) {
+	const lat, lon = 52.2297, 21.0122
+	start, end := civilDay(t, "Europe/Warsaw", 2026, 6, 21)
+	rise, set := Crossings(start, end, lat, lon, SunriseAltitude)
+	dawn, dusk := Crossings(start, end, lat, lon, CivilTwilightAltitude)
+	if !rise.OK || !set.OK || !dawn.OK || !dusk.OK {
+		t.Fatal("missing events in Warsaw at midsummer")
+	}
+	for name, d := range map[string]time.Duration{"dawn": rise.Time.Sub(dawn.Time), "dusk": dusk.Time.Sub(set.Time)} {
+		if d < 35*time.Minute || d > 60*time.Minute {
+			t.Errorf("%s gap %s, want 35-60 min", name, d)
+		}
+	}
+}
+
+func TestEmptyInterval(t *testing.T) {
+	s := utc(2026, 1, 1, 0, 0)
+	if up, down := Crossings(s, s, 52, 21, SunriseAltitude); up.OK || down.OK {
+		t.Error("empty interval reported a crossing")
+	}
+	if up, down := Crossings(s, s.Add(-time.Hour), 52, 21, SunriseAltitude); up.OK || down.OK {
+		t.Error("reversed interval reported a crossing")
+	}
+}
