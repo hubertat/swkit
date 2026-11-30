@@ -37,5 +37,22 @@ func (sw *SwKit) Preflight() error {
 		checkAutoOff("outlet", c.Name, c.AutoOffSeconds)
 	}
 
+	// Scene schedules and the Location (CHG-002): the rules the editors
+	// apply (app.ValidateSchedules). A sun-relative entry needs a Location.
+	errs = append(errs, app.ValidateSchedules(scheduleScenesOf(sw.Scenes), sw.Location)...)
+
 	return errors.Join(errs...)
+}
+
+// scheduleScenesOf is the schedule-relevant view of the runtime scene config.
+func scheduleScenesOf(scenes []SceneConfig) []app.ScheduleScene {
+	out := make([]app.ScheduleScene, 0, len(scenes))
+	for _, s := range scenes {
+		sc := app.ScheduleScene{Name: s.Name}
+		for _, st := range s.States {
+			sc.States = append(sc.States, app.ScheduleState{Name: st.Name, Schedules: st.Schedules})
+		}
+		out = append(out, sc)
+	}
+	return out
 }

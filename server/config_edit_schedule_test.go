@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hubertat/swkit/app"
@@ -75,5 +76,32 @@ func TestConfigEditAC13_SchedulesAndLocationAccepted(t *testing.T) {
 	}
 	if e := s.Scenes[0].States[1].Schedules[1]; e.Date != "12-24" {
 		t.Errorf("saved entry = %+v", e)
+	}
+}
+
+// AC1 (editor): an invalid schedule or Location is a 400 with the shared
+// validator's message, and nothing is saved.
+func TestConfigEditAC1_InvalidScheduleRejected(t *testing.T) {
+	provider := &fakeSavingConfigProvider{cfg: scheduleFixtureConfig()}
+	ws := newConfigEditTestServer(t, baseFixtureState(), provider)
+	for _, tc := range []struct{ schedules, location, want string }{
+		{`[{"At":"25:00"}]`, ``, `scene \"Porch\" state \"Off\" schedule #1 (\"25:00\")`},
+		{`[{"At":"06:00","Days":[]}]`, ``, `Days is empty`},
+		{`[{"At":"sunset"}]`, ``, `needs the controller's Location`},
+		{`[{"At":"06:00"}]`, `,"Location":{"Latitude":52}`, `Location.Longitude is missing`},
+	} {
+		body := `{"revision":"` + provider.Revision() + `","config":{` +
+			`"Lights":[{"Name":"Living Room","DigitalOutName":"gpio|d_out|5","DisableHomekit":false}],` +
+			`"Scenes":[{"Name":"Porch","Devices":["Living Room"],"States":[` +
+			`{"Name":"Off","Actions":["off:Living Room"],"Schedules":` + tc.schedules + `}]}]` + tc.location + `}}`
+		calls := provider.saveCalls
+		code, resp := doConfigEditPost(t, ws, body)
+		raw, _ := json.Marshal(resp.Errors)
+		if code != 400 || !strings.Contains(string(raw), tc.want) {
+			t.Errorf("%s: status %d errors %s, want 400 with %s", tc.schedules, code, raw, tc.want)
+		}
+		if provider.saveCalls != calls {
+			t.Errorf("%s: rejected config was saved", tc.schedules)
+		}
 	}
 }

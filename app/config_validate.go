@@ -398,6 +398,13 @@ func ValidateEditableConfig(cfg EditableConfig, state AppState) []string {
 		}
 	}
 
+	// ---- Scene schedules and the Location (CHG-002) ----
+	// The same rules as SwKit.Preflight; messages name scene, state and
+	// entry, or the Location field.
+	for _, err := range ValidateSchedules(cfg.ScheduleScenes(), cfg.Location) {
+		errs = append(errs, err.Error())
+	}
+
 	return errs
 }
 
