@@ -1,8 +1,13 @@
 package swkit
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"sync"
 	"testing"
+
+	"github.com/charmbracelet/log"
 )
 
 // Regression tests for the CHG-001 confirmation review (new findings 1-7 and
@@ -192,5 +197,80 @@ func TestAutoOffConfirmReview3_UnhashableWrapperOfMember(t *testing.T) {
 	r.clk.Advance(5 * sec)
 	if on, _ := dl.GetState(); on {
 		t.Fatal("the revert did not switch the light off")
+	}
+}
+
+// ---- finding 4: unmanaged analog timed admission at the write boundary ----
+
+// rangeBlockingAnalog is a custom AnalogOutput whose GetMinMax can be made to
+// block: once armed, the n-th call from then on waits for the gate.
+type rangeBlockingAnalog struct {
+	*fakeAnalogOutput
+	mu   sync.Mutex
+	left int // calls until the blocking one; 0 = not armed
+	gate *fakeGate
+}
+
+func (a *rangeBlockingAnalog) GetMinMax() (int, int) {
+	a.mu.Lock()
+	var g *fakeGate
+	if a.left > 0 {
+		a.left--
+		if a.left == 0 {
+			g = a.gate
+		}
+	}
+	a.mu.Unlock()
+	if g != nil {
+		close(g.entered)
+		<-g.release
+	}
+	return a.fakeAnalogOutput.GetMinMax()
+}
+
+// blockNthRange arms the n-th GetMinMax call from now to block.
+func (a *rangeBlockingAnalog) blockNthRange(n int) *fakeGate {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.gate, a.left = newFakeGate(), n
+	return a.gate
+}
+
+// The reviewer's scenario: an analog-only dimmer without an auto-off entry
+// at 65. A timed off reads the prior state (level and range), reads the
+// level again under cmdMu (and the range, to remember it), then reads the
+// range once more to compute its target; that third range read blocks while
+// the timed controller closes. The command
+// returns the closure error, makes no setter call, leaves the output at 65
+// and leaves the pending-level bookkeeping as it was.
+func TestAutoOffConfirmReview4_UnmanagedAnalogAdmissionAtWrite(t *testing.T) {
+	out := &rangeBlockingAnalog{fakeAnalogOutput: newFakeAnalogOutput("1", 0, 100, 65)}
+	dl := NewDimmableLight(DimmableLightConfig{Name: "A", AnalogOutName: "x|a_out|1"}, nil, out, log.New(io.Discard))
+	tc := newTimedController(log.New(io.Discard))
+
+	dl.levelMu.Lock()
+	pendingBefore := dl.pending
+	dl.levelMu.Unlock()
+	gate := out.blockNthRange(3) // 1: prior state; 2: readLevel remembering 65; 3: the target's range
+	defer gate.Release()
+	res := make(chan error, 1)
+	go func() { res <- tc.SetValueFor(dl, false, 10*sec) }()
+	recv(t, "range read", gate.Entered())
+	tc.Close()
+	gate.Release()
+	if err := recv(t, "request", res); !errors.Is(err, errTimedClosed) {
+		t.Fatalf("SetValueFor = %v, want errTimedClosed", err)
+	}
+	if n := len(out.Writes()); n != 0 {
+		t.Fatalf("%d setter calls after Close, want 0", n)
+	}
+	if got := out.Hardware(); got != 65 {
+		t.Fatalf("output = %d, want 65", got)
+	}
+	dl.levelMu.Lock()
+	pendingAfter := dl.pending
+	dl.levelMu.Unlock()
+	if pendingAfter != pendingBefore {
+		t.Fatalf("pending level = %+v, want unchanged %+v", pendingAfter, pendingBefore)
 	}
 }

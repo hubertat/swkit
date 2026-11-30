@@ -517,11 +517,13 @@ func (dl *DimmableLight) setValue(state bool) error {
 
 // setValueAdmitted is setValue with an admission check for timed control on
 // a device without an auto-off entry (timedController.dispatch). An analog-only
-// command reads the level under cmdMu before it writes, so a timed
-// controller closed during that wait or read must still be able to refuse
-// the write: admit runs after cmdMu is held and the level is read,
-// immediately before the setter, and its error is returned with no setter
-// call. admit is nil for ordinary commands.
+// command reads the level under cmdMu and the output's range before it
+// writes, so a timed controller closed during that wait or those reads must
+// still be able to refuse the write: admit runs at the write boundary, after
+// the level and range are read and the target computed, immediately before
+// the setter (setAnalogOnlyLocked); its error is returned with no setter
+// call and the pending-level bookkeeping untouched. admit is nil for
+// ordinary commands.
 func (dl *DimmableLight) setValueAdmitted(state bool, admit func() error) error {
 	dl.logger.Debug("setting dimmable light value", "dimmableLight", dl.name, "state", state)
 	if handled, err := dl.autoOff.setPower(dl, state); handled {
@@ -541,13 +543,7 @@ func (dl *DimmableLight) setValueAdmitted(state bool, admit func() error) error 
 	dl.cmdMu.Lock()
 	defer dl.cmdMu.Unlock()
 	current, err := dl.readLevel(true)
-	if admit != nil {
-		if err := admit(); err != nil {
-			return err
-		}
-	}
-	dl.setAnalogOnlyLocked(state, current, err)
-	return nil
+	return dl.setAnalogOnlyLocked(state, current, err, admit)
 }
 
 // setAnalogOnlyLocked switches an analog-only light given its current level
@@ -555,19 +551,36 @@ func (dl *DimmableLight) setValueAdmitted(state bool, admit func() error) error 
 // level comes from readLevel, not briOut.GetState: right after an earlier
 // command the driver may still report the old level, which would both skip a
 // needed switch-on and overwrite the newer remembered level.
-func (dl *DimmableLight) setAnalogOnlyLocked(state bool, current int, readErr error) {
+//
+// admit (nil = none) is the admission check of a timed command
+// (setValueAdmitted): it runs once the outcome is decided, after every read
+// and immediately before writeLevel records the pending level and calls the
+// setter; its error is returned with nothing written or recorded. Driver
+// write errors are logged, not returned.
+func (dl *DimmableLight) setAnalogOnlyLocked(state bool, current int, readErr error, admit func() error) error {
 	min, _ := dl.briOut.GetMinMax()
 	target := min
+	write := true
 	if state {
 		if readErr == nil && dl.isOnLevel(current) {
-			return // already on: keep the current level
+			write = false // already on: keep the current level
+		} else {
+			target = dl.restoreLevel()
 		}
-		target = dl.restoreLevel()
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
+	}
+	if !write {
+		return nil
 	}
 	dl.logger.Debug("setting analog-only dimmable light level", "dimmableLight", dl.name, "state", state, "native", target)
 	if err := dl.writeLevel(target, false); err != nil {
 		dl.logger.Error("failed to set dimmable light on state", "dimmableLight", dl.name, "err", err)
 	}
+	return nil
 }
 
 func (dl *DimmableLight) Toggle() {
@@ -591,8 +604,7 @@ func (dl *DimmableLight) toggle() error {
 			return nil
 		}
 		dl.logger.Debug("toggling dimmable light", "dimmableLight", dl.name, "oldState", dl.isOnLevel(current), "newState", !dl.isOnLevel(current))
-		dl.setAnalogOnlyLocked(!dl.isOnLevel(current), current, nil)
-		return nil
+		return dl.setAnalogOnlyLocked(!dl.isOnLevel(current), current, nil, nil)
 	}
 	currentState, err := dl.GetState()
 	if err == nil {
