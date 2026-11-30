@@ -82,6 +82,61 @@ Limits:
 
 Rollout: nothing changes until a period is configured; a timer takes effect at the next start or reload. Rolling back to an older binary ignores `AutoOffSeconds` and an editor save with it drops the field; every save writes a timestamped backup next to the config, restore from that after rolling forward again. Upgrade the daemon and the standalone TUI together.
 
+### scene schedules
+
+A scene state can switch on its own at a set time. Add `Schedules` to the state that should be selected; each entry is one trigger:
+
+```json
+{
+  "Location": { "Latitude": 52.2297, "Longitude": 21.0122 },
+  "Scenes": [
+    {
+      "Name": "Porch",
+      "Devices": ["Porch lamp"],
+      "States": [
+        { "Name": "Off", "Actions": ["off:Porch lamp"],
+          "Schedules": [ { "At": "23:30" }, { "At": "sunrise+15m" } ] },
+        { "Name": "On", "Actions": ["on:Porch lamp"],
+          "Schedules": [
+            { "At": "sunset-30m", "OnlyFromOff": true },
+            { "At": "06:00", "Days": ["Mon", "Tue", "Wed", "Thu", "Fri"] },
+            { "At": "16:00", "Date": "12-24" },
+            { "At": "18:00", "Date": "2026-12-31" }
+          ] }
+      ]
+    }
+  ]
+}
+```
+
+* `At` (required): a clock time `HH:MM` (24 h), or `sunrise`, `sunset`, `dawn` or `dusk`, optionally followed by `+` or `-` and a duration in whole minutes, at most 12 h (`sunset-30m`, `sunrise+1h15m`). Dawn and dusk are when the sun is 6 degrees below the horizon.
+* `Days`: weekdays (`Mon` to `Sun`) the entry applies to; absent means every day.
+* `Date`: `2026-12-24` fires once, `12-24` every year (`02-29` only in leap years). `Date` and `Days` cannot be combined.
+* `OnlyFromOff`: carry the entry out only if the scene is in state 0 ("Off") at that moment. This is swkit's own record of the scene, not a reading of the lamps: lights switched on by hand leave the scene at 0, and after a restart every scene is at 0.
+* Two entries of one state with the same `At`, `Days` and `Date` are refused.
+
+Times use the controller's own clock and its local time zone (a zone change on the host takes effect after a restart).
+
+**Location.** Sun times need the top-level `Location` (latitude north positive, longitude east positive, as decimal degrees; `0` is valid). It is required only when some entry uses a sun time. There is no city list: any offline list is either large or too coarse (one default city can be tens of minutes off sunset elsewhere in the same country). Take the coordinates from a map.
+
+**Where to edit.** In the web diagnostics page, Scene Studio: a "Schedule" section per state with a live preview of the next times, and a Location dialog. The terminal UI shows schedules and the next change but does not edit them. The control page, the Presto panel (scene detail), the diagnostics page, the terminal UI and the AI agent tools show a scene's next scheduled change. Duplicating a scene or state in Scene Studio does not copy its schedules (the copy would fire at the same times).
+
+**What is logged.** Every scheduled attempt writes a line naming the scene, state, entry and due time: the scene switched to the state (info); it switched but the scene call then returned an error (warning, second line); skipped because of `OnlyFromOff` (info); dropped (warning) because it was too late, the clock moved, the program was stopping, the scene was closed by a reload, or the scene's queue overflowed. A rule with no occurrence on a day (a skipped DST hour, no sunset) is logged once for that date. Some device write failures are not reported at all: several device types discard a failed driver write (for example a Wago write error), so the scene is still recorded as switched and nothing is logged or retried.
+
+Limits:
+
+* Late wake: an attempt is carried out if the scene gets to it within 5 minutes of the due time (slow wake, clock step forward, suspend); otherwise it is dropped and logged. Missed times are never replayed: nothing that was due before a program start, a config reload or a clock change is fired, however recent. If the clock is set back, nothing fires until it passes the point already reached (unless it went back more than 25 h, which is taken as a corrected wrong clock). The 5 minutes bound when the state is selected, not when the lamps have switched: if a device call hangs, the steps run later.
+* Daylight saving: a local time skipped by the spring change does not fire that day; a time repeated in autumn fires once, at the first occurrence.
+* A day without the sun event (polar day or night; for dawn and dusk, nights that never get that dark) does not fire that day and is logged. At far-northern latitudes a sun event that drifts across local midnight is assigned to the date it falls on, so one evening a year may get no trigger; this is not an issue in Poland.
+* Clock: nothing fires while the clock reads before 2026-01-01, and the UIs say the schedule is waiting for the clock; when it becomes plausible, scheduling starts fresh without replay. A wrong but plausible clock cannot be detected. A Raspberry Pi has no battery clock: use an RTC module, and start swkit after the clock is set (for example `After=time-sync.target` and `Wants=time-sync.target` in `swkit.service`, with a working time-sync service).
+* Only the daemon (`cmd/app`) runs schedules. The standalone terminal UI shows them as forecasts and says they are not running there; running them in both would fire every entry twice.
+* Scheduled scenes are ordinary activations: two scenes that share a device, a driver or call one another behave like two manual activations (the last write wins, no arbitration); a nested scene call waits in the target scene's queue. A scheduled activation cancels the previous state's pending `after:` steps and restarts the toggle timeout.
+* A device write that fails during a scheduled activation is not retried and is reported only as far as the scene path returns it (see above).
+* A scene that was closed by a reload or shutdown does nothing, for every caller (manual, button, nested step, scheduled); before schedules, its immediate steps still applied.
+* Saving the config from an editor is not atomic: swkit writes the backup first and then the file in place, so a write that fails part-way can leave a damaged `config.json`. Every save first writes a timestamped backup next to the config (`config.json.2026-11-30_12-00-00`, with `-2`, `-3` added rather than overwriting one made in the same second); after a failed save restore the newest backup that is valid JSON. A reload that reads the file while it is being written can fail to parse and keeps the running configuration.
+
+Rollout and rollback: nothing changes until a schedule is configured. An older binary (daemon or standalone terminal UI) ignores `Schedules` and `Location`, and an editor save with it removes both from the file; upgrade the daemon and the terminal UI together, and after a rollback restore the timestamped backup. A binary from before this change overwrites a backup made in the same second, so after a rollback do not retry a failed save at once.
+
 ## todo
 
 * mcp23017 support (input/output)
