@@ -1,6 +1,7 @@
 package swkit
 
 import (
+	"sync"
 	"testing"
 	"time"
 	_ "time/tzdata" // fixed zones (Europe/Warsaw, …) on any host
@@ -200,8 +201,35 @@ func TestSunRules(t *testing.T) {
 			t.Errorf("%s: %s ok=%v, want %s", c.at, got, ok, c.want)
 		}
 	}
-	if lt := set.Time.In(loc); lt.Hour() != 15 || lt.Minute() < 20 || lt.Minute() > 30 {
-		t.Errorf("Warsaw sunset 2026-11-30 at %s, expected about 15:25", lt)
+	// Independent expectations: a closed-form evaluation of the NOAA solar
+	// calculator equations (not sun.Crossings), Warsaw 2026-11-30, in UTC.
+	independent := []struct {
+		name      string
+		got, want time.Time
+	}{
+		{"sunrise", rise.Time, time.Date(2026, 11, 30, 6, 21, 1, 0, time.UTC)},
+		{"sunset", set.Time, time.Date(2026, 11, 30, 14, 27, 47, 0, time.UTC)},
+		{"dawn", dawn.Time, time.Date(2026, 11, 30, 5, 41, 14, 0, time.UTC)},
+		{"dusk", dusk.Time, time.Date(2026, 11, 30, 15, 7, 33, 0, time.UTC)},
+	}
+	for _, c := range independent {
+		if d := c.got.Sub(c.want).Abs(); d > time.Minute {
+			t.Errorf("%s %s, independent value %s (off by %s)", c.name, c.got.UTC(), c.want, d)
+		}
+	}
+	// The resolver's own instants against the same independent values.
+	for _, c := range []struct {
+		at   string
+		want time.Time
+	}{
+		{"sunset-30m", time.Date(2026, 11, 30, 13, 57, 47, 0, time.UTC)},
+		{"sunrise+1h15m", time.Date(2026, 11, 30, 7, 36, 1, 0, time.UTC)},
+		{"dusk+5m", time.Date(2026, 11, 30, 15, 12, 33, 0, time.UTC)},
+	} {
+		got, ok, _ := r.occurrence(mustRule(t, app.ScheduleEntry{At: c.at}), d)
+		if !ok || got.Sub(c.want).Abs() > time.Minute {
+			t.Errorf("%s: %s ok=%v, independent value %s", c.at, got.UTC(), ok, c.want)
+		}
 	}
 
 	// Offsets crossing midnight. "sunrise-12h" on a Monday anchor fires on
@@ -226,12 +254,19 @@ func TestSunRules(t *testing.T) {
 	if occ := r.occurrencesIn(sundayEarly, sStart, tEnd); len(occ) != 0 {
 		t.Errorf("sunrise-12h Sun within Sun..Tue: %+v", occ)
 	}
-	// The window helper examines only the anchor dates that can reach it.
-	win := r.occurrencesIn(early, rise.Time.Add(-12*time.Hour-time.Minute), rise.Time.Add(-12*time.Hour))
-	if len(win) != 1 {
-		t.Errorf("5-minute window: %+v", win)
+	// A short window computes the sun crossings of the one anchor date that
+	// can reach it, not of every date within the maximum offset.
+	fresh := newScheduleResolver(loc, warsawSite)
+	everyDay := mustRule(t, app.ScheduleEntry{At: "sunrise-12h"})
+	rf := rise.Time.Add(-12 * time.Hour)
+	win := fresh.occurrencesIn(everyDay, rf.Add(-time.Minute), rf)
+	if len(win) != 1 || win[0].anchor != d || !win[0].at.Equal(rf) {
+		t.Errorf("1-minute window: %+v, want the %s anchor at %s", win, d, rf)
 	}
-	if r.occurrencesIn(early, rise.Time.Add(-12*time.Hour), rise.Time.Add(-12*time.Hour+time.Minute)) != nil {
+	if n := fresh.cache.len(); n != 1 {
+		t.Errorf("1-minute window computed %d dates, want 1", n)
+	}
+	if fresh.occurrencesIn(everyDay, rf, rf.Add(time.Minute)) != nil {
 		t.Error("window (after, upTo] must exclude after")
 	}
 
@@ -360,4 +395,317 @@ func TestNextOccurrence(t *testing.T) {
 	if _, _, ok := r.nextOccurrence(nil, after); ok {
 		t.Error("no rules")
 	}
+}
+
+// benchRules is a 5-rule scene, two of them sun rules.
+func benchRules(b *testing.B) []app.ScheduleRule {
+	b.Helper()
+	var rules []app.ScheduleRule
+	for _, e := range []app.ScheduleEntry{
+		{At: "06:30", Days: []string{"Mon", "Tue", "Wed", "Thu", "Fri"}},
+		{At: "sunset-30m"},
+		{At: "sunrise+15m", Days: []string{"Sat", "Sun"}},
+		{At: "23:00"},
+		{At: "16:00", Date: "12-24"},
+	} {
+		r, err := app.ParseScheduleEntry(e)
+		if err != nil {
+			b.Fatal(err)
+		}
+		rules = append(rules, r)
+	}
+	return rules
+}
+
+func benchResolver(b *testing.B) scheduleResolver {
+	loc, err := time.LoadLocation("Europe/Warsaw")
+	if err != nil {
+		b.Fatal(err)
+	}
+	return newScheduleResolver(loc, warsawSite)
+}
+
+func BenchmarkNextOccurrence(b *testing.B) {
+	r, rules := benchResolver(b), benchRules(b)
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, r.loc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, ok := r.nextOccurrence(rules, base.Add(time.Duration(i%1440)*time.Minute)); !ok {
+			b.Fatal("no occurrence")
+		}
+	}
+}
+
+// BenchmarkOccurrencesIn15s is the scheduler's tick: every rule, a 15 s window.
+func BenchmarkOccurrencesIn15s(b *testing.B) {
+	r, rules := benchResolver(b), benchRules(b)
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, r.loc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		after := base.Add(time.Duration(i%5760) * 15 * time.Second)
+		for _, rule := range rules {
+			r.occurrencesIn(rule, after, after.Add(15*time.Second))
+		}
+	}
+}
+
+// The Cold variants step a day per iteration through a span far larger than
+// the sun cache, so every iteration computes its sun crossings from scratch.
+func BenchmarkNextOccurrenceCold(b *testing.B) {
+	r, rules := benchResolver(b), benchRules(b)
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, r.loc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, ok := r.nextOccurrence(rules, base.AddDate(0, 0, i%20000)); !ok {
+			b.Fatal("no occurrence")
+		}
+	}
+}
+
+func BenchmarkOccurrencesIn15sCold(b *testing.B) {
+	r, rules := benchResolver(b), benchRules(b)
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, r.loc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		after := base.AddDate(0, 0, i%20000)
+		for _, rule := range rules {
+			r.occurrencesIn(rule, after, after.Add(15*time.Second))
+		}
+	}
+}
+
+// TestOneTimeDateOtherYear: a one-time date does not fire on the same month
+// and day of another year.
+func TestOneTimeDateOtherYear(t *testing.T) {
+	r := warsawResolver(t)
+	rule := mustRule(t, app.ScheduleEntry{At: "16:00", Date: "2026-12-24"})
+	for _, year := range []int{2025, 2027} {
+		from := time.Date(year, 12, 24, 0, 0, 0, 0, r.loc)
+		if got := r.occurrencesIn(rule, from, from.Add(24*time.Hour)); len(got) != 0 {
+			t.Errorf("%d-12-24: %+v, want none", year, got)
+		}
+	}
+	from := time.Date(2026, 12, 24, 0, 0, 0, 0, r.loc)
+	if got := r.occurrencesIn(rule, from, from.Add(24*time.Hour)); len(got) != 1 {
+		t.Errorf("2026-12-24: %+v, want one", got)
+	}
+}
+
+// TestPositiveOffsetAnchoredOnPreviousDate: sunset+9h and sunset+12h fire
+// after local midnight on the day after their anchor date; both the scan and
+// the forecast must look back to that anchor.
+func TestPositiveOffsetAnchoredOnPreviousDate(t *testing.T) {
+	r := warsawResolver(t)
+	loc := r.loc
+	mon := civilDate{2026, 11, 30}
+	tue := civilDate{2026, 12, 1}
+
+	// 15 s window ending on the occurrence, which is just after midnight.
+	near := mustRule(t, app.ScheduleEntry{At: "sunset+9h", Days: []string{"Mon"}})
+	fire, ok, _ := r.occurrence(near, mon)
+	if !ok || dateOf(fire, loc) != tue || fire.In(loc).Hour() != 0 {
+		t.Fatalf("sunset+9h fires %s ok=%v, want shortly after midnight on Tuesday", fire, ok)
+	}
+	after := fire.Add(-15 * time.Second)
+	if dateOf(after, loc) != tue {
+		t.Fatalf("test premise: window must start on Tuesday, starts %s", after.In(loc))
+	}
+	got := r.occurrencesIn(near, after, fire)
+	if len(got) != 1 || got[0].anchor != mon || !got[0].at.Equal(fire) {
+		t.Errorf("15 s window after midnight: %+v, want the Monday-anchored occurrence at %s", got, fire)
+	}
+
+	// Forecast and next-occurrence from 01:00 on the day after the anchor.
+	late := mustRule(t, app.ScheduleEntry{At: "sunset+12h", Days: []string{"Mon"}})
+	fire12, ok, _ := r.occurrence(late, mon)
+	if !ok || dateOf(fire12, loc) != tue {
+		t.Fatalf("sunset+12h fires %s", fire12)
+	}
+	since := time.Date(2026, 12, 1, 1, 0, 0, 0, loc)
+	if ts, note := r.forecast(late, since, 1); note != "" || len(ts) != 1 || !ts[0].Equal(fire12) {
+		t.Errorf("forecast from 01:00 Tuesday: %v %q, want %s", ts, note, fire12)
+	}
+	if at, idx, ok := r.nextOccurrence([]app.ScheduleRule{late}, since); !ok || idx != 0 || !at.Equal(fire12) {
+		t.Errorf("nextOccurrence from 01:00 Tuesday: %s idx=%d ok=%v, want %s", at, idx, ok, fire12)
+	}
+}
+
+// TestSunRuleOnNonexistentDate: a yearly 02-29 sun rule has no occurrence on
+// 2027-02-29, which must not be read as 2027-03-01.
+func TestSunRuleOnNonexistentDate(t *testing.T) {
+	r := warsawResolver(t)
+	for _, at := range []string{"sunset", "dawn+10m"} {
+		rule := mustRule(t, app.ScheduleEntry{At: at, Date: "02-29"})
+		if got, ok, reason := r.occurrence(rule, civilDate{2027, 2, 29}); ok || reason != "" {
+			t.Errorf("%s on 2027-02-29: %s ok=%v reason=%q, want none", at, got, ok, reason)
+		}
+		if got, ok, _ := r.occurrence(rule, civilDate{2028, 2, 29}); !ok || dateOf(got, r.loc).day != 29 {
+			t.Errorf("%s on 2028-02-29: %s ok=%v", at, got, ok)
+		}
+	}
+}
+
+// TestForecastHorizons pins the yearly (8 years) and recurring (366 days)
+// search limits.
+func TestForecastHorizons(t *testing.T) {
+	r := warsawResolver(t)
+	// 2100 is not a leap year: after 2096-02-29 the next 02-29 is 2104, the
+	// last year within 8.
+	leap := mustRule(t, app.ScheduleEntry{At: "09:00", Date: "02-29"})
+	got, note := r.forecast(leap, time.Date(2096, 2, 29, 9, 0, 0, 0, r.loc), 1)
+	if want := time.Date(2104, 2, 29, 9, 0, 0, 0, r.loc); note != "" || len(got) != 1 || !got[0].Equal(want) {
+		t.Errorf("02-29 after 2096-02-29: %v %q, want %s", got, note, want)
+	}
+
+	// At the pole the sun rises about once a year; the next one after
+	// 2027-03-18 is almost a year (365 days) away.
+	pole := newScheduleResolver(time.UTC, &app.Location{Latitude: ptr(90), Longitude: ptr(0)})
+	rise := mustRule(t, app.ScheduleEntry{At: "sunrise"})
+	after := time.Date(2027, 3, 18, 17, 51, 10, 0, time.UTC)
+	got, note = pole.forecast(rise, after, 1)
+	want := time.Date(2028, 3, 17, 23, 38, 39, 0, time.UTC)
+	if note != "" || len(got) != 1 || got[0].Sub(want).Abs() > time.Minute {
+		t.Errorf("pole sunrise after %s: %v %q, want %s ±60s", after, got, note, want)
+	}
+
+	// The pole's sunset is on 2027-09-25 (a Saturday) and 2028-09-24 (a
+	// Sunday). A Sunday-only rule asked on 2027-09-24 has its next anchor
+	// date exactly 366 days ahead, the last day searched.
+	sunSet := mustRule(t, app.ScheduleEntry{At: "sunset", Days: []string{"Sun"}})
+	after = time.Date(2027, 9, 24, 12, 0, 0, 0, time.UTC)
+	got, note = pole.forecast(sunSet, after, 1)
+	want = time.Date(2028, 9, 24, 15, 4, 56, 0, time.UTC)
+	if note != "" || len(got) != 1 || got[0].Sub(want).Abs() > time.Minute {
+		t.Errorf("pole Sunday sunset after %s: %v %q, want %s ±60s", after, got, note, want)
+	}
+}
+
+// TestOccurrenceInResolverZone: returned instants carry the resolver's zone,
+// so the API prints the controller's local offset.
+func TestOccurrenceInResolverZone(t *testing.T) {
+	r := warsawResolver(t)
+	d := civilDate{2026, 7, 1}
+	for _, at := range []string{"08:15", "sunset-10m", "dawn"} {
+		rule := mustRule(t, app.ScheduleEntry{At: at})
+		got, ok, _ := r.occurrence(rule, d)
+		if !ok || got.Location() != r.loc {
+			t.Errorf("occurrence %s: location %v, want %v", at, got.Location(), r.loc)
+		}
+		if _, off := got.Zone(); off != 7200 {
+			t.Errorf("occurrence %s: offset %d, want CEST +7200", at, off)
+		}
+		from := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+		if occ := r.occurrencesIn(rule, from, from.Add(48*time.Hour)); len(occ) == 0 || occ[0].at.Location() != r.loc {
+			t.Errorf("occurrencesIn %s: %+v", at, occ)
+		}
+		if ts, _ := r.forecast(rule, from, 1); len(ts) != 1 || ts[0].Location() != r.loc {
+			t.Errorf("forecast %s: %v", at, ts)
+		}
+		if next, _, ok := r.nextOccurrence([]app.ScheduleRule{rule}, from); !ok || next.Location() != r.loc {
+			t.Errorf("nextOccurrence %s: %v", at, next)
+		}
+	}
+}
+
+// TestWindowLowerBound pins both lower-edge conventions at the exact boundary
+// instant: occurrencesIn is (after, upTo], occurrencesInClosed [from, upTo].
+func TestWindowLowerBound(t *testing.T) {
+	r := warsawResolver(t)
+	for _, at := range []string{"12:00", "sunset-30m", "sunrise+1h"} {
+		rule := mustRule(t, app.ScheduleEntry{At: at})
+		fire, ok, _ := r.occurrence(rule, civilDate{2026, 11, 30})
+		if !ok {
+			t.Fatalf("%s: no occurrence", at)
+		}
+		hi := fire.Add(5 * time.Minute)
+		if got := r.occurrencesIn(rule, fire, hi); len(got) != 0 {
+			t.Errorf("%s: (fire, fire+5m] returned %+v, want none", at, got)
+		}
+		if got := r.occurrencesInClosed(rule, fire, hi); len(got) != 1 || !got[0].at.Equal(fire) {
+			t.Errorf("%s: [fire, fire+5m] returned %+v, want the occurrence at the lower edge", at, got)
+		}
+		// Grace: an occurrence exactly 5 minutes old is found by a closed
+		// window that reaches back 5 minutes from now.
+		now := fire.Add(5 * time.Minute)
+		if got := r.occurrencesInClosed(rule, now.Add(-5*time.Minute), now); len(got) != 1 {
+			t.Errorf("%s: grace window [now-5m, now] returned %+v", at, got)
+		}
+		// Both conventions include the upper edge and exclude just before the
+		// lower one.
+		if got := r.occurrencesIn(rule, fire.Add(-time.Second), fire); len(got) != 1 {
+			t.Errorf("%s: (fire-1s, fire] returned %+v", at, got)
+		}
+		if got := r.occurrencesInClosed(rule, fire.Add(time.Nanosecond), hi); len(got) != 0 {
+			t.Errorf("%s: [fire+1ns, ...] returned %+v", at, got)
+		}
+		if got := r.occurrencesInClosed(rule, fire, fire); len(got) != 1 {
+			t.Errorf("%s: [fire, fire] returned %+v", at, got)
+		}
+		if got := r.occurrencesIn(rule, fire, fire); got != nil {
+			t.Errorf("%s: (fire, fire] returned %+v", at, got)
+		}
+		if got := r.occurrencesInClosed(rule, hi, fire); got != nil {
+			t.Errorf("%s: reversed closed window returned %+v", at, got)
+		}
+	}
+}
+
+// TestSunCache: the cache memoises per (date, altitude), is bounded, gives
+// results identical to an uncached resolver and is safe for concurrent use.
+func TestSunCache(t *testing.T) {
+	r := warsawResolver(t)
+	rise := mustRule(t, app.ScheduleEntry{At: "sunrise"})
+	set := mustRule(t, app.ScheduleEntry{At: "sunset"})
+	dusk := mustRule(t, app.ScheduleEntry{At: "dusk"})
+	d := civilDate{2026, 11, 30}
+	r.occurrence(rise, d)
+	r.occurrence(set, d)
+	if n := r.cache.len(); n != 1 {
+		t.Errorf("sunrise and sunset of one date: %d cache entries, want 1", n)
+	}
+	r.occurrence(dusk, d)
+	if n := r.cache.len(); n != 2 {
+		t.Errorf("plus dusk: %d entries, want 2", n)
+	}
+
+	uncached := r
+	uncached.cache = nil
+	day := d
+	for i := 0; i < 3*sunCacheSize; i++ {
+		day = day.addDays(1)
+		got, ok1, _ := r.occurrence(set, day)
+		want, ok2, _ := uncached.occurrence(set, day)
+		if ok1 != ok2 || !got.Equal(want) {
+			t.Fatalf("%s: cached %s, uncached %s", day, got, want)
+		}
+	}
+	if n := r.cache.len(); n > sunCacheSize {
+		t.Errorf("cache grew to %d, bound is %d", n, sunCacheSize)
+	}
+	// Re-asking a recent day returns the same instant after eviction churn.
+	again, _, _ := r.occurrence(set, day)
+	want, _, _ := uncached.occurrence(set, day)
+	if !again.Equal(want) {
+		t.Errorf("after eviction: %s, want %s", again, want)
+	}
+
+	// Concurrent scans and reads (run with -race).
+	var wg sync.WaitGroup
+	base := time.Date(2026, 11, 30, 0, 0, 0, 0, r.loc)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				from := base.AddDate(0, 0, (g*37+i)%900)
+				r.occurrencesIn(set, from, from.Add(15*time.Second))
+				r.nextOccurrence([]app.ScheduleRule{rise, set, dusk}, from)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

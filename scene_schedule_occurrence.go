@@ -3,6 +3,7 @@ package swkit
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/hubertat/swkit/app"
@@ -169,12 +170,75 @@ func wallInstants(d civilDate, hh, mm int, loc *time.Location) []time.Time {
 	return out
 }
 
+// sunCacheSize bounds the sun-crossing cache: a few hundred civil days, each
+// entry a handful of words.
+const sunCacheSize = 512
+
+// sunKey identifies one set of crossings: a civil date and an altitude (the
+// zone and site belong to the resolver that owns the cache).
+type sunKey struct {
+	date     civilDate
+	altitude float64
+}
+
+// sunDay is the cached result for a sunKey.
+type sunDay struct {
+	dayOK    bool // the date exists in the zone
+	up, down sun.Event
+}
+
+// sunCache memoises sun crossings per (date, altitude). It is safe for
+// concurrent use and bounded: when full, the oldest entry is evicted.
+type sunCache struct {
+	mu    sync.Mutex
+	m     map[sunKey]sunDay
+	order []sunKey // insertion order, a ring once full
+	next  int      // ring position of the oldest entry once full
+}
+
+func newSunCache() *sunCache {
+	return &sunCache{m: make(map[sunKey]sunDay, sunCacheSize), order: make([]sunKey, 0, sunCacheSize)}
+}
+
+func (c *sunCache) get(k sunKey) (sunDay, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[k]
+	return v, ok
+}
+
+func (c *sunCache) put(k sunKey, v sunDay) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[k]; ok {
+		c.m[k] = v
+		return
+	}
+	if len(c.order) < sunCacheSize {
+		c.order = append(c.order, k)
+	} else {
+		delete(c.m, c.order[c.next])
+		c.order[c.next] = k
+		c.next = (c.next + 1) % sunCacheSize
+	}
+	c.m[k] = v
+}
+
+func (c *sunCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.m)
+}
+
 // scheduleResolver resolves rules for one zone and one site. The zero site
-// (hasSite false) resolves clock rules only.
+// (hasSite false) resolves clock rules only. A resolver is a small value that
+// may be copied and shared between goroutines: copies share one sun cache,
+// which is safe for concurrent use.
 type scheduleResolver struct {
 	loc      *time.Location
 	lat, lon float64
 	hasSite  bool
+	cache    *sunCache // nil: no memoisation
 }
 
 // newScheduleResolver returns a resolver for zone loc (time.Local in
@@ -183,9 +247,29 @@ func newScheduleResolver(loc *time.Location, site *app.Location) scheduleResolve
 	if loc == nil {
 		loc = time.Local
 	}
-	r := scheduleResolver{loc: loc}
+	r := scheduleResolver{loc: loc, cache: newSunCache()}
 	r.lat, r.lon, r.hasSite = site.Coordinates()
 	return r
+}
+
+// sunDay returns the crossings of the given altitude on civil date d,
+// memoised.
+func (r scheduleResolver) sunDay(d civilDate, altitude float64) sunDay {
+	k := sunKey{d, altitude}
+	if r.cache != nil {
+		if v, ok := r.cache.get(k); ok {
+			return v
+		}
+	}
+	var v sunDay
+	if start, end, ok := civilDay(d, r.loc); ok {
+		v.dayOK = true
+		v.up, v.down = sun.Crossings(start, end, r.lat, r.lon, altitude)
+	}
+	if r.cache != nil {
+		r.cache.put(k, v)
+	}
+	return v
 }
 
 // selects reports whether the rule's Days or Date filter selects anchor
@@ -203,7 +287,7 @@ func selects(rule app.ScheduleRule, d civilDate) bool {
 // occurrence resolves the rule on anchor date d. When the rule's filter does
 // not select d it returns ok false and an empty reason. When it selects d but
 // there is no instant, ok is false and reason says why (reasonDSTGap,
-// reasonNoEvent, …).
+// reasonNoEvent, …). The instant is in the resolver's zone.
 func (r scheduleResolver) occurrence(rule app.ScheduleRule, d civilDate) (at time.Time, ok bool, reason string) {
 	if !d.valid() || !selects(rule, d) {
 		return time.Time{}, false, ""
@@ -213,28 +297,27 @@ func (r scheduleResolver) occurrence(rule app.ScheduleRule, d civilDate) (at tim
 		if len(insts) == 0 {
 			return time.Time{}, false, reasonDSTGap
 		}
-		return insts[0], true, ""
+		return insts[0].In(r.loc), true, ""
 	}
 	if !r.hasSite {
 		return time.Time{}, false, reasonNoLocation
-	}
-	start, end, dayOK := civilDay(d, r.loc)
-	if !dayOK {
-		return time.Time{}, false, reasonNoCivilDay
 	}
 	altitude := sun.SunriseAltitude
 	if rule.At.Event.Twilight() {
 		altitude = sun.CivilTwilightAltitude
 	}
-	up, down := sun.Crossings(start, end, r.lat, r.lon, altitude)
-	ev := down
+	day := r.sunDay(d, altitude)
+	if !day.dayOK {
+		return time.Time{}, false, reasonNoCivilDay
+	}
+	ev := day.down
 	if rule.At.Event.Rising() {
-		ev = up
+		ev = day.up
 	}
 	if !ev.OK {
 		return time.Time{}, false, reasonNoEvent(rule.At.Event)
 	}
-	return ev.Time.Add(rule.At.Offset), true, ""
+	return ev.Time.Add(rule.At.Offset).In(r.loc), true, ""
 }
 
 // scheduleOccurrence is one resolved occurrence of a rule.
@@ -243,26 +326,64 @@ type scheduleOccurrence struct {
 	anchor civilDate
 }
 
-// occurrencesIn returns the rule's occurrences with instants in
-// (after, upTo], ascending. Only anchor dates that can produce an instant in
-// that window are examined (an offset reaches at most
-// app.MaxScheduleOffset outside its anchor's civil day), so a window of a few
-// minutes examines at most three dates. The caller bounds the window.
+// occurrencesIn returns the rule's occurrences with instants in the
+// half-open window (after, upTo], ascending: `after` itself is excluded. This
+// is the convention for a scan that resumes from a mark (every instant up to
+// the mark was already handled). A caller that must also see an occurrence
+// exactly at the lower edge, such as a grace period that reaches back to a
+// fixed age, uses occurrencesInClosed.
+//
+// Only anchor dates that can produce an instant in the window are examined
+// (an offset reaches at most app.MaxScheduleOffset outside its anchor's civil
+// day, and a sun rule's date is skipped unless its day shifted by the offset
+// meets the window), so a window of a few minutes computes sun crossings for
+// at most one or two dates. The caller bounds the window.
 func (r scheduleResolver) occurrencesIn(rule app.ScheduleRule, after, upTo time.Time) []scheduleOccurrence {
 	if !upTo.After(after) {
 		return nil
 	}
-	first := dateOf(after.Add(-app.MaxScheduleOffset), r.loc)
-	last := dateOf(upTo.Add(app.MaxScheduleOffset), r.loc)
+	return r.occurrencesWindow(rule, after, upTo, false)
+}
+
+// occurrencesInClosed is occurrencesIn with an inclusive lower bound: the
+// occurrences with instants in [from, upTo], ascending. A window of a single
+// instant (from equal to upTo) is valid; upTo before from is empty.
+func (r scheduleResolver) occurrencesInClosed(rule app.ScheduleRule, from, upTo time.Time) []scheduleOccurrence {
+	if upTo.Before(from) {
+		return nil
+	}
+	return r.occurrencesWindow(rule, from, upTo, true)
+}
+
+func (r scheduleResolver) occurrencesWindow(rule app.ScheduleRule, lo, hi time.Time, loInclusive bool) []scheduleOccurrence {
+	first := dateOf(lo.Add(-app.MaxScheduleOffset), r.loc)
+	last := dateOf(hi.Add(app.MaxScheduleOffset), r.loc)
 	var out []scheduleOccurrence
 	for d := first; !last.before(d); d = d.addDays(1) {
-		at, ok, _ := r.occurrence(rule, d)
-		if ok && at.After(after) && !at.After(upTo) {
-			out = append(out, scheduleOccurrence{at: at, anchor: d})
+		if rule.At.IsSun() && d.valid() && !r.mayReach(rule, d, lo, hi) {
+			continue
 		}
+		at, ok, _ := r.occurrence(rule, d)
+		if !ok || at.After(hi) || at.Before(lo) || (!loInclusive && at.Equal(lo)) {
+			continue
+		}
+		out = append(out, scheduleOccurrence{at: at, anchor: d})
 	}
 	slices.SortFunc(out, func(a, b scheduleOccurrence) int { return a.at.Compare(b.at) })
 	return out
+}
+
+// mayReach reports whether a sun rule on anchor date d can have an instant in
+// [lo, hi]: its event lies within the civil day, shifted by the rule's
+// offset. A date that does not exist in the zone cannot, and is reported as
+// reachable so that occurrence reports it as before.
+func (r scheduleResolver) mayReach(rule app.ScheduleRule, d civilDate, lo, hi time.Time) bool {
+	start, end, ok := civilDay(d, r.loc)
+	if !ok {
+		return true
+	}
+	off := rule.At.Offset
+	return end.Add(off).After(lo) && !start.Add(off).After(hi)
 }
 
 // forecast returns up to n instants of the rule strictly after `after`,
