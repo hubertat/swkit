@@ -1,9 +1,9 @@
 # CHG-001 — Auto off for switchable devices
 Status: Draft
-Revision: r10
+Revision: r11
 Approved: None
 Related: None
-Blocked on: independent review of r10
+Blocked on: independent review of r11
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -142,8 +142,11 @@ entries admit and time commands from the moment `Setup` constructs the
 devices, which is before buttons subscribe to their inputs and before any
 server or provider can reach the instance (R6-F5, R7-F1); the observer is
 started at the end of `Setup`, bound to the `Setup` context. When not
-enabled, device commands go straight to the output as today and no timer is
-ever armed. `Close` stops it.
+enabled, the controller only holds the configured periods for display:
+device commands go straight to the output as today, timed control uses
+today's per-device path for every device, nothing takes a slot and no timer
+is ever armed (R10-F2). Everything below about entries, slots and managed
+timed control applies to an enabled controller only. `Close` stops it.
 
 The design is level-based: **a managed output that is on has a deadline; one
 that is off has none.** There is no separate "off pending" or retry state.
@@ -209,7 +212,12 @@ change are published together, so a reading can never be applied in between
 different `timerGen` and writes nothing (R1-F1, R4-F2).
 
 **Commands.** `SetValue(on)` on a member device: take the slot, power write
-(command), release. Two decisions that devices make today from their own
+(command), release. Every operation that takes the slot (`SetValue`,
+`Toggle`, `SetValueFor`, a revert, `touch`, an expiry) first checks `closed`
+under the controller mutex once it has the slot. On a closed controller it
+returns without any driver call, read or write; otherwise it is counted in
+flight for `Close` until it releases the slot, so its reads are inside the
+bounded drain as well (R10-F3). Two decisions that devices make today from their own
 reading are made from the entry's effective state (below) under the slot for
 member devices (R6-F3): the direction of `Toggle`, and whether an
 analog-only "on" is a no-op because the light is already on. (Today's
@@ -320,7 +328,13 @@ late device matching but read without it.
 dereference HomeKit fields that exist only after `InitHk`; with no HomeKit
 PIN configured and `DisableHomekit` false the daemon's first forced sync
 panics today (`light.go:90`, `outlet.go:82`). They get the guard `ColorLight`
-already has (return when the accessory is nil).
+already has (return when the accessory is nil). The guard alone is not
+enough with a PIN (R10-F1): `startServices` starts the sync ticker before
+`StartHomeKit`, whose `InitHk` calls assign `hk` before the other fields
+`Sync` uses, so the first forced tick can run in the middle of that.
+`startServices` is reordered to start the ticker only after `StartHomeKit`
+has returned (it initialises every accessory synchronously, also when it
+then fails to start the server), so no `Sync` overlaps `InitHk`.
 
 `Button.HandlePushEvent` has the same problem (R9-F2): it writes to its
 HomeKit service, which exists only after `InitHk`, before running its
@@ -337,7 +351,8 @@ Shelly's status handler read that callback under their mutex (`mu`,
 mutex in both drivers; this joins the prerequisites, with a `-race` test of
 an expiry write across the registration.
 
-**Timed control (R1-F3, R2-F2, R3-F4, R4-F6).** For a member device, every
+**Timed control (R1-F3, R2-F2, R3-F4, R4-F6).** For a member device of an
+enabled controller, every
 `timedController` operation runs inside the entry's slot and its bookkeeping
 is keyed by the entry; for other devices it is keyed by the device object and
 behaves as today. `tc.mu` only guards the map.
@@ -628,13 +643,17 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   creates no deadline and no timer. Failed setup: with an injected
   push-event emitter that delivers an event as soon as it is subscribed, and
   a later button that fails to resolve, `Setup` returns the error, the
-  emitter was never subscribed and no on or off was written. GPIO fence,
+  emitter was never subscribed and no on or off was written. A `Toggle` and
+  a `set_for` waiting for the slot while `Close` runs make no driver call,
+  read or write, when they get it. GPIO fence,
   tested on the GPIO driver with its memory access stubbed: with a pin read
   and a pin write each held just before the access while the bound expires
   and `Close` runs, neither touches the mapping after unmap; both return an
   error. — unit and driver tests.
 - AC10: Readers. A blocked read on one driver's device does not delay
-  observation or expiry for a device on another driver, nor `Close`. Devices
+  observation or expiry for a device on another driver. With that read still
+  blocked, the controller's `Close` returns at its bound (10 s), tested with
+  a fake whose own close returns independently. Devices
   on the same driver are read one at a time. `-race` runs are clean for: the
   mock driver through `Setup` with auto-off enabled, concurrent commands and
   state-provider reads; Grenton output reads during a refresh; Shelly output
@@ -670,7 +689,10 @@ Verifier is the implementing agent unless stated. Go tests run with `-race`.
   with lagging readback, gets its deadline from the command; so does a button
   event delivered by an already-running input while `Setup` is still
   returning. Through `Setup` alone (the `cmd/tui` path): commands reach the
-  output, no deadline is ever set, and the state says timers are not running.
+  output, no deadline is ever set, and the state says timers are not running;
+  `set_for(on, 60 s)` on a device with a 5 s period keeps it on for 60 s and
+  then reverts, as today. Through `startServices` with a PIN and a forced
+  sync on the first tick, `-race` is clean and nothing panics.
   — tests with the mock driver.
 - AC15: `go test -race ./...`, `go vet ./...` and the `presto/sim` checks
   pass.

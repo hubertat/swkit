@@ -748,4 +748,61 @@ Outcome: Blocking finding R9-F1.
 
 Planner follow-up (2026-11-30): all seven findings dispositioned as fixed in r10; none rejected or deferred. r10 goes to Round 10.
 
+## Round 10
+
+Date: 2026-11-30
+Planner: Claude Fable 5.2
+Reviewer: gpt-6.2-sol
+Plan revision: r10 @ 0afd2fa
+
+### Round 9 follow-up
+
+- **R9-F1 — Resolved.** Moving subscriptions after all fallible setup work prevents an earlier button from writing when a later button fails resolution. AC9 checks that the emitter was never subscribed. [plan.md:366](plan.md#L366), [plan.md:628](plan.md#L628), [swkit.go:465](../../swkit.go#L465), [swkit.go:470](../../swkit.go#L470), [button.go:120](../../button.go#L120).
+- **R9-F2 — Resolved.** An atomic service pointer lets the handler skip HomeKit publication before service initialization and still dispatch the action, including on the no-PIN path in AC14. [plan.md:325](plan.md#L325), [plan.md:662](plan.md#L662), [button.go:139](../../button.go#L139), [button.go:155](../../button.go#L155), [button.go:182](../../button.go#L182), [cmd/app/main.go:94](../../cmd/app/main.go#L94).
+- **R9-F3 — Resolved for the callback field.** The proposed registration locks match the existing locks used when Wago invokes the callback and Shelly captures it. [plan.md:332](plan.md#L332), [drivers/wago_driver.go:831](../../drivers/wago_driver.go#L831), [drivers/wago_driver.go:846](../../drivers/wago_driver.go#L846), [drivers/wago_driver.go:857](../../drivers/wago_driver.go#L857), [drivers/shelly_driver.go:693](../../drivers/shelly_driver.go#L693), [drivers/shelly_driver.go:770](../../drivers/shelly_driver.go#L770).
+- **R9-F4 — Resolved.** The closed check at result publication prevents a returned Wago read from creating a timer after shutdown cancels timers. AC9 exercises that ordering. [plan.md:245](plan.md#L245), [plan.md:626](plan.md#L626), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [swkit.go:523](../../swkit.go#L523).
+- **R9-F5 — Resolved.** Q10 now describes the five minutes as a device-wide idle refresh threshold. Partial updates can keep an unchanged component bit healthy under Q15. [plan.md:84](plan.md#L84), [drivers/shelly_driver.go:31](../../drivers/shelly_driver.go#L31), [drivers/shelly_driver.go:282](../../drivers/shelly_driver.go#L282), [drivers/shelly/shelly_device.go:222](../../drivers/shelly/shelly_device.go#L222), [drivers/shelly/shelly_device.go:305](../../drivers/shelly/shelly_device.go#L305), [drivers/shelly/shelly_device.go:340](../../drivers/shelly/shelly_device.go#L340).
+- **R9-F6 — Resolved.** A driver read error forces the analog-only on write even with a pending level, matching the current error-first rule. AC4 covers that case across members. [plan.md:221](plan.md#L221), [plan.md:545](plan.md#L545), [dimmable_light.go:267](../../dimmable_light.go#L267), [dimmable_light.go:408](../../dimmable_light.go#L408).
+- **R9-F7 — Resolved.** The outcome and AC7(a) agree on `min(N, 60 s)` while the retry deadline remains active. An eligible Wago off sample after a rejected write clears the retry. [plan.md:61](plan.md#L61), [plan.md:245](plan.md#L245), [plan.md:579](plan.md#L579), [drivers/wago_driver.go:465](../../drivers/wago_driver.go#L465), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816), [drivers/wago_driver.go:839](../../drivers/wago_driver.go#L839).
+
+### Findings and dispositions
+
+#### R10-F1 — Major — A forced sync can see partially initialized HomeKit state
+
+The accessory nil guard only covers part of initialization. `startServices` launches the ticker before `StartHomeKit` initializes accessories, and the first tick forces sync. `Light.InitHk` and `Outlet.InitHk` assign `hk` before `fault` and `withCallback`. A tick in that interval can pass the new guard and dereference a nil `fault`, and a tick overlapping later initialization can race those field assignments. Locking the driver callback field addresses R9-F3, while AC14's no-PIN fixture never exercises concurrent accessory initialization. [plan.md:319](plan.md#L319), [plan.md:332](plan.md#L332), [plan.md:662](plan.md#L662), [cmd/app/main.go:82](../../cmd/app/main.go#L82), [swkit.go:494](../../swkit.go#L494), [swkit.go:626](../../swkit.go#L626), [light.go:62](../../light.go#L62), [light.go:115](../../light.go#L115), [outlet.go:68](../../outlet.go#L68), [outlet.go:107](../../outlet.go#L107).
+
+**Suggested fix.** Order the first device sync after synchronous accessory initialization, or publish accessory readiness with synchronization once all fields used by `Sync` are ready. Exercise a forced tick across initialization with a PIN under `-race`.
+
+Disposition: Fixed in r11 as a prerequisite: `startServices` starts the sync ticker only after `StartHomeKit` has returned, so no `Sync` overlaps accessory initialisation (AC14).
+
+#### R10-F2 — Major — Standalone timed control can arm auto-off
+
+`Setup` builds entries even when auto-off is disabled. The timed-control rules route every member through the shared power-write core, whose admission checks `closed` and whose accepted on sets a deadline. The standalone TUI has a timed prompt that calls this path through its state provider. With a five-second configured period and a 60-second request, the member rule can switch the device off at five seconds and cancel the requested revert while the UI says auto-off is inactive. Q12 and AC14 require the inactive behavior. [plan.md:86](plan.md#L86), [plan.md:137](plan.md#L137), [plan.md:180](plan.md#L180), [plan.md:340](plan.md#L340), [plan.md:672](plan.md#L672), [cmd/tui/main.go:65](../../cmd/tui/main.go#L65), [ui/tui/tui.go:874](../../ui/tui/tui.go#L874), [state_provider.go:826](../../state_provider.go#L826).
+
+**Suggested fix.** Apply the managed timed-control path only when auto-off is enabled and the device has an entry. Extend AC14 to verify that a standalone timed on lasts for the requested duration and reverts normally without arming auto-off.
+
+Disposition: Fixed in r11. A controller that is not enabled only holds periods for display; commands and timed control use today's paths (AC14).
+
+#### R10-F3 — Major — A queued command can start a driver read after shutdown
+
+Q13 says queued commands are refused. `Toggle` and `set_for` take the slot and can read effective power before the shared power-write core checks `closed`. An old provider call retains its resolved device across a reload. If the call waits for the slot until after `Close`, the prior-state read can still enter the old driver. A stale Grenton read can start an HTTP refresh after the drain has ended because its driver `Close` leaves that path available. The eventual power write is refused, but the queued command has already started driver work outside the stated drain. [plan.md:87](plan.md#L87), [plan.md:183](plan.md#L183), [plan.md:256](plan.md#L256), [plan.md:345](plan.md#L345), [plan.md:377](plan.md#L377), [state_provider.go:625](../../state_provider.go#L625), [state_provider.go:800](../../state_provider.go#L800), [drivers/grentonio_driver.go:42](../../drivers/grentonio_driver.go#L42), [drivers/grentonio_driver.go:182](../../drivers/grentonio_driver.go#L182), [drivers/grentonio_driver.go:349](../../drivers/grentonio_driver.go#L349).
+
+**Suggested fix.** Close admission to command-side driver reads as well as writes, and include admitted reads in the bounded drain. Keep the separate closed check before writing. Cover a queued toggle or timed request that resumes after `Close` and makes zero driver calls.
+
+Disposition: Fixed in r11. Every slot holder checks `closed` before any driver call and is counted in flight until it releases the slot (AC9).
+
+#### R10-F4 — Minor — AC10 promises no close delay despite the bounded drain
+
+The observation and shutdown rules wait up to ten seconds for admitted reads. AC10 says a blocked read does not delay `Close`, which contradicts that wait. The driver's own close can add time too, for example Wago takes the same mutex its output reads use. Testing immediate return could lead the implementation to drop the planned drain. [plan.md:298](plan.md#L298), [plan.md:377](plan.md#L377), [plan.md:636](plan.md#L636), [swkit.go:531](../../swkit.go#L531), [drivers/wago_driver.go:610](../../drivers/wago_driver.go#L610), [drivers/wago_driver.go:816](../../drivers/wago_driver.go#L816).
+
+**Suggested fix.** In AC10, verify that the auto-off controller's drain returns at its bound with an admitted read still blocked, using a fake whose driver close returns independently.
+
+Disposition: Fixed in r11 by correcting AC10: `Close` returns at its bound with the read still blocked.
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r11; none rejected or deferred.
+
 ## Decisions

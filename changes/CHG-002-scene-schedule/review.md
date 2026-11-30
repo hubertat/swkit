@@ -536,4 +536,57 @@ Outcome: Blocking finding R9-F1.
 
 Planner follow-up (2026-11-30): R9-F2 fixed in r10; R9-F1 and R9-F3 resolved by taking atomic save out of scope, which reopens the residual limit of R2-F7 as a stated, user-owned limit (Q21). None rejected or deferred. r10 goes to Round 10.
 
+## Round 10
+
+Date: 2026-11-30\
+Planner: Claude Fable 5.2\
+Reviewer: gpt-6.2-sol\
+Plan revision: r10 @ 0afd2fa
+
+### Round 9 follow-up
+
+- **R9-F1 — Resolved.** R10 retains the existing in-place write, preserving the live file's inode and avoiding inherited ACLs from a replacement file. `plan.md:74,422–437,545–554`, `config_provider.go:276–286`.
+- **R9-F2 — Resolved for the next attempt.** The provider read now returns no next attempt until a correction of more than 25 h is sampled, and AC12 checks the result on both sides of the reset. The status field still needs to match this behavior (R10-F3). `plan.md:344–356,658–661`, `state_provider.go:186–194,252–255`, `server/web_server.go:175–180`, `server/control_server.go:223–231`.
+- **R9-F3 — Resolved.** The in-place write follows the configured symlink, while the backup remains beside the configured path. This keeps the existing target-directory permission behavior for both binaries. `plan.md:431–437,550–554`, `config_provider.go:210–214,276–286,303–320`, `cmd/tui/main.go:73–79`.
+
+### Findings and dispositions
+
+#### R10-F1 — Major — Scheduler cancellation leaves a window for queued work to select
+
+The worker's admission rule lists the clock state, epoch and age, with `stopped` appearing only as a drop reason. The scene's close check covers a later boundary (`plan.md:202–206,239–268,275–298,309–332,622–631`). On reload the daemon cancels services and waits for the ticker before calling `SwKit.Close`, which is what closes the scenes. During that wait, a worker with an eligible occurrence already dequeued can still pass the listed checks and publish a state, replace its timers and start device steps. The state provider also keeps serving the old generation during teardown and starts serving the replacement before `startServices`, so checking only the clock and queues can expose an attempt even when dispatch is stopped or its new baseline is still unset. `cmd/app/main.go:125–152,370–409`, `swkit.go:523–529`, `scene.go:295–320,339–348`, `state_provider.go:176–194`.
+
+Define when a generation starts admitting and reporting attempts, and make service cancellation invalidate unselected work before the ticker wait. Check the stop state at selection before `observeClock` so an old worker cannot alter the clock state used for handover. Suppress `Next` until the new baseline is initialized and after the old scheduler stops. Exercise a dequeued occurrence after cancellation while ticker shutdown holds `Scene.Close` back.
+
+**Disposition:** Fixed in r11. The scheduler has explicit phases; `StopScheduler` is the first step of reload and shutdown and returns the clock state; outside the running phase `admit` drops before sampling and `Next` reports `"not running"` (AC7 p, AC12).
+
+#### R10-F2 — Major — A retry can overwrite the backup needed for recovery
+
+Q21 and the save contract rely on the backup for recovery after a partial write. AC3 checks a single injected write failure, and rollout points users to a timestamped backup on every save (`plan.md:74,422–437,457–462,545–554`). The existing backup name has one-second resolution and `os.Create` truncates an existing destination. If a write damages the live file and a retry uses the same timestamp, the retry backs up that damaged file over the intact copy. The unchanged revision allows the same request to retry through the normal save path. A same-timestamp file check reproduced the overwrite. `config_provider.go:198–214,276–286,303–321`, `server/config_edit.go:127–135`.
+
+Either preserve distinct backups on timestamp collisions and verify an injected partial write followed by a retry, or state the collision limit in Q21 and the recovery guidance so the user can assess the retained save behavior. Rollback guidance also needs to account for the backup behavior of old binaries.
+
+**Disposition:** Fixed in r11. Backups are created exclusively and never overwritten; the old-binary limit is in the rollout notes (AC3).
+
+#### R10-F3 — Minor — The status contract omits the clock-correction state
+
+`Next` and AC12 require a clock-corrected status with no next attempt before the scheduler samples a rewind of more than 25 h. The `app.AppState.ScheduleStatus` values only cover the normal, implausible-clock, short-rewind and standalone states. The diagnostics handler builds a typed response from the provider snapshot, so the documented states leave its `schedule_status` value for the new branch undefined. `plan.md:344–356,384–401,658–663`, `app/state.go:9–17`, `server/web_server.go:175–204`.
+
+Specify the `ScheduleStatus` value for a correction awaiting a scheduler sample, or explicitly reuse the rewind value. Align AC12 and the diagnostics response contract with that choice.
+
+**Disposition:** Fixed in r11. The rewind status value is reused for a correction awaiting a scheduler sample (AC12).
+
+#### R10-F4 — Minor — One-time expiry conflicts with grace and clock correction
+
+The config section says a one-time entry with a past fire instant never fires. The runtime rules allow grace after the due time and can make the instant future again after a large clock correction. AC12 explicitly expects both a due 08:00 one-time entry at 08:02 and a November 28 entry after resetting a November 30 mark. The scene path publishes the state and replaces timers whenever selection succeeds, so treating an expired forecast as permanent runtime expiry would suppress real activations. `plan.md:125–127,190–192,224–234,281–298,378–380,650–661`, `scene.go:295–320`.
+
+Define expiry as a property of the forecast at the time of the read. Apply the baseline, rewind and grace rules to one-time entries as to other entries.
+
+**Disposition:** Fixed in r11. Expiry is a property of the forecast at read time only; one-time entries follow the same runtime rules as others (AC7 q).
+
+### Outcome
+
+Outcome: Ready for approval
+
+Planner follow-up (2026-11-30): all four findings dispositioned as fixed in r11; none rejected or deferred.
+
 ## Decisions

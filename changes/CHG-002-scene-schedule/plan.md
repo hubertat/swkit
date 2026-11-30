@@ -1,9 +1,9 @@
 # CHG-002 — Fire a scene state at a scheduled time
 Status: Draft
-Revision: r10
+Revision: r11
 Approved: None
 Related: None
-Blocked on: independent review of r10
+Blocked on: independent review of r11
 Planner: Claude Fable 5.2 (claude-fable-5-2)
 
 ## Understanding and intended outcome
@@ -71,7 +71,7 @@ scheduled and when it is next attempted.
 | Q18 | Two scheduled scenes that share a device, a driver, or nest one another | Same semantics as two manual activations today: no arbitration between scenes, last write wins, a nested scene call waits in the target's queue. | Agent | AC10 wording | Assumed (R1-F6) |
 | Q19 | A device write that fails during a scheduled activation | Not retried and not surfaced beyond what the scene path returns today (several device types log and swallow driver errors). The scheduler reports "attempted", "skipped (reason)" and returned errors. | Agent | AC5 wording | Assumed (R1-F11) |
 | Q20 | Activating a scene after its `SwKit` was closed (reload/shutdown) | It does nothing, for every caller, instead of today's "immediate steps still apply". Needed so nested scene steps of a scheduled activation stop at teardown; one existing test is updated. | Agent | `Scene.activate`, AC9 | Assumed (R2-F1) |
-| Q21 | Making the config save atomic (temp file + rename) | **Not in this change** (r10). Replacing the file changes who can access it unless owner, group, mode, ACLs, inherited default ACLs and hard links are all handled, and three review rounds kept finding cases. The save stays the in-place write it is today; only the order changes: memory, revision and reload follow a successful write. Kept limit, as today: a write that fails part-way can leave a damaged config file (the timestamped backup written just before holds the previous content), and a reload arriving during a write can read a partial file, fail to parse it and keep the running instance. An atomic save can be its own change. | User | Step 1, AC3 | Assumed (R2-F7, R7-F2, R8-F3, R8-F4, R9-F1, R9-F3) |
+| Q21 | Making the config save atomic (temp file + rename) | **Not in this change** (r10). Replacing the file changes who can access it unless owner, group, mode, ACLs, inherited default ACLs and hard links are all handled, and three review rounds kept finding cases. The save stays the in-place write it is today; only the order changes: memory, revision and reload follow a successful write. Kept limit, as today: a write that fails part-way can leave a damaged config file (the timestamped backup written just before holds the previous content, and backups are no longer overwritten by a retry in the same second), and a reload arriving during a write can read a partial file, fail to parse it and keep the running instance. An atomic save can be its own change. | User | Step 1, AC3 | Assumed (R2-F7, R7-F2, R8-F3, R8-F4, R9-F1, R9-F3) |
 
 ## Proposed solution and scope
 
@@ -122,9 +122,14 @@ keys for the test fixture are taken from `drivers/mock_io_driver.go`.)
   −90..90, longitude −180..180 (east positive).
 - Two entries of one state with the same `At`, `Days` and `Date` are a config
   error (they would only repeat the same activation).
-- A one-time `Date` whose resolved fire instant is in the past is valid and
-  never fires; editors mark it expired (expiry is computed from the fire
-  instant, not the date field, so offsets across midnight are right).
+- A one-time `Date` whose resolved fire instant is in the past is valid
+  config. "Expired" is a property of a forecast at the moment it is read:
+  editors and the preview mark the entry expired, computed from the fire
+  instant, not the date field, so offsets across midnight are right. The
+  runtime has no notion of expiry (R10-F4): a one-time entry follows the
+  same baseline, grace and rewind rules as any other, so one that is just
+  past due is still attempted within its grace, and one whose instant lies
+  ahead again after a large clock correction fires.
 
 ### Validation and preflight (R1-F3)
 
@@ -199,8 +204,18 @@ and an immutable location. The scheduler, `Next` and the preview's "active
 location" read only these, never the mutable config fields the config
 provider edits.
 
-**Lifecycle.** `SwKit.StartScheduler(ctx)` is launched by `startServices` in
-`cmd/app/main.go` next to the sync ticker and stops on the same cancel; reload
+**Lifecycle (R10-F1).** A scheduler is in one of three phases, kept under
+its mutex: not started, running, stopped. `SwKit.StartScheduler(ctx)` is
+launched by `startServices` in `cmd/app/main.go` next to the sync ticker; it
+becomes running when its first `observeClock` has set the baseline.
+`SwKit.StopScheduler()` sets stopped synchronously and returns the clock
+state for the handover (`mark`, waiting). `performReload` and the shutdown
+paths call it as their first step, before cancelling services and waiting
+for the ticker, so nothing is selected during that wait; cancelling the
+context stops it too. Outside the running phase `admit` drops every
+occurrence (reason: stopped) before it takes a clock sample, so a late
+worker cannot change the clock state already handed over, and `Next`
+reports no next attempt with the status `"not running"`. Reload
 and the shutdown paths wait for the loop as they wait for `tickerDone`. The
 loop does no device I/O, so that wait is immediate. No goroutine is started
 when there are no rules. `cmd/tui` does not start it (Q16).
@@ -283,7 +298,8 @@ selection**, inside the scene's selection critical section (`sc.mu`), by
 the scheduler's `admit(occurrence)`: it locks the scheduler mutex (a leaf
 below `sc.mu`), takes its own clock sample there (the time the scene sampled
 for `changedAt` is not used), runs `observeClock` on it, and admits the
-occurrence only if the scheduler is not waiting for the clock, the
+occurrence only if the scheduler is running (checked first, before the
+sample), the scheduler is not waiting for the clock, the
 occurrence's epoch is the current one, and `0 <= now − due <= 5 min`. So suppression takes effect from the first clock
 reading that shows the rewind, and stays in effect for every older
 occurrence even if the clock has returned to `mark` before the loop wakes. The epoch check
@@ -344,6 +360,8 @@ manual activations do today.
 **`Next` (R2-F6, R4-F2, R5-F1).** `Next(scene, now)` is evaluated when the
 state provider asks, under the scheduler's own mutex, in this order:
 
+0. the scheduler is not running (not started yet, or stopped) → no next
+   attempt, status `"not running"`;
 1. the scheduler is in the waiting-for-clock state, the clock at read time
    is implausible, or it is behind `mark` → the status says so. While
    waiting or implausible there is no next attempt; the recorded waiting
@@ -352,8 +370,8 @@ state provider asks, under the scheduler's own mutex, in this order:
       scheduler state. While behind `mark` by no more than 25 h the next
    attempt is `nextOccurrence(rulesOfScene, mark)`. Behind it by more than
    25 h, the scheduler's next sample will reset the baseline (loop step 2),
-   so until then the status says the clock was corrected and there is no
-   next attempt (R9-F2);
+   so until then there is no next attempt and the status is the rewind
+   value, `"waiting: clock went back"` (R9-F2, R10-F3);
 2. otherwise the earliest occurrence handed to the scene's queue and not yet
    selected or dropped, counting only those that would still pass `eligible`
    (current epoch, within grace), even if a blocked worker has not yet
@@ -384,7 +402,9 @@ Fields:
 - `app.DeviceState` (scenes): `SceneNextScheduleAt time.Time` and
   `SceneNextScheduleIndex int`; zero time when there is none.
   `app.AppState.ScheduleStatus string`: empty, `"waiting for clock"`,
-  `"waiting: clock went back"`, or `"not running in this program"`.
+  `"waiting: clock went back"`, `"not running"` (a daemon scheduler before
+  its start or after its stop, normally only for a moment around a reload),
+  or `"not running in this program"`.
 - `app.AppState.ScheduleForecastOnly bool`: true only in the standalone TUI,
   where the state provider fills the two scene fields with a forecast and
   sets the status to `"not running in this program"`. The TUI model (shared
@@ -428,6 +448,12 @@ Fields:
   reload. On a marshal or write failure the in-memory editable config and
   its revision are unchanged and no reload is triggered. This applies to
   every field.
+- **Backups are never overwritten (R10-F2).** `backupConfig` names the
+  backup by the second and truncates an existing file of that name, so a
+  retry in the same second as a damaging write would replace the good backup
+  with the damaged file. It is changed to create the backup exclusively
+  (`O_EXCL`) and, when the name exists, to append `-2`, `-3`, … until it is
+  free.
 - **The write itself is unchanged (Q21).** Same path, same call, same
   inode: owner, group, mode, ACLs, links and symlink behaviour are exactly
   as today, and so are the permissions a save needs. It is not atomic, as
@@ -453,6 +479,9 @@ Fields:
 - Only the daemon runs schedules. The standalone TUI built from the same
   version displays them and states that they are not running there.
 - Config saves write the file the same way as before this change (Q21).
+  After a failed save, recover from the newest backup that is valid JSON. A
+  binary from before this change can overwrite a backup taken in the same
+  second, so after a rollback do not retry a failed save at once.
 
 - An older binary (daemon or standalone TUI) loads a config with schedules,
   ignores them, and removes `Schedules` and `Location` from the file on any
@@ -548,7 +577,9 @@ tests run with `-race`.
   change). With a marshal failure and with a write failure injected, the
   save returns an error, the in-memory editable config and the revision are
   unchanged, no reload is triggered, and the backup holds the previous
-  content. A location-only edit changes the revision. A save through a
+  content. With a write that truncates the file and fails, followed by a
+  retry within the same second, the first backup still holds the intact
+  content and the retry's backup has a different name. A location-only edit changes the revision. A save through a
   symlinked config path updates the target and leaves the link in place, and
   an existing config keeps its inode and mode, as today. — config provider
   tests.
@@ -594,6 +625,12 @@ tests run with `-race`.
   samples an implausible clock (item dropped, waiting state entered); the
   clock recovers to 08:04 before the loop wakes: a rule due at 08:03 does not
   fire, and scheduling continues from 08:04;
+  (p) a worker has taken an eligible occurrence when `StopScheduler` is
+  called, and `Scene.Close` is held back: the occurrence is dropped as
+  stopped, no state is published, no device is written, and the clock state
+  returned by `StopScheduler` is not changed by that worker afterwards;
+  (q) a one-time entry due at 08:00 with samples at 07:50 and 08:02 is
+  attempted;
   (o) the old scheduler has its mark at 08:02 and is waiting after an
   implausible sample; the clock recovers to 07:59 and a reload starts a new
   scheduler: a rule due at 08:00 is attempted and one due at 07:58 is not;
@@ -657,8 +694,11 @@ tests run with `-race`.
   clock back at a plausible 08:04 before the loop has sampled it, a read
   reports "waiting for the clock" and no next attempt. With the mark at
   30 Nov 08:02 and a one-time rule due on 28 Nov at 08:00, a read at 28 Nov
-  07:59 before the loop has sampled reports no next attempt with the
-  clock-corrected status, and a read after the loop's sample reports 08:00.
+  07:59 before the loop has sampled reports no next attempt with the status
+  `"waiting: clock went back"`, and a read after the loop's sample reports
+  08:00 with an empty status. A read of a generation before its scheduler
+  has started, and after `StopScheduler`, reports no next attempt and
+  `"not running"`.
   In the daemon TUI during a short rewind the scene shows the runtime
   next attempt (after the mark) with the clock status, not a forecast label.
   `/api/devices` and `/api/state` include the three fields for a
