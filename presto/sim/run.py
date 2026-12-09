@@ -123,6 +123,15 @@ async def tour(d):
     await d.shot("sheet-button")
     await d.tap(*SHEET_CLOSE)
     await d.wait(0.3)
+    await d.tap(*TAB[2])                  # scenes
+    await d.wait(0.4)
+    await d.shot("scenes")
+    for name, slot in (("evening", 0), ("movie", 1), ("garden", 2)):
+        await d.long_press(*SLOT[slot])   # scene detail: next scheduled change
+        await d.wait(0.4)                 # Evening soon, Movie > 18 h (weekday), Garden none
+        await d.shot("sheet-scene-" + name)
+        await d.tap(*SHEET_CLOSE)
+        await d.wait(0.3)
     await d.tap(*TAB[4])                  # settings
     await d.wait(0.4)
     await d.shot("settings")

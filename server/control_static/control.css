@@ -387,6 +387,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 /* auto-off countdown, after the state: "On · off in 12m" */
 .dev-timer::before { content: " · "; }
 .dev-timer[hidden] { display: none; }
+/* next scheduled scene change, after the state: "Off · next Evening 16:12" */
+.dev-sched::before { content: " · next "; }
+.dev-sched[hidden] { display: none; }
 .sheet-note { margin-top: 6px; }
 
 /* status badge on the icon's corner: spinner / ! / ? */
@@ -636,6 +639,11 @@ html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-sub { d
 html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-state { display: none; }
 html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-name { -webkit-line-clamp: 1; }
 html[data-variant="compact"] .dev-timer::before { content: none; }
+/* ... and so does a scene's next scheduled change: "next Evening 16:12" */
+html[data-variant="compact"] .dev[data-sync="ok"][data-sched="1"] .dev-sub { display: block; font-size: 0.68rem; }
+html[data-variant="compact"] .dev[data-sync="ok"][data-sched="1"] .dev-state { display: none; }
+html[data-variant="compact"] .dev[data-sync="ok"][data-sched="1"] .dev-name { -webkit-line-clamp: 1; }
+html[data-variant="compact"] .dev-sched::before { content: "next "; }
 html[data-variant="compact"] .section-head { min-height: 24px; }
 
 /* ---------- Brightness slider ---------- */

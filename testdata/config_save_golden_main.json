@@ -1,0 +1,148 @@
+{
+  "Agent": {
+    "Model": "some-model",
+    "SystemPrompt": ""
+  },
+  "Buttons": [
+    {
+      "ControlDevices": [
+        "single_press:Hall",
+        "double_press:on:Fan",
+        "long_press:brightness_up:10:Desk",
+        "triple_press:Evening"
+      ],
+      "DisableHomekit": false,
+      "EventInputName": "mock_driver|push_event|6",
+      "Name": "Wall"
+    }
+  ],
+  "ColorLights": [
+    {
+      "DigitalOutName": "mock_driver|d_out|7",
+      "DisableHomekit": false,
+      "Name": "Strip",
+      "RgbwOutName": "mock_driver|rgbw_out|8"
+    }
+  ],
+  "ControlServer": {
+    "Advertise": true,
+    "Enabled": true,
+    "Endpoint": "/control",
+    "Port": 0
+  },
+  "DimmableLights": [
+    {
+      "AnalogOutName": "mock_driver|a_out|4",
+      "DefaultSetpoint": 40,
+      "DigitalOutName": "mock_driver|d_out|3",
+      "DisableHomekit": false,
+      "Name": "Desk"
+    },
+    {
+      "AnalogOutName": "mock_driver|a_out|9",
+      "DefaultSetpoint": 0,
+      "DigitalOutName": "",
+      "DisableHomekit": false,
+      "Name": "Spot"
+    }
+  ],
+  "FakeDriver": {},
+  "HkAddress": "",
+  "HkDebug": false,
+  "HkDirectory": "./hk",
+  "HkPin": "12344321",
+  "Lights": [
+    {
+      "DigitalOutName": "mock_driver|d_out|1",
+      "DisableHomekit": false,
+      "Name": "Hall"
+    },
+    {
+      "DigitalOutName": "mock_driver|d_out|2",
+      "DisableHomekit": true,
+      "Name": "Porch lamp"
+    }
+  ],
+  "Name": "Golden home",
+  "Outlets": [
+    {
+      "DigitalOutName": "mock_driver|d_out|5",
+      "DisableHomekit": false,
+      "Name": "Fan"
+    }
+  ],
+  "Scenes": [
+    {
+      "Devices": [
+        "Hall",
+        "Desk",
+        "Porch lamp"
+      ],
+      "DisableHomekit": false,
+      "Name": "Evening",
+      "States": [
+        {
+          "Actions": [
+            "off:Hall",
+            "off:Desk",
+            "off:Porch lamp"
+          ],
+          "Name": "Off"
+        },
+        {
+          "Actions": [
+            "on:Hall",
+            "brightness:60:Desk",
+            "on:Desk",
+            "after:10m:off:Porch lamp"
+          ],
+          "Name": "On"
+        }
+      ],
+      "ToggleTimeoutSeconds": 3600
+    },
+    {
+      "Devices": [
+        "Evening",
+        "Fan"
+      ],
+      "DisableHomekit": false,
+      "Name": "Night",
+      "States": [
+        {
+          "Actions": [
+            "off:Fan"
+          ],
+          "Name": "Off"
+        },
+        {
+          "Actions": [
+            "off:Evening",
+            "on:Fan",
+            "after:30m:off:Fan"
+          ],
+          "Name": "Sleep"
+        }
+      ]
+    }
+  ],
+  "Shelly": {
+    "DiscoverAll": false,
+    "MqttBroker": "mqtt://192.168.1.10:1883",
+    "MqttClientId": "swkit-golden"
+  },
+  "SshServer": {
+    "AuthorizedKeysPath": "",
+    "BindAddress": "",
+    "Enabled": true,
+    "HostKeyPath": "",
+    "IdleTimeoutSeconds": 0,
+    "MaxSessions": 4,
+    "MaxTimeoutSeconds": 0,
+    "Port": 2222
+  },
+  "WebServer": {
+    "Enabled": true,
+    "Port": 8080
+  }
+}

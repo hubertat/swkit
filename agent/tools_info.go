@@ -13,7 +13,7 @@ import (
 func registerInfoTools(registry *ToolRegistry, controller app.DeviceController) {
 	registry.Register(Tool{
 		Name:        "list_devices",
-		Description: "List all devices with their current states. Optionally filter by device type. auto_off_seconds is a device's configured auto-off period and auto_off_in_ms the time left before it is switched off automatically (each present only when set).",
+		Description: "List all devices with their current states. Optionally filter by device type. auto_off_seconds is a device's configured auto-off period and auto_off_in_ms the time left before it is switched off automatically (each present only when set)." + scheduleToolDoc,
 		InputSchema: anthropic.ToolInputSchemaParam{
 			Properties: map[string]any{
 				"type": map[string]any{
@@ -86,6 +86,8 @@ func makeListDevices(controller app.DeviceController) func(context.Context, json
 			// AutoOffNotRunning marks a configured period in a program that
 			// does not run auto-off timers (the standalone TUI).
 			AutoOffNotRunning bool `json:"auto_off_not_running,omitempty"`
+			// Scenes: schedules and the next scheduled change (CHG-002).
+			sceneScheduleView
 		}
 
 		now := time.Now()
@@ -105,6 +107,7 @@ func makeListDevices(controller app.DeviceController) func(context.Context, json
 				AutoOffSeconds:    d.AutoOffSeconds,
 				AutoOffInMs:       d.AutoOffRemaining(now).Milliseconds(),
 				AutoOffNotRunning: d.AutoOffSeconds > 0 && !state.AutoOffRunning,
+				sceneScheduleView: sceneSchedule(d, state, now),
 			})
 		}
 

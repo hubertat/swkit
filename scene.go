@@ -38,9 +38,14 @@ type SceneConfig struct {
 //
 // Any of these may be prefixed with "after:<duration>:" to run that long after
 // the state is activated, e.g. "after:10m:off:Porch".
+//
+// Schedules (CHG-002) are the times the scene switches to this state on its
+// own; see app.ScheduleEntry and sceneScheduler. Omitted from the file when
+// empty.
 type SceneStateConfig struct {
-	Name    string
-	Actions []string
+	Name      string
+	Actions   []string
+	Schedules []app.ScheduleEntry `json:",omitempty"`
 }
 
 // Scene drives Controllable devices directly, as an alternative to HomeKit
@@ -51,7 +56,7 @@ type SceneStateConfig struct {
 // and the APIs) first selects its target state under sc.mu: it validates or
 // chooses the index, publishes it as the current state, records changedAt,
 // cancels the previous activation's delayed steps, schedules its own, and
-// takes a FIFO ticket. Toggle chooses its next state inside that same
+// takes a FIFO ticket. A closed scene does nothing (ErrSceneClosed). Toggle chooses its next state inside that same
 // critical section, so concurrent toggles always pick distinct consecutive
 // states. The current state is therefore published at selection time, before
 // its immediate steps have run.
@@ -80,7 +85,9 @@ type SceneStateConfig struct {
 // running and the later activation waits for it, then applies on top.
 //
 // sc.mu is never held across a driver call; applyMu is (on purpose). Lock
-// order is applyMu -> sc.mu, never the reverse. Close only takes sc.mu, so it
+// order is applyMu -> sc.mu, never the reverse; a scheduled activation's
+// admit takes the scheduler's mutex inside sc.mu (applyMu -> sc.mu ->
+// sceneScheduler.mu, the last a leaf). Close only takes sc.mu, so it
 // never waits for a driver; activations queued behind a stuck driver call stay
 // queued until it returns (see "Accepted Open Issues" #2 in CLAUDE.md).
 type Scene struct {
@@ -103,6 +110,11 @@ type Scene struct {
 	pending    []func()  // cancel funcs for the current activation's delayed steps
 	closed     bool
 	nextTicket uint64 // next FIFO ticket handed out at selection time
+
+	// hookAdmitted, when set (tests only), runs inside sc.mu right after a
+	// scheduled activation was admitted and before its selection is
+	// committed, with the scheduler's mutex still held.
+	hookAdmitted func()
 
 	// applyMu serializes applying steps (see the type comment). It is held
 	// across driver calls on purpose; sc.mu never is, so selecting, cancelling
@@ -288,19 +300,61 @@ func (sc *Scene) ToggleState() (int, error) {
 	})
 }
 
+// ErrSceneClosed is returned by every activation of a scene that has been
+// closed (its SwKit is being reloaded or shut down). Such an activation has no
+// side effects: no state is selected, nothing is scheduled and no step runs.
+var ErrSceneClosed = errors.New("scene is closed")
+
+// errSceneNotFromOff is returned by ActivateScheduled when an OnlyFromOff
+// activation finds the scene in a state other than 0 at selection.
+var errSceneNotFromOff = errors.New("scene is not in state 0")
+
 // activate is the single activation path. pick chooses the state while sc.mu
 // is held (it receives the current state and the selection time); see the
 // Scene type comment for the selection / FIFO apply protocol. It returns the
-// selected index, or an error without side effects if pick fails.
+// selected index, or an error without side effects if pick fails or the scene
+// is closed (ErrSceneClosed).
 func (sc *Scene) activate(pick func(current int, now time.Time) (int, error)) (int, error) {
+	return sc.activateWith(nil, pick, nil)
+}
+
+// activateWith is activate with two optional hooks used by scheduled
+// activations:
+//
+//   - admit runs inside sc.mu, after the closed check and before pick. If it
+//     returns an error the activation stops there with no side effects and
+//     that error is returned. Otherwise the returned release func is called
+//     once the selection is committed (or pick has failed), still inside
+//     sc.mu and before any FIFO wait or driver call. The scheduler uses it to
+//     hold its own mutex (a leaf below sc.mu) across the commit.
+//   - selected runs after sc.mu is released and before the FIFO wait, with the
+//     selected index, only when a state was selected.
+func (sc *Scene) activateWith(admit func() (release func(), err error), pick func(current int, now time.Time) (int, error), selected func(stateIndex int)) (int, error) {
 	// Select, publish, cancel and schedule under sc.mu, which is never held
 	// across a driver call. Bumping the generation here, before waiting for
 	// applyMu below, is what makes a delayed step that has not started yet
 	// skip itself.
 	sc.mu.Lock()
+	if sc.closed {
+		sc.mu.Unlock()
+		return 0, fmt.Errorf("scene %s: %w", sc.name, ErrSceneClosed)
+	}
+	release := func() {}
+	if admit != nil {
+		r, err := admit()
+		if err != nil {
+			sc.mu.Unlock()
+			return 0, err
+		}
+		release = r
+		if sc.hookAdmitted != nil {
+			sc.hookAdmitted()
+		}
+	}
 	now := sc.now()
 	stateIndex, err := pick(sc.current, now)
 	if err != nil {
+		release()
 		sc.mu.Unlock()
 		return 0, err
 	}
@@ -311,14 +365,16 @@ func (sc *Scene) activate(pick func(current int, now time.Time) (int, error)) (i
 	gen := sc.gen
 	ticket := sc.nextTicket
 	sc.nextTicket++
-	if !sc.closed {
-		for _, batch := range delayedBatches(state.actions) {
-			batch := batch
-			sc.pending = append(sc.pending, sc.afterFunc(batch[0].delay, func() { sc.runDelayed(gen, ticket, state.name, batch) }))
-		}
+	for _, batch := range delayedBatches(state.actions) {
+		batch := batch
+		sc.pending = append(sc.pending, sc.afterFunc(batch[0].delay, func() { sc.runDelayed(gen, ticket, state.name, batch) }))
 	}
+	release()
 	sc.mu.Unlock()
 
+	if selected != nil {
+		selected(stateIndex)
+	}
 	sc.logger.Debug("activating scene state", "scene", sc.name, "state", state.name, "index", stateIndex)
 
 	// Apply in selection order: wait for every earlier activation's
@@ -331,7 +387,8 @@ func (sc *Scene) activate(pick func(current int, now time.Time) (int, error)) (i
 	}
 	defer func() {
 		// Deferred so a panicking device cannot wedge every later
-		// activation behind an unserved ticket.
+		// activation behind an unserved ticket. A closed scene still
+		// releases its ticket, so the queue keeps moving.
 		sc.serving++
 		sc.applyCond.Broadcast()
 	}()
@@ -341,11 +398,47 @@ func (sc *Scene) activate(pick func(current int, now time.Time) (int, error)) (i
 		if a.delay > 0 {
 			continue
 		}
+		// A scene closed while this activation waited (or between two of
+		// its steps) starts no further step. A step already started runs to
+		// completion: it cannot be interrupted.
+		if sc.isClosed() {
+			sc.logger.Debug("scene closed, remaining steps not applied", "scene", sc.name, "state", state.name)
+			break
+		}
 		if err := a.apply(); err != nil {
 			errs = errors.Join(errs, err)
 		}
 	}
 	return stateIndex, errs
+}
+
+// ActivateScheduled is the scheduler's activation path (see sceneScheduler).
+// Inside the selection critical section (sc.mu), in this order:
+//
+//  1. a closed scene returns ErrSceneClosed with no side effects (admit is
+//     not called);
+//  2. admit decides whether the occurrence is still to be carried out; if it
+//     returns an error, that error is returned with no side effects. When it
+//     admits, its release func runs once the selection is committed (or
+//     skipped), still inside sc.mu;
+//  3. with onlyFromOff, a scene not in state 0 returns errSceneNotFromOff
+//     with no side effects;
+//  4. otherwise stateIndex is selected exactly as Activate would select it.
+//
+// selected (may be nil) is called after the selection is committed and
+// before the activation waits for its FIFO turn or touches a device. After
+// selection the activation is an ordinary one: the returned error aggregates
+// immediate step failures, and the state stays selected.
+func (sc *Scene) ActivateScheduled(stateIndex int, onlyFromOff bool, admit func() (release func(), err error), selected func(stateIndex int)) (int, error) {
+	return sc.activateWith(admit, func(current int, _ time.Time) (int, error) {
+		if stateIndex < 0 || stateIndex >= len(sc.states) {
+			return 0, fmt.Errorf("scene %s: invalid state index %d", sc.name, stateIndex)
+		}
+		if onlyFromOff && current != 0 {
+			return 0, fmt.Errorf("scene %s: %w (current state %d)", sc.name, errSceneNotFromOff, current)
+		}
+		return stateIndex, nil
+	}, selected)
 }
 
 // delayedBatches groups a state's delayed actions by delay, in order of first
@@ -392,6 +485,13 @@ func (sc *Scene) runDelayed(gen, ticket uint64, stateName string, batch []sceneA
 	}
 }
 
+// isClosed reports whether the scene has been closed.
+func (sc *Scene) isClosed() bool {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.closed
+}
+
 // isCurrent reports whether gen is still the scene's active generation.
 func (sc *Scene) isCurrent(gen uint64) bool {
 	sc.mu.Lock()
@@ -410,10 +510,13 @@ func (sc *Scene) cancelPendingLocked() {
 	sc.gen++
 }
 
-// Close cancels all pending delayed actions; later activations still apply
-// their immediate actions but schedule nothing. It only takes sc.mu, so it
-// never waits for a driver call; a delayed batch already waiting for its turn
-// wakes when its activation finishes and then skips itself as closed.
+// Close cancels all pending delayed actions and makes the scene inert: every
+// later activation, from any caller, returns ErrSceneClosed with no side
+// effects, and an activation already selected starts no further immediate
+// step (one already started runs to completion). It only takes sc.mu, so it
+// never waits for a driver call; activations and delayed batches waiting for
+// their turn wake when the stuck one finishes, skip their steps and still
+// release their ticket.
 func (sc *Scene) Close() {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -428,6 +531,10 @@ func (sc *Scene) Toggle() {
 		return
 	}
 	if _, err := sc.ToggleState(); err != nil {
+		if errors.Is(err, ErrSceneClosed) {
+			sc.logger.Debug("scene toggle ignored: scene closed", "scene", sc.name)
+			return
+		}
 		sc.logger.Error("scene toggle failed", "scene", sc.name, "err", err)
 	}
 }
@@ -443,6 +550,10 @@ func (sc *Scene) SetValue(state bool) {
 		target = 1
 	}
 	if err := sc.Activate(target); err != nil {
+		if errors.Is(err, ErrSceneClosed) {
+			sc.logger.Debug("scene SetValue ignored: scene closed", "scene", sc.name)
+			return
+		}
 		sc.logger.Error("scene SetValue failed", "scene", sc.name, "state", state, "err", err)
 	}
 }

@@ -27,7 +27,42 @@ type SwKitProvider struct {
 	sw      *SwKit
 	namesMu sync.RWMutex
 	names   map[string]string
+
+	// hookResolved, when set (tests only), runs in GetState and
+	// PreviewSchedule right after the SwKit was resolved and p.mu released.
+	hookResolved func()
+	// hookPreviewSlot, when set (tests only), runs in PreviewSchedule while
+	// it holds a forecast slot, before the forecast.
+	hookPreviewSlot func()
+
+	// The preview's work budget (see PreviewSchedule): at most
+	// previewSlots forecasts run at once, and draft sites share a small
+	// bounded set of resolvers (with their sun caches).
+	previewOnce   sync.Once
+	previewSem    chan struct{}
+	previewMu     sync.Mutex
+	previewDrafts []previewDraft // oldest first, at most previewDraftCap
 }
+
+// previewDraft is a resolver for one draft site, kept across requests.
+type previewDraft struct {
+	loc      *time.Location
+	lat, lon float64
+	res      scheduleResolver
+}
+
+const (
+	// previewSlots bounds concurrent preview forecasts. A cold sun
+	// forecast at a polar site can compute a year of crossings; the
+	// endpoint is unauthenticated, so requests beyond this wait.
+	previewSlots = 2
+	// previewDraftCap bounds the draft-site resolvers kept for reuse.
+	previewDraftCap = 4
+)
+
+// previewSlotWait is how long a preview waits for a forecast slot before
+// it gives up with app.ErrSchedulePreviewBusy (a var for tests).
+var previewSlotWait = 2 * time.Second
 
 // NewStateProvider creates a new state provider for the given SwKit instance
 func NewStateProvider(sw *SwKit) *SwKitProvider {
@@ -188,11 +223,18 @@ func (p *SwKitProvider) GetState() app.AppState {
 	p.mu.RLock()
 	sw := p.sw
 	p.mu.RUnlock()
+	if p.hookResolved != nil {
+		p.hookResolved()
+	}
 
 	state := app.AppState{
 		Name:           sw.Name,
 		Timestamp:      time.Now(),
 		AutoOffRunning: sw.autoOff.Enabled(),
+		// The scheduler is this generation's: a read during a reload sees
+		// one generation throughout.
+		ScheduleStatus:       sw.SchedulerStatus(),
+		ScheduleForecastOnly: !sw.schedulerEnabled,
 	}
 
 	// Collect driver states in stable alphabetical order
@@ -253,6 +295,7 @@ func (p *SwKitProvider) GetState() app.AppState {
 
 	for _, scene := range sw.scenes {
 		ds := p.buildSceneState(scene)
+		fillSceneSchedule(&ds, sw, scene)
 		state.Devices = append(state.Devices, ds)
 	}
 
@@ -614,6 +657,145 @@ func (p *SwKitProvider) buildSceneState(scene *Scene) app.DeviceState {
 	}
 }
 
+// fillSceneSchedule adds the scene's next scheduled attempt (the daemon) or
+// its forecast (a program that does not run schedules) to ds. Next takes
+// only the scheduler's mutex and does no device I/O.
+func fillSceneSchedule(ds *app.DeviceState, sw *SwKit, sc *Scene) {
+	s := sw.scheduler
+	if s == nil {
+		return
+	}
+	ds.SceneSchedules = s.SceneSchedules(sc)
+	var next sceneNextAttempt
+	if sw.schedulerEnabled {
+		next = s.Next(sc)
+	} else {
+		next = s.Forecast(sc, s.now().Round(0))
+	}
+	if next.At.IsZero() {
+		return
+	}
+	ds.SceneNextScheduleAt = next.At.In(s.res.loc)
+	ds.SceneNextScheduleIndex = next.StateIndex
+}
+
+// PreviewSchedule forecasts one schedule entry for the Scene Studio
+// (app.SchedulePreviewer): up to three instants after now, in the
+// controller's zone. With draft (an editor's unsaved location) the forecast
+// uses it; otherwise the active runtime location, the immutable copy the
+// running generation was set up with (not the config the provider may have
+// saved since). The SwKit is resolved once, so a preview during a reload
+// sees one generation. Errors are the shared validators' messages.
+func (p *SwKitProvider) PreviewSchedule(ctx context.Context, entry app.ScheduleEntry, draft *app.Location) (app.SchedulePreview, error) {
+	p.mu.RLock()
+	sw := p.sw
+	p.mu.RUnlock()
+	if p.hookResolved != nil {
+		p.hookResolved()
+	}
+
+	res := newScheduleResolver(nil, nil)
+	now := time.Now
+	if s := sw.scheduler; s != nil {
+		res, now = s.Resolver(), s.now
+	}
+	// Validate first, then wait for a slot, then check the request is still
+	// wanted, and only then touch the shared draft resolvers: a rejected or
+	// cancelled request never creates or evicts one (review 2, finding 3).
+	if draft != nil {
+		if errs := app.ValidateLocation(draft); len(errs) > 0 {
+			return app.SchedulePreview{}, errors.Join(errs...)
+		}
+	}
+	rule, err := app.ParseScheduleEntry(app.NormalizeScheduleEntry(entry))
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	site := draft
+	if site == nil && res.hasSite {
+		lat, lon := res.lat, res.lon
+		site = &app.Location{Latitude: &lat, Longitude: &lon}
+	}
+	if err := app.ScheduleLocationError(rule, site); err != nil {
+		return app.SchedulePreview{}, err
+	}
+
+	release, err := p.acquirePreviewSlot(ctx)
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return app.SchedulePreview{}, err
+	}
+	if p.hookPreviewSlot != nil {
+		p.hookPreviewSlot()
+	}
+	// A clock time needs only the zone, which a draft shares with the
+	// active resolver: no draft sun cache for it.
+	if draft != nil && rule.At.IsSun() {
+		res = p.draftResolver(res, draft)
+	}
+
+	t := now().Round(0)
+	occ, note, err := res.forecastCtx(ctx, rule, t, 3)
+	if err != nil {
+		return app.SchedulePreview{}, err
+	}
+	out := app.SchedulePreview{Occurrences: make([]time.Time, 0, len(occ)), Note: note, Now: t.In(res.loc)}
+	for _, o := range occ {
+		out.Occurrences = append(out.Occurrences, o.In(res.loc))
+	}
+	out.Zone, _ = t.In(res.loc).Zone()
+	return out, nil
+}
+
+// acquirePreviewSlot waits for one of the previewSlots forecast slots: it
+// gives up with ctx's error when the request is cancelled and with
+// app.ErrSchedulePreviewBusy after previewSlotWait. release frees the slot.
+func (p *SwKitProvider) acquirePreviewSlot(ctx context.Context) (release func(), err error) {
+	p.previewOnce.Do(func() { p.previewSem = make(chan struct{}, previewSlots) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(previewSlotWait)
+	defer timer.Stop()
+	select {
+	case p.previewSem <- struct{}{}:
+		return func() { <-p.previewSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, app.ErrSchedulePreviewBusy
+	}
+}
+
+// draftResolver returns the resolver for a draft site in active's zone:
+// active itself when the draft is the active site, otherwise one of the
+// previewDraftCap resolvers kept for recent drafts (keyed by zone and
+// coordinates, -0 read as 0), so repeated previews of one draft share a sun
+// cache instead of recomputing it per request. The oldest is dropped.
+func (p *SwKitProvider) draftResolver(active scheduleResolver, draft *app.Location) scheduleResolver {
+	lat, lon, _ := draft.Coordinates()
+	lat, lon = lat+0, lon+0 // -0 -> 0
+	if active.hasSite && active.lat == lat && active.lon == lon {
+		return active
+	}
+	p.previewMu.Lock()
+	defer p.previewMu.Unlock()
+	for _, d := range p.previewDrafts {
+		if d.loc == active.loc && d.lat == lat && d.lon == lon {
+			return d.res
+		}
+	}
+	res := newScheduleResolver(active.loc, &app.Location{Latitude: &lat, Longitude: &lon})
+	if len(p.previewDrafts) >= previewDraftCap {
+		p.previewDrafts = append(p.previewDrafts[:0:0], p.previewDrafts[1:]...)
+	}
+	p.previewDrafts = append(p.previewDrafts, previewDraft{loc: active.loc, lat: lat, lon: lon, res: res})
+	return res
+}
+
 func isOutputHealthy(output drivers.DigitalOutput) bool {
 	if output == nil {
 		return false
@@ -656,6 +838,11 @@ func (p *SwKitProvider) ToggleDevice(index int) app.ControlResult {
 			return app.ControlResult{DeviceName: scene.Name(), Action: "toggle"}
 		}
 		idx, err := scene.ToggleState()
+		if errors.Is(err, ErrSceneClosed) {
+			// Closed by a reload after the lookup (Q20): nothing was
+			// selected, so there is no state to acknowledge.
+			return app.ControlResult{DeviceName: scene.Name(), Action: "toggle", Error: err}
+		}
 		if err != nil {
 			// The state is still selected (see Scene.ToggleState); a
 			// partial step failure is logged, as Scene.Toggle does, not
@@ -712,7 +899,38 @@ func setDeviceValue(device Controllable, state bool) error {
 	if c, ok := device.(deviceCommander); ok {
 		return c.setValue(state)
 	}
+	if sc, ok := device.(*Scene); ok {
+		return setSceneValue(sc, state)
+	}
 	device.SetValue(state)
+	return nil
+}
+
+// setSceneValue is Scene.SetValue for the control provider: it returns
+// ErrSceneClosed when the scene was closed (by a reload) after it was looked
+// up, so that no state is acknowledged (Q20). A step error after the state
+// was selected is logged and not returned, as SetValue does: the selection
+// is acknowledged.
+func setSceneValue(sc *Scene, state bool) error {
+	target := 0
+	if state {
+		if len(sc.states) < 2 {
+			// A closed scene is refused here too (review finding 8): the
+			// no-op must not acknowledge a state for it.
+			if sc.isClosed() {
+				return ErrSceneClosed
+			}
+			sc.logger.Debug("scene SetValue(true) ignored: no non-off state", "scene", sc.name)
+			return nil
+		}
+		target = 1
+	}
+	if err := sc.Activate(target); err != nil {
+		if errors.Is(err, ErrSceneClosed) {
+			return err
+		}
+		sc.logger.Error("scene SetValue failed", "scene", sc.name, "state", state, "err", err)
+	}
 	return nil
 }
 

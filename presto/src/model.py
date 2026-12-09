@@ -103,6 +103,34 @@ def auto_off_period(seconds):
     return (("%dh" % h) if h else "") + (("%dm" % m) if m else "") + (("%ds" % sec) if sec else "")
 
 
+SCHED_WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+SCHED_WEEKDAY_AFTER_MS = 18 * 3600 * 1000
+
+
+def _weekday(y, m, d):
+    """0 = Sunday, for a civil date (Sakamoto; no datetime on the panel)."""
+    if m < 3:
+        y -= 1
+    return (y + y // 4 - y // 100 + y // 400 + (0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4)[m - 1] + d) % 7
+
+
+def schedule_parts(local):
+    """(year, month, day, "HH", "MM") taken as text from an RFC 3339 string
+    with the controller's offset, as control.js does: the controller's wall
+    time, never converted. None when it does not look like one."""
+    if not isinstance(local, str) or len(local) < 16:
+        return None
+    if local[4] != "-" or local[7] != "-" or local[10] != "T" or local[13] != ":":
+        return None
+    for a, b in ((0, 4), (5, 7), (8, 10), (11, 13), (14, 16)):
+        if not local[a:b].isdigit():
+            return None
+    y, mo, d = int(local[0:4]), int(local[5:7]), int(local[8:10])
+    if not 1 <= mo <= 12:
+        return None
+    return y, mo, d, local[11:13], local[14:16]
+
+
 def dur_label(s):
     if s >= 3600:
         return "%d h" % (s // 3600)
@@ -153,6 +181,16 @@ class Model:
         self.flash = {}           # index -> ticks when "confirmed" flash ends
         self.poll_now = False     # set to request an immediate poll
         self.resuming = False     # polling just resumed after screen off (panel only)
+        # Wake generation: bumped by every resume(); each poll captures it
+        # when it starts. sched_wait_gen is the generation a poll must have
+        # started in for the scheduled-change line to show again, None once
+        # such a poll has been answered. It gates that line only (see
+        # schedule_next): a poll already in flight when the panel slept turns
+        # freshness() "live" but carries a snapshot taken before the wake,
+        # which a cached occurrence may have passed since. A counter, not
+        # ticks: a poll and a wake in the same millisecond are still ordered.
+        self.wake_gen = 0
+        self.sched_wait_gen = None
         self.on_press = lambda dev: None  # a button reported a new press
 
     # ---------- helpers ----------
@@ -324,6 +362,25 @@ class Model:
             v.auto_off_ms = max(1, left - ticks_diff(ticks_ms(), self.snapshot_at))
         v.recent = kind == "input" and bool(dev.get("last_event_type")) and self.event_age(dev) < RECENT_PRESS_MS
         return v
+
+    def schedule_next(self, dev):
+        """A scene's next scheduled change as the detail sheet prints it,
+        "Evening 16:12" (control.js scheduleNext): the state name and the
+        HH:MM of schedule_next_local, with the weekday when it is more than
+        18 h away. "" when the fields are absent (no schedule, or an older
+        controller), when polls are stale or "Updating…", and from the wake
+        until a poll that started after it has been answered: the snapshot
+        cached over the sleep is old and its occurrence may have passed."""
+        if kind_of(dev) != "scene" or self.sched_wait_gen is not None:
+            return ""
+        state = dev.get("schedule_next_state")
+        parts = schedule_parts(dev.get("schedule_next_local"))
+        if not state or parts is None or self.freshness()[0] not in ("live", "aging"):
+            return ""
+        y, mo, d, hh, mm = parts
+        left = (dev.get("schedule_next_in_ms") or 0) - ticks_diff(ticks_ms(), self.snapshot_at)
+        day = (SCHED_WEEKDAYS[_weekday(y, mo, d)] + " ") if left > SCHED_WEEKDAY_AFTER_MS else ""
+        return "%s %s%s:%s" % (state, day, hh, mm)
 
     def reported_text(self, dev, it):
         if it.kind == "bri":
@@ -542,7 +599,10 @@ class Model:
 
     # ---------- polling ----------
 
-    def apply_snapshot(self, lst, started_at):
+    def apply_snapshot(self, lst, started_at, wake_gen=None):
+        """Applies a /api/devices answer. started_at is the ticks when its
+        poll started; wake_gen the wake generation it started in (None: not
+        known, which never opens the scheduled-change gate)."""
         now = ticks_ms()
         self.snapshot_at = now
         self.last_ok_at = now
@@ -575,6 +635,12 @@ class Model:
                 it = self.get_intent(index, slot)
                 if it is not None and (d is None or d.get("name") != it.name):
                     self.clear_intent(index, slot, it)
+        if self.sched_wait_gen is not None and wake_gen is not None and wake_gen >= self.sched_wait_gen:
+            # The first answer to a poll that started after the wake: the
+            # scheduled-change line may show again, whether or not the
+            # device fields differ from the cached ones.
+            self.sched_wait_gen = None
+            changed.extend(d["index"] for d in lst if d.get("schedule_next_local"))
         self.devices = nxt
         self.order = order
         key = "|".join("%s:%s:%s" % (d["index"], d.get("type"), d.get("name")) for d in lst)
@@ -600,6 +666,7 @@ class Model:
 
     async def poll(self):
         started = ticks_ms()
+        gen = self.wake_gen
         try:
             data = await self.client.get("/api/devices", POLL_TIMEOUT_S)
         except Exception as e:  # noqa: BLE001
@@ -615,7 +682,7 @@ class Model:
             self.changed()
             return False
         self.resuming = False
-        self.apply_snapshot(data, started)
+        self.apply_snapshot(data, started, gen)
         return True
 
     def resume(self):
@@ -624,6 +691,8 @@ class Model:
         "Updating…" rather than as a lost connection: the data is old because
         the panel chose not to ask, not because the controller went away."""
         self.resuming = True
+        self.wake_gen += 1
+        self.sched_wait_gen = self.wake_gen
         self.poll_now = True
         self.changed()
 
@@ -674,9 +743,10 @@ class Model:
 
 def _same(a, b):
     """Equal for display purposes: the event age and the auto-off time left
-    tick on every poll (the len() check still sees one appear or vanish)."""
+    tick on every poll (the len() check still sees one appear or vanish; so
+    does a changed next scheduled time or state)."""
     for k, v in b.items():
-        if k in ("last_event_age_ms", "_event_at", "auto_off_in_ms"):
+        if k in ("last_event_age_ms", "_event_at", "auto_off_in_ms", "schedule_next_in_ms"):
             continue
         if a.get(k) != v:
             return False

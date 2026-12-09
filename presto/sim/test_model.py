@@ -474,6 +474,160 @@ async def test_no_auto_off_fields_is_unchanged():
     assert m.status(d, m.view(d))[2] == "Switches off in 1m 30s. Updated just now"
 
 
+def scene(index=0, **kw):
+    d = dev(index, type="scene", name="Evening", scene_count=3, scene_index=0, scene_state="Off", scene_next=1)
+    d.update(kw)
+    return d
+
+
+SCHED = dict(schedule_next_in_ms=2 * 3600 * 1000, schedule_next_local="2026-11-30T16:12:00+01:00",
+             schedule_next_state="Evening")
+
+
+async def test_schedule_next_text():
+    # Not converted: the controller's wall time, whatever the offset.
+    m, c, _ = setup(scene(**SCHED))
+    d = m.devices[0]
+    assert m.schedule_next(d) == "Evening 16:12", m.schedule_next(d)
+    m, c, _ = setup(scene(**dict(SCHED, schedule_next_local="2026-11-30T16:12:00-08:00")))
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+    # The weekday when more than 18 h away, from the date in the string.
+    m, c, _ = setup(scene(**dict(SCHED, schedule_next_in_ms=18 * 3600 * 1000 + 1, schedule_next_local="2026-12-01T10:30:00+01:00")))
+    assert m.schedule_next(m.devices[0]) == "Evening Tue 10:30", m.schedule_next(m.devices[0])
+    m, c, _ = setup(scene(**dict(SCHED, schedule_next_in_ms=18 * 3600 * 1000)))
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"     # exactly 18 h: no weekday
+    # Time since the snapshot counts: 18 h + 1 s away, 2 s later it is under.
+    m, c, _ = setup(scene(**dict(SCHED, schedule_next_in_ms=18 * 3600 * 1000 + 1000)))
+    assert "Mon" in m.schedule_next(m.devices[0])
+    advance(2000)
+    m.last_ok_at = clock[0]
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+    # Weekdays across a month and a year end, and a leap day.
+    assert [M._weekday(*x) for x in ((2026, 11, 30), (2026, 12, 31), (2027, 1, 1), (2028, 2, 29), (2000, 1, 1))] == [1, 4, 5, 2, 6]
+
+
+async def test_schedule_next_absent_or_not_a_scene():
+    m, c, _ = setup(scene())                                    # no schedule, or an older controller
+    assert m.schedule_next(m.devices[0]) == ""
+    m, c, _ = setup(scene(schedule_next_in_ms=5000))             # partial fields
+    assert m.schedule_next(m.devices[0]) == ""
+    m, c, _ = setup(scene(schedule_next_state="Evening", schedule_next_local="soon"))
+    assert m.schedule_next(m.devices[0]) == ""
+    m, c, _ = setup(dev(**SCHED))                                # only scenes show it
+    assert m.schedule_next(m.devices[0]) == ""
+    # A scene's other behaviour is the same with and without the fields.
+    a, _, _ = setup(scene())
+    b, _, _ = setup(scene(**SCHED))
+    assert a.view(a.devices[0]).sub == b.view(b.devices[0]).sub == "Off"
+
+
+async def test_schedule_next_ticking_time_does_not_redraw():
+    m, c, _ = setup(scene(**SCHED))
+    v0 = m.version
+    advance(2000)
+    m.apply_snapshot([scene(**dict(SCHED, schedule_next_in_ms=2 * 3600 * 1000 - 2000))], clock[0])
+    assert m.version == v0
+    m.apply_snapshot([scene(**dict(SCHED, schedule_next_local="2026-11-30T16:13:00+01:00"))], clock[0])
+    assert m.version > v0                                        # a new time does
+
+
+async def test_schedule_next_hidden_when_stale():
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    assert m.freshness()[0] == "stale" and m.schedule_next(m.devices[0]) == ""
+    m.apply_snapshot([scene(**SCHED)], clock[0])
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+
+
+async def test_schedule_next_gate_after_wake():
+    # The occurrence passed while polling was paused: the cached snapshot
+    # still holds it, and it must not be shown after the wake.
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    gen_before = m.wake_gen
+    m.resume()
+    assert m.schedule_next(m.devices[0]) == ""
+    # A poll that was already in flight when the panel went to sleep started
+    # before the wake. The model turns live on its answer, the line stays hidden.
+    before = clock[0] - 61000
+    m.apply_snapshot([scene(**SCHED)], before, gen_before)
+    m.resuming = False
+    assert m.freshness()[0] == "live" and m.schedule_next(m.devices[0]) == "", m.freshness()
+    # A poll that started after the wake: shown again, even though the
+    # device fields are unchanged (only the ticking time differs), and the
+    # scene is repainted.
+    advance(300)
+    started = clock[0]
+    advance(200)
+    m.take_dirty()
+    m.apply_snapshot([scene(**SCHED)], started, m.wake_gen)
+    d = m.devices[0]
+    assert m.schedule_next(d) == "Evening 16:12", m.schedule_next(d)
+    assert m.take_dirty() == {0}, "the scene detail must be repainted when the gate opens"
+    # Not hidden again by later polls.
+    advance(2000)
+    m.apply_snapshot([scene(**SCHED)], clock[0] - 100, m.wake_gen)
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+
+
+async def test_schedule_next_gate_same_tick():
+    # Review finding 9: a poll that starts, then the wake, all in one
+    # millisecond. The poll started before the wake, so its answer must not
+    # open the gate; a poll started after the wake in the same millisecond
+    # must. Driven through poll() with a held reply.
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    release = asyncio.Event()
+
+    async def held(path, timeout=5.0):
+        await release.wait()
+        return [scene(**SCHED)]
+    c.get = held
+    early = asyncio.create_task(m.poll())
+    await asyncio.sleep(0)                  # the poll has started (same tick)
+    m.resume()                              # the wake, in the same millisecond
+    release.set()
+    assert await early
+    m.resuming = False
+    assert m.freshness()[0] == "live" and m.schedule_next(m.devices[0]) == "", "a poll started before the wake opened the gate"
+
+    async def now(path, timeout=5.0):
+        return [scene(**SCHED)]
+    c.get = now
+    assert await m.poll()                   # started after the wake, same tick
+    assert m.schedule_next(m.devices[0]) == "Evening 16:12"
+
+
+async def test_schedule_next_gate_with_poll():
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    m.resume()
+    answers = [[scene(**SCHED)]]
+
+    async def get(path, timeout=5.0):
+        return answers[0]
+    c.get = get
+    assert await m.poll()
+    assert m.freshness()[0] == "live" and m.schedule_next(m.devices[0]) == "Evening 16:12"
+    # A failed first poll after the wake leaves it hidden (and stale).
+    m, c, _ = setup(scene(**SCHED))
+    advance(60000)
+    m.resume()
+
+    async def down(path, timeout=5.0):
+        raise OSError("unreachable")
+    c.get = down
+    assert not await m.poll()
+    assert m.schedule_next(m.devices[0]) == ""
+    # The auto-off countdown has its own, simpler rule: unaffected by the gate.
+    m, c, _ = setup(dev(is_on=True, auto_off_seconds=600, auto_off_in_ms=125000))
+    advance(1000)
+    m.resume()
+    m.apply_snapshot([dev(is_on=True, auto_off_seconds=600, auto_off_in_ms=120000)], clock[0] - 500)
+    m.resuming = False
+    assert m.view(m.devices[0]).auto_off_ms == 120000
+
+
 def run():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

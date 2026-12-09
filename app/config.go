@@ -42,6 +42,10 @@ type EditableConfig struct {
 	Outlets        []OutletEditConfig
 	Buttons        []ButtonEditConfig
 	Scenes         []SceneEditConfig
+	// Location is the controller's site for sun-relative schedule times
+	// (CHG-002); nil when not configured. Omitted when nil, so a config
+	// without it encodes, and hashes for Revision, exactly as before.
+	Location *Location `json:",omitempty"`
 	// OutputDeviceNames provides available target device names for button control relations
 	OutputDeviceNames []string
 }
@@ -64,8 +68,10 @@ func (c EditableConfig) Clone() EditableConfig {
 		out.Scenes[i].States = slices.Clone(out.Scenes[i].States)
 		for j := range out.Scenes[i].States {
 			out.Scenes[i].States[j].Actions = slices.Clone(out.Scenes[i].States[j].Actions)
+			out.Scenes[i].States[j].Schedules = CloneScheduleEntries(out.Scenes[i].States[j].Schedules)
 		}
 	}
+	out.Location = c.Location.Clone()
 	out.OutputDeviceNames = slices.Clone(c.OutputDeviceNames)
 	return out
 }
@@ -140,6 +146,23 @@ type SceneEditConfig struct {
 type SceneStateEditConfig struct {
 	Name    string
 	Actions []string
+	// Schedules are the times the scene switches to this state on its own
+	// (see ScheduleEntry). Omitted when empty.
+	Schedules []ScheduleEntry `json:",omitempty"`
+}
+
+// ScheduleScenes returns the schedule-relevant view of the config's scenes,
+// for ValidateSchedules.
+func (c EditableConfig) ScheduleScenes() []ScheduleScene {
+	out := make([]ScheduleScene, 0, len(c.Scenes))
+	for _, s := range c.Scenes {
+		sc := ScheduleScene{Name: s.Name}
+		for _, st := range s.States {
+			sc.States = append(sc.States, ScheduleState{Name: st.Name, Schedules: st.Schedules})
+		}
+		out = append(out, sc)
+	}
+	return out
 }
 
 // ControlDeviceEdit represents a parsed control device mapping

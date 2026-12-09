@@ -1495,3 +1495,24 @@ td.mono {
     margin: 4px 0 10px;
     text-decoration: none;
 }
+
+/* CHG-002: next scheduled scene change and the scene scheduler's status */
+.badge-sched {
+    background: rgba(187, 154, 247, 0.12);
+    color: var(--text-secondary);
+    text-transform: none;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.sched-banner {
+    background: rgba(224, 175, 104, 0.1);
+    border: 1px solid var(--warning);
+    border-radius: var(--radius-lg);
+    color: var(--text);
+    padding: 10px 16px;
+    margin-bottom: 16px;
+    font-size: 0.88rem;
+}
+
+.sched-banner b { color: var(--warning); }

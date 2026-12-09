@@ -65,12 +65,14 @@ func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swk
 	return setupSwKit(sk, ctx, logger)
 }
 
-// setupSwKit is loadSwKit after parsing: Preflight, EnableAutoOff, Setup.
+// setupSwKit is loadSwKit after parsing: Preflight, EnableAutoOff,
+// EnableScheduler (no previous generation), Setup.
 func setupSwKit(sk *swkit.SwKit, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
 	if err := sk.Preflight(); err != nil {
 		return nil, err
 	}
 	sk.EnableAutoOff()
+	sk.EnableScheduler(swkit.ScheduleHandover{})
 	if err := sk.Setup(ctx, logger); err != nil {
 		return nil, err
 	}
@@ -101,12 +103,14 @@ var (
 	beforeProviderSwap = func(*swkit.SwKit) {}
 )
 
-// startServices starts HomeKit (if configured) and then the sync ticker for sk.
+// startServices starts HomeKit (if configured), then the sync ticker and the
+// scene scheduler for sk.
 //
 // The ticker starts only after StartHomeKit has returned: StartHomeKit runs
 // every device's InitHk synchronously (also when it then fails to start the
 // server), and a Sync running in the middle of an InitHk would see a
-// half-initialised accessory.
+// half-initialised accessory. The scheduler is started next to the ticker,
+// on the same context; it is running when startServices returns.
 func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time.Duration, forceEvery int, version string, logger *log.Logger) *appServices {
 	ctx, cancel := context.WithCancel(parentCtx)
 
@@ -127,6 +131,8 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 		runTicker(sk, ctx, syncDuration, forceEvery)
 		close(done)
 	}()
+
+	sk.StartScheduler(ctx)
 
 	return &appServices{
 		serviceCancel: cancel,
@@ -157,12 +163,9 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 		return currentSk, svcs
 	}
 
-	// Stop old services.
-	svcs.serviceCancel()
-	if svcs.hkCancel != nil {
-		svcs.hkCancel()
-	}
-	<-svcs.tickerDone
+	// Stop old services, the scene scheduler first; its clock state goes to
+	// the new generation.
+	handover := stopInstance(currentSk, svcs)
 
 	// Close old drivers (including MQTT disconnect) before new ones connect.
 	if closeErr := currentSk.Close(); closeErr != nil {
@@ -172,6 +175,7 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	// Now set up new drivers and MQTT connections, with auto-off enabled
 	// before Setup so it governs devices from the moment they exist.
 	newSk.EnableAutoOff()
+	newSk.EnableScheduler(handover)
 	if err := newSk.Setup(parentCtx, logger); err != nil {
 		logger.Error("reload failed (setup error), no active config — restart required", "err", err)
 		return currentSk, svcs
@@ -190,6 +194,23 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	newSvcs := startServices(parentCtx, newSk, syncDuration, forceEvery, version, logger)
 	logger.Info("config reloaded successfully")
 	return newSk, newSvcs
+}
+
+// stopInstance stops the services of a running instance. The scene
+// scheduler is stopped first, synchronously, so nothing is selected while
+// the rest is torn down; then the services are cancelled and the sync ticker
+// and the scheduler loop are waited for (the loop does no device I/O, so
+// that wait is immediate). It returns the scheduler's clock state for the
+// next generation. Reload and every shutdown path use it.
+func stopInstance(sk *swkit.SwKit, svcs *appServices) swkit.ScheduleHandover {
+	handover := sk.StopScheduler()
+	svcs.serviceCancel()
+	if svcs.hkCancel != nil {
+		svcs.hkCancel()
+	}
+	<-svcs.tickerDone
+	<-sk.SchedulerDone()
+	return handover
 }
 
 func main() {
@@ -409,11 +430,7 @@ func main() {
 			logger.Info("received signal, shutting down...", "signal", sig)
 			signal.Stop(sigCh)
 			signal.Stop(sighupCh)
-			svcs.serviceCancel()
-			if svcs.hkCancel != nil {
-				svcs.hkCancel()
-			}
-			<-svcs.tickerDone
+			stopInstance(sk, svcs)
 			if err := sk.Close(); err != nil {
 				logger.Error("error during shutdown", "err", err)
 			}
@@ -427,8 +444,7 @@ func main() {
 			} else {
 				logger.Info("HomeKit terminated ok")
 			}
-			svcs.serviceCancel()
-			<-svcs.tickerDone
+			stopInstance(sk, svcs)
 			if err := sk.Close(); err != nil {
 				logger.Error("error during shutdown", "err", err)
 			}
@@ -438,11 +454,7 @@ func main() {
 
 		case <-ctx.Done():
 			// Context cancelled (e.g., TUI exited).
-			svcs.serviceCancel()
-			if svcs.hkCancel != nil {
-				svcs.hkCancel()
-			}
-			<-svcs.tickerDone
+			stopInstance(sk, svcs)
 			if err := sk.Close(); err != nil {
 				logger.Error("error during shutdown", "err", err)
 			}

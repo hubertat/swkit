@@ -68,7 +68,7 @@ func registerDeviceTools(registry *ToolRegistry, controller app.DeviceController
 
 	registry.Register(Tool{
 		Name:        "get_device_state",
-		Description: "Get the current state of a device including on/off status, health and auto-off: auto_off_seconds is the configured auto-off period, auto_off_in_ms the time left before it is switched off automatically (each present only when set; auto_off_not_running means this program does not run the timers).",
+		Description: "Get the current state of a device including on/off status, health and auto-off: auto_off_seconds is the configured auto-off period, auto_off_in_ms the time left before it is switched off automatically (each present only when set; auto_off_not_running means this program does not run the timers)." + scheduleToolDoc,
 		InputSchema: anthropic.ToolInputSchemaParam{
 			Properties: map[string]any{
 				"name": map[string]any{
@@ -244,6 +244,16 @@ func makeGetDeviceState(controller app.DeviceController) func(context.Context, j
 		}
 		if ms := device.AutoOffRemaining(time.Now()).Milliseconds(); ms > 0 {
 			state["auto_off_in_ms"] = ms
+		}
+		// Scenes: schedules and the next scheduled change (CHG-002), the
+		// same fields as list_devices.
+		if sv, err := json.Marshal(sceneSchedule(device, snapshot, time.Now())); err == nil {
+			var extra map[string]any
+			if json.Unmarshal(sv, &extra) == nil {
+				for k, v := range extra {
+					state[k] = v
+				}
+			}
 		}
 
 		result, err := json.Marshal(state)

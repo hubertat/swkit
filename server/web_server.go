@@ -100,6 +100,7 @@ func NewWebServerWithConfig(provider app.StateProvider, port int, logger *log.Lo
 	mux.HandleFunc("/api/schema", ws.handleApiSchema)
 	mux.HandleFunc("/api/config/edit", ws.handleApiConfigEdit)
 	mux.HandleFunc("/api/scenes/run", ws.handleApiSceneRun)
+	mux.HandleFunc("/api/schedule/preview", ws.handleApiSchedulePreview)
 
 	ws.mux = mux
 	ws.server = &http.Server{
@@ -182,6 +183,7 @@ func (ws *WebServer) handleApiState(w http.ResponseWriter, r *http.Request) {
 		Name:           state.Name,
 		Timestamp:      state.Timestamp,
 		AutoOffRunning: state.AutoOffRunning,
+		ScheduleStatus: state.ScheduleStatus,
 		Summary: apiSummary{
 			DriversTotal:        summary.DriversTotal,
 			DriversReady:        summary.DriversReady,
@@ -236,6 +238,7 @@ func (ws *WebServer) handleApiState(w http.ResponseWriter, r *http.Request) {
 		if !d.LastEventTime.IsZero() {
 			dev.LastEventTime = &d.LastEventTime
 		}
+		dev.ScheduleNextInMs, dev.ScheduleNextLocal, dev.ScheduleNextState = scheduleNextFields(d, now)
 		for _, rel := range d.ControlRelations {
 			dev.ControlRelations = append(dev.ControlRelations, apiControlRelation{
 				EventType:  rel.EventType,
@@ -381,6 +384,9 @@ type apiStateResponse struct {
 	// AutoOffRunning is false in a program that does not run auto-off
 	// timers (the standalone TUI); configured periods are then shown only.
 	AutoOffRunning bool `json:"auto_off_running"`
+	// ScheduleStatus is the scene scheduler's status (app.AppState
+	// .ScheduleStatus); omitted when empty (no schedules, or normal).
+	ScheduleStatus string `json:"schedule_status,omitempty"`
 }
 
 type apiServices struct {
@@ -441,6 +447,12 @@ type apiDevice struct {
 	// output switches it off (at least 1; omitted when none runs).
 	AutoOffSeconds int   `json:"auto_off_seconds,omitempty"`
 	AutoOffInMs    int64 `json:"auto_off_in_ms,omitempty"`
+
+	// Next scheduled scene attempt, as on the control API (scenes only;
+	// omitted when there is none).
+	ScheduleNextInMs  int64  `json:"schedule_next_in_ms,omitempty"`
+	ScheduleNextLocal string `json:"schedule_next_local,omitempty"`
+	ScheduleNextState string `json:"schedule_next_state,omitempty"`
 }
 
 type apiControlRelation struct {

@@ -903,6 +903,7 @@ func (m *Model) applyState(state app.AppState) {
 		m.configEditor.SetIoDisplayNames(m.ioNames)
 	}
 	m.configEditor.SetDeviceStates(state.Devices)
+	m.configEditor.SetScheduleInfo(state.ScheduleStatus, state.ScheduleForecastOnly)
 	// Pick up a config that changed underneath us (an out-of-band edit, or the
 	// asynchronous application reload that Ctrl+R/Ctrl+S triggers completing
 	// after the fact). Only while the Config tab is actually being viewed, to
@@ -1498,7 +1499,7 @@ func (m Model) renderDeviceList(rows int) string {
 		}
 
 		line := prefix + icon + " " + m.theme.Primary.Render(padRight(device.Name, 20)) +
-			" " + stateText + brightnessText + autoOffText + eventTimerText + healthText + hkText
+			" " + stateText + brightnessText + autoOffText + m.sceneScheduleBadge(device) + eventTimerText + healthText + hkText
 
 		lines = append(lines, style.Render(line))
 	}
@@ -1546,6 +1547,7 @@ func (m Model) renderDeviceDetail() string {
 		lines = append(lines, m.theme.Secondary.Render("Brightness: ")+itoa(device.Brightness)+"%")
 	}
 	lines = append(lines, m.autoOffDetailLines(device)...)
+	lines = append(lines, m.sceneScheduleLines(device)...)
 
 	// IO Config section
 	hasIo := device.OutputIoId != "" || device.RgbwIoId != "" || device.AnalogIoId != "" || device.EventInputId != ""
