@@ -32,11 +32,14 @@ DEVICES = [
     {"name": "Office desk", "type": "light"},
     {"name": "Coffee machine", "type": "outlet", "is_on": True},
     {"name": "Fan", "type": "outlet", "auto_off_seconds": 1800},
-    {"name": "Evening", "type": "scene", "scene_states": ["Off", "Dim", "Bright"]},
-    {"name": "Movie", "type": "scene", "scene_states": ["Off", "On"]},
+    # "next_in_s" gives a scene a next scheduled change that far from the
+    # start (to "next_state"); none for scenes without it.
+    {"name": "Evening", "type": "scene", "scene_states": ["Off", "Dim", "Bright"], "next_in_s": 2 * 3600 + 17 * 60, "next_state": "Bright"},
+    {"name": "Movie", "type": "scene", "scene_states": ["Off", "On"], "next_in_s": 30 * 3600 + 5 * 60, "next_state": "Off"},
     {"name": "Hall switch", "type": "button"},
     {"name": "Bedside left", "type": "button"},
     {"name": "Doorbell", "type": "button"},
+    {"name": "Garden", "type": "scene", "scene_states": ["Off", "On"]},
 ]
 
 
@@ -69,6 +72,8 @@ def init():
         # follows the accepted state after a delay (report()).
         d["on"] = d["is_on"]
         d["level"] = d["brightness"]
+        if d.get("next_in_s"):
+            d["next_at"] = now() + d["next_in_s"]
         d["write_seq"] = 0         # bumped by every accepted write
         d["reported_seq"] = 0      # the write the reported state shows
         # The mock's auto-off, driven by the accepted state like the real
@@ -177,6 +182,15 @@ def next_state(d):
     return (d["scene_index"] + 1) % n
 
 
+def local_rfc3339(t):
+    """t (epoch seconds) as the controller prints it: local wall time with
+    its UTC offset, e.g. 2026-11-30T16:12:00+01:00."""
+    lt = time.localtime(t)
+    off = lt.tm_gmtoff // 60
+    sign = "+" if off >= 0 else "-"
+    return "%s%s%02d:%02d" % (time.strftime("%Y-%m-%dT%H:%M:%S", lt), sign, abs(off) // 60, abs(off) % 60)
+
+
 def snapshot():
     """The /api/devices body. Callers hold LOCK."""
     out = []
@@ -201,6 +215,12 @@ def snapshot():
             r["scene_count"] = len(d["scene_states"])
             r["scene_state"] = d["scene_states"][d["scene_index"]]
             r["scene_next"] = next_state(d)
+            if d.get("next_at") and d["next_at"] > t_now:
+                # Whole minutes, as the controller's schedule times are.
+                at = int(d["next_at"] // 60 * 60)
+                r["schedule_next_in_ms"] = max(1, int((at - t_now) * 1000))
+                r["schedule_next_local"] = local_rfc3339(at)
+                r["schedule_next_state"] = d["next_state"]
         if t == "button" and d["last_event_time"]:
             r["last_event_type"] = d["last_event_type"]
             r["last_event_age_ms"] = max(1, int((t_now - d["last_event_time"]) * 1000))

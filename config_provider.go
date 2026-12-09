@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -88,7 +90,7 @@ func (p *SwKitConfigProvider) GetEditableConfig() app.EditableConfig {
 
 // editableConfigLocked builds the persisted portion of the editable config -
 // the exact fields SaveConfig writes (Lights, DimmableLights, Outlets,
-// Buttons, Scenes) - without the derived OutputDeviceNames metadata. It
+// Buttons, Scenes with their schedules, Location) - without the derived OutputDeviceNames metadata. It
 // backs both GetEditableConfig (which adds OutputDeviceNames on top) and
 // Revision/SaveConfigIfRevision (which must not consider OutputDeviceNames,
 // since it includes ColorLights - not part of EditableConfig and not
@@ -148,19 +150,23 @@ func (p *SwKitConfigProvider) editableConfigLocked() app.EditableConfig {
 		}
 		for _, st := range s.States {
 			sc.States = append(sc.States, app.SceneStateEditConfig{
-				Name:    st.Name,
-				Actions: append([]string(nil), st.Actions...),
+				Name:      st.Name,
+				Actions:   append([]string(nil), st.Actions...),
+				Schedules: app.CloneScheduleEntries(st.Schedules),
 			})
 		}
 		config.Scenes = append(config.Scenes, sc)
 	}
+
+	config.Location = p.sw.Location.Clone()
 
 	return config
 }
 
 // Revision returns a stable content hash of the persisted editable config
 // (see editableConfigLocked): it changes exactly when Lights, DimmableLights,
-// Outlets, Buttons or Scenes change, and is stable across calls when the
+// Outlets, Buttons, Scenes (schedules included) or Location change, and is
+// stable across calls when the
 // content is identical. It is not a security hash - sha256 is used purely
 // for its collision resistance and speed, truncated for a shorter opaque
 // token.
@@ -208,18 +214,140 @@ func (p *SwKitConfigProvider) SaveConfigIfRevision(config app.EditableConfig, ex
 	return p.saveConfigLocked(config)
 }
 
+// Test seams for the save (nil-safe defaults in production): the marshal
+// of the new config, the in-place file write, and the clock that names the
+// backup.
+var (
+	configMarshal   = marshalWithoutNilIndent
+	configWriteFile = os.WriteFile
+	backupNow       = time.Now
+)
+
 // saveConfigLocked does the actual persistence work shared by SaveConfig and
 // SaveConfigIfRevision. Callers must hold p.mu for writing.
+//
+// Order (CHG-002 R2-F7): check the schedules and the Location, back up the
+// current file, build the new config in a copy of the running one, marshal
+// it, write it in place, and only then publish the new values in memory and
+// trigger the reload. On any failure the in-memory config (and so the
+// revision) is unchanged and no reload is triggered. The write is the same
+// in-place os.WriteFile as before this change (not atomic, Q21): a write
+// that fails part-way can leave a damaged file, whose previous content is in
+// the backup written just before.
 func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error {
+	// Schedules are checked before anything is marshalled: an explicit
+	// empty Days list is an error and must not be written, where omitempty
+	// would turn it into "every day".
+	if errs := app.ValidateSchedules(config.ScheduleScenes(), app.NormalizeLocation(config.Location)); len(errs) > 0 {
+		return fmt.Errorf("invalid schedules: %w", errors.Join(errs...))
+	}
+
 	// Backup existing config file
 	if err := p.backupConfig(); err != nil {
 		return fmt.Errorf("backup failed: %w", err)
 	}
 
-	// Update SwKit config arrays from edited config
-	p.sw.Lights = make([]LightConfig, len(config.Lights))
+	next := p.configFromEditLocked(config)
+
+	// Marshal and write (drop nil values so they are not persisted as explicit null)
+	data, err := configMarshal(next)
+	if err != nil {
+		return fmt.Errorf("marshal failed: %w", err)
+	}
+
+	if err := configWriteFile(p.configPath, data, 0644); err != nil {
+		return fmt.Errorf("write failed: %w", err)
+	}
+
+	// Publish only after a successful write.
+	p.sw.Lights = next.Lights
+	p.sw.DimmableLights = next.DimmableLights
+	p.sw.Outlets = next.Outlets
+	p.sw.Buttons = next.Buttons
+	p.sw.Scenes = next.Scenes
+	p.sw.Location = next.Location
+
+	p.TriggerReload()
+	return nil
+}
+
+// swkitConfigFile is the configuration as written to the file: exactly the
+// exported fields of SwKit, with the same names, types and JSON tags
+// (TestSwKitConfigFileMirrorsSwKit keeps the two in step). A save builds
+// one of these field by field instead of copying the live SwKit, whose
+// unexported runtime fields (the ticker, drivers, the scheduler, ...) are
+// written by other goroutines without p.mu; a struct copy would read them
+// all. The marshal goes through a generic map, so the bytes do not depend
+// on the field order here.
+type swkitConfigFile struct {
+	Name string
+
+	Lights         []LightConfig
+	ColorLights    []ColorLightConfig
+	DimmableLights []DimmableLightConfig
+	Outlets        []OutletConfig
+	Buttons        []ButtonConfig
+	Scenes         []SceneConfig
+
+	Location *app.Location `json:",omitempty"`
+
+	HkPin       string
+	HkDirectory string
+	HkAddress   string
+	HkDebug     bool
+
+	SshServer     *SshServerConfig     `json:",omitempty"`
+	WebServer     *WebServerConfig     `json:",omitempty"`
+	ControlServer *ControlServerConfig `json:",omitempty"`
+	Agent         *AgentConfig         `json:",omitempty"`
+
+	Mcp23017   *drivers.McpIO
+	Gpio       *drivers.GpIO
+	Grenton    *drivers.GrentonIO
+	FakeDriver *drivers.MockIoDriver
+	Shelly     *drivers.ShellyIO
+	Wago       *drivers.WagoIO
+}
+
+// configFileOf copies the configuration fields of sw, and only those.
+// Callers must hold p.mu (the editable fields are published under it).
+func configFileOf(sw *SwKit) swkitConfigFile {
+	return swkitConfigFile{
+		Name:           sw.Name,
+		Lights:         sw.Lights,
+		ColorLights:    sw.ColorLights,
+		DimmableLights: sw.DimmableLights,
+		Outlets:        sw.Outlets,
+		Buttons:        sw.Buttons,
+		Scenes:         sw.Scenes,
+		Location:       sw.Location,
+		HkPin:          sw.HkPin,
+		HkDirectory:    sw.HkDirectory,
+		HkAddress:      sw.HkAddress,
+		HkDebug:        sw.HkDebug,
+		SshServer:      sw.SshServer,
+		WebServer:      sw.WebServer,
+		ControlServer:  sw.ControlServer,
+		Agent:          sw.Agent,
+		Mcp23017:       sw.Mcp23017,
+		Gpio:           sw.Gpio,
+		Grenton:        sw.Grenton,
+		FakeDriver:     sw.FakeDriver,
+		Shelly:         sw.Shelly,
+		Wago:           sw.Wago,
+	}
+}
+
+// configFromEditLocked returns the file configuration of the running SwKit
+// with its editable fields replaced by config (deep copies, schedule
+// entries normalised). It reads only configuration fields of p.sw, never
+// its runtime state, and does not modify it. Callers must hold p.mu.
+func (p *SwKitConfigProvider) configFromEditLocked(config app.EditableConfig) *swkitConfigFile {
+	next := configFileOf(p.sw)
+
+	next.Lights = make([]LightConfig, len(config.Lights))
 	for i, l := range config.Lights {
-		p.sw.Lights[i] = LightConfig{
+		next.Lights[i] = LightConfig{
 			Name:           l.Name,
 			DigitalOutName: l.DigitalOutName,
 			DisableHomekit: l.DisableHomekit,
@@ -227,9 +355,9 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 		}
 	}
 
-	p.sw.DimmableLights = make([]DimmableLightConfig, len(config.DimmableLights))
+	next.DimmableLights = make([]DimmableLightConfig, len(config.DimmableLights))
 	for i, dl := range config.DimmableLights {
-		p.sw.DimmableLights[i] = DimmableLightConfig{
+		next.DimmableLights[i] = DimmableLightConfig{
 			Name:            dl.Name,
 			DigitalOutName:  dl.DigitalOutName,
 			AnalogOutName:   dl.AnalogOutName,
@@ -239,9 +367,9 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 		}
 	}
 
-	p.sw.Outlets = make([]OutletConfig, len(config.Outlets))
+	next.Outlets = make([]OutletConfig, len(config.Outlets))
 	for i, o := range config.Outlets {
-		p.sw.Outlets[i] = OutletConfig{
+		next.Outlets[i] = OutletConfig{
 			Name:           o.Name,
 			DigitalOutName: o.DigitalOutName,
 			DisableHomekit: o.DisableHomekit,
@@ -249,7 +377,7 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 		}
 	}
 
-	p.sw.Buttons = make([]ButtonConfig, len(config.Buttons))
+	next.Buttons = make([]ButtonConfig, len(config.Buttons))
 	for i, b := range config.Buttons {
 		bc := ButtonConfig{
 			Name:           b.Name,
@@ -259,10 +387,10 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 		for _, cd := range b.ControlDevices {
 			bc.ControlDevices = append(bc.ControlDevices, cd.FormatControlDeviceString())
 		}
-		p.sw.Buttons[i] = bc
+		next.Buttons[i] = bc
 	}
 
-	p.sw.Scenes = make([]SceneConfig, len(config.Scenes))
+	next.Scenes = make([]SceneConfig, len(config.Scenes))
 	for i, s := range config.Scenes {
 		sc := SceneConfig{
 			Name:                 s.Name,
@@ -271,26 +399,21 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 			DisableHomekit:       s.DisableHomekit,
 		}
 		for _, st := range s.States {
+			var schedules []app.ScheduleEntry
+			for _, e := range st.Schedules {
+				schedules = append(schedules, app.NormalizeScheduleEntry(e))
+			}
 			sc.States = append(sc.States, SceneStateConfig{
-				Name:    st.Name,
-				Actions: append([]string(nil), st.Actions...),
+				Name:      st.Name,
+				Actions:   append([]string(nil), st.Actions...),
+				Schedules: schedules,
 			})
 		}
-		p.sw.Scenes[i] = sc
+		next.Scenes[i] = sc
 	}
 
-	// Marshal and write (drop nil values so they are not persisted as explicit null)
-	data, err := marshalWithoutNilIndent(p.sw)
-	if err != nil {
-		return fmt.Errorf("marshal failed: %w", err)
-	}
-
-	if err := os.WriteFile(p.configPath, data, 0644); err != nil {
-		return fmt.Errorf("write failed: %w", err)
-	}
-
-	p.TriggerReload()
-	return nil
+	next.Location = app.NormalizeLocation(config.Location)
+	return &next
 }
 
 // normalizeButtonEventInputIoType migrates button input type d_in -> push_event.
@@ -306,6 +429,15 @@ func normalizeButtonEventInputIoType(ioId string) string {
 	return drivers.GetIoIdString(driverName, drivers.IoTypePushEventEmitter, ioName)
 }
 
+// maxBackupSuffix bounds the "-N" suffixes tried for one second's backup.
+const maxBackupSuffix = 1000
+
+// backupConfig copies the current config file next to it, named by the
+// second ("config.json.2006-01-02_15-04-05"). A backup is never overwritten
+// (R10-F2): it is created exclusively, and when that name exists "-2", "-3",
+// ... is appended until a free one is found. So a retry within the same
+// second as a damaging write keeps the earlier, intact backup. A missing
+// config file is not an error (nothing to back up).
 func (p *SwKitConfigProvider) backupConfig() error {
 	src, err := os.Open(p.configPath)
 	if err != nil {
@@ -316,15 +448,31 @@ func (p *SwKitConfigProvider) backupConfig() error {
 	}
 	defer src.Close()
 
-	backupPath := p.configPath + "." + time.Now().Format("2006-01-02_15-04-05")
-	dst, err := os.Create(backupPath)
-	if err != nil {
+	base := p.configPath + "." + backupNow().Format("2006-01-02_15-04-05")
+	var dst *os.File
+	for n := 1; dst == nil; n++ {
+		if n > maxBackupSuffix {
+			return fmt.Errorf("no free backup name for %s", base)
+		}
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s-%d", base, n)
+		}
+		dst, err = os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+		if errors.Is(err, fs.ErrExist) {
+			dst = nil
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
 		return err
 	}
-	defer dst.Close()
-
-	_, err = io.Copy(dst, src)
-	return err
+	return dst.Close()
 }
 
 // parseControlDeviceToEdit parses a control device config string into

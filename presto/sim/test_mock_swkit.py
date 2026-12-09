@@ -152,6 +152,18 @@ def test_reports_apply_in_write_order():
     assert poll()["is_on"] is False
 
 
+def test_scene_next_schedule_fields():
+    d = setup(name="Evening", type="scene", scene_states=["Off", "On"], next_in_s=3 * 3600, next_state="On")
+    r = poll()
+    assert r["schedule_next_state"] == "On" and 2 * 3600 < r["schedule_next_in_ms"] / 1000 <= 3 * 3600, r
+    local = r["schedule_next_local"]
+    assert len(local) == 25 and local[10] == "T" and local[22] == ":" and local[19] in "+-", local
+    advance(3 * 3600 + 1)            # passed: no next attempt, fields omitted
+    assert not any(k.startswith("schedule_") for k in poll())
+    setup(name="Plain", type="scene", scene_states=["Off", "On"])
+    assert not any(k.startswith("schedule_") for k in poll())
+
+
 def run():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

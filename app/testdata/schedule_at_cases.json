@@ -1,0 +1,676 @@
+[
+  {
+    "in": "00:00",
+    "event": "clock",
+    "canonical": "00:00"
+  },
+  {
+    "in": "23:59",
+    "event": "clock",
+    "hour": 23,
+    "minute": 59,
+    "canonical": "23:59"
+  },
+  {
+    "in": "07:05",
+    "event": "clock",
+    "hour": 7,
+    "minute": 5,
+    "canonical": "07:05"
+  },
+  {
+    "in": " 07:05 ",
+    "event": "clock",
+    "hour": 7,
+    "minute": 5,
+    "canonical": "07:05"
+  },
+  {
+    "in": "\t07:05\n",
+    "event": "clock",
+    "hour": 7,
+    "minute": 5,
+    "canonical": "07:05"
+  },
+  {
+    "in": "24:00",
+    "error": "invalid time \"24:00\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "23:60",
+    "error": "invalid time \"23:60\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "7:05",
+    "error": "invalid time \"7:05\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "07:5",
+    "error": "invalid time \"07:5\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "0705",
+    "error": "invalid time \"0705\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "07-05",
+    "error": "invalid time \"07-05\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "+07:05",
+    "error": "invalid time \"+07:05\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "07:05pm",
+    "error": "invalid time \"07:05pm\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "07:05 ",
+    "event": "clock",
+    "hour": 7,
+    "minute": 5,
+    "canonical": "07:05"
+  },
+  {
+    "in": "１２:００",
+    "error": "invalid time \"１２:００\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "07:05:00",
+    "error": "invalid time \"07:05:00\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "99:99",
+    "error": "invalid time \"99:99\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "0",
+    "error": "invalid time \"0\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "00",
+    "error": "invalid time \"00\": expected \"HH:MM\" (24 h, two digits each, 00:00 to 23:59)"
+  },
+  {
+    "in": "sunrise",
+    "event": "sunrise",
+    "canonical": "sunrise"
+  },
+  {
+    "in": "sunset",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "dawn",
+    "event": "dawn",
+    "canonical": "dawn"
+  },
+  {
+    "in": "dusk",
+    "event": "dusk",
+    "canonical": "dusk"
+  },
+  {
+    "in": "SUNSET",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "Dusk",
+    "event": "dusk",
+    "canonical": "dusk"
+  },
+  {
+    "in": " sunset ",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": " sunset ",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "　dawn",
+    "event": "dawn",
+    "canonical": "dawn"
+  },
+  {
+    "in": " dusk ",
+    "event": "dusk",
+    "canonical": "dusk"
+  },
+  {
+    "in": "﻿sunset",
+    "error": "invalid time \"\\ufeffsunset\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "SUNRİSE",
+    "event": "sunrise",
+    "canonical": "sunrise"
+  },
+  {
+    "in": "sun",
+    "error": "invalid time \"sun\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "noon",
+    "error": "invalid time \"noon\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunsetx",
+    "error": "invalid time \"sunsetx\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunset30m",
+    "error": "invalid time \"sunset30m\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunset +30m",
+    "error": "invalid time \"sunset +30m\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunset+ 30m",
+    "error": "invalid offset \" 30m\" in \"sunset+ 30m\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+30m ",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "",
+    "error": "At is required: \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "   ",
+    "error": "At is required: \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunset-30m",
+    "event": "sunset",
+    "offset_minutes": -30,
+    "canonical": "sunset-30m"
+  },
+  {
+    "in": "sunrise+15m",
+    "event": "sunrise",
+    "offset_minutes": 15,
+    "canonical": "sunrise+15m"
+  },
+  {
+    "in": "dawn+1h15m",
+    "event": "dawn",
+    "offset_minutes": 75,
+    "canonical": "dawn+1h15m"
+  },
+  {
+    "in": "dusk-1h",
+    "event": "dusk",
+    "offset_minutes": -60,
+    "canonical": "dusk-1h"
+  },
+  {
+    "in": "sunset+.5h",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "sunset+0.5h",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "sunset+1800s",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "sunset+1.5h",
+    "event": "sunset",
+    "offset_minutes": 90,
+    "canonical": "sunset+1h30m"
+  },
+  {
+    "in": "sunset+90m",
+    "event": "sunset",
+    "offset_minutes": 90,
+    "canonical": "sunset+1h30m"
+  },
+  {
+    "in": "sunset+1h30m",
+    "event": "sunset",
+    "offset_minutes": 90,
+    "canonical": "sunset+1h30m"
+  },
+  {
+    "in": "sunset+30m0s",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "sunset+1h0.5m",
+    "error": "offset \"1h0.5m\" in \"sunset+1h0.5m\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+0.25h",
+    "event": "sunset",
+    "offset_minutes": 15,
+    "canonical": "sunset+15m"
+  },
+  {
+    "in": "sunset+.25h",
+    "event": "sunset",
+    "offset_minutes": 15,
+    "canonical": "sunset+15m"
+  },
+  {
+    "in": "sunset+1.h",
+    "event": "sunset",
+    "offset_minutes": 60,
+    "canonical": "sunset+1h"
+  },
+  {
+    "in": "sunset+0.1h",
+    "event": "sunset",
+    "offset_minutes": 6,
+    "canonical": "sunset+6m"
+  },
+  {
+    "in": "sunset+0.3h",
+    "event": "sunset",
+    "offset_minutes": 18,
+    "canonical": "sunset+18m"
+  },
+  {
+    "in": "sunset+0.35h",
+    "event": "sunset",
+    "offset_minutes": 21,
+    "canonical": "sunset+21m"
+  },
+  {
+    "in": "sunset+1.5m",
+    "error": "offset \"1.5m\" in \"sunset+1.5m\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+0.5m30s",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+1h29m60s",
+    "event": "sunset",
+    "offset_minutes": 90,
+    "canonical": "sunset+1h30m"
+  },
+  {
+    "in": "sunset+60000ms",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "SUNSET+60000MS",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+60000000us",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+60000000µs",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+60000000μs",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+60000000000ns",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "sunset+1m0ns",
+    "event": "sunset",
+    "offset_minutes": 1,
+    "canonical": "sunset+1m"
+  },
+  {
+    "in": "SUNSET-30M",
+    "event": "sunset",
+    "offset_minutes": -30,
+    "canonical": "sunset-30m"
+  },
+  {
+    "in": "sunset+1H",
+    "event": "sunset",
+    "offset_minutes": 60,
+    "canonical": "sunset+1h"
+  },
+  {
+    "in": "sunset-0.5h",
+    "event": "sunset",
+    "offset_minutes": -30,
+    "canonical": "sunset-30m"
+  },
+  {
+    "in": "sunset+30m30m",
+    "event": "sunset",
+    "offset_minutes": 60,
+    "canonical": "sunset+1h"
+  },
+  {
+    "in": "sunset+0h30m0s0ms",
+    "event": "sunset",
+    "offset_minutes": 30,
+    "canonical": "sunset+30m"
+  },
+  {
+    "in": "sunset+0",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset-0",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+0m",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+0s",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+0.0h",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+00",
+    "error": "invalid offset \"00\" in \"sunset+00\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+000m",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+12h",
+    "event": "sunset",
+    "offset_minutes": 720,
+    "canonical": "sunset+12h"
+  },
+  {
+    "in": "sunset-12h",
+    "event": "sunset",
+    "offset_minutes": -720,
+    "canonical": "sunset-12h"
+  },
+  {
+    "in": "sunset+720m",
+    "event": "sunset",
+    "offset_minutes": 720,
+    "canonical": "sunset+12h"
+  },
+  {
+    "in": "sunset+43200s",
+    "event": "sunset",
+    "offset_minutes": 720,
+    "canonical": "sunset+12h"
+  },
+  {
+    "in": "sunset+43200000ms",
+    "event": "sunset",
+    "offset_minutes": 720,
+    "canonical": "sunset+12h"
+  },
+  {
+    "in": "sunset+11h59m",
+    "event": "sunset",
+    "offset_minutes": 719,
+    "canonical": "sunset+11h59m"
+  },
+  {
+    "in": "sunset+12h1m",
+    "error": "offset \"12h1m\" in \"sunset+12h1m\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+721m",
+    "error": "offset \"721m\" in \"sunset+721m\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+12.01h",
+    "error": "offset \"12.01h\" in \"sunset+12.01h\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+12h0.5m",
+    "error": "offset \"12h0.5m\" in \"sunset+12h0.5m\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+43260s",
+    "error": "offset \"43260s\" in \"sunset+43260s\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset-12h1m",
+    "error": "offset \"12h1m\" in \"sunset-12h1m\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+20s",
+    "error": "offset \"20s\" in \"sunset+20s\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+90s",
+    "error": "offset \"90s\" in \"sunset+90s\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+1m1ns",
+    "error": "offset \"1m1ns\" in \"sunset+1m1ns\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+1ms",
+    "error": "offset \"1ms\" in \"sunset+1ms\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+0.123456789h",
+    "error": "offset \"0.123456789h\" in \"sunset+0.123456789h\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+1h30m30s",
+    "error": "offset \"1h30m30s\" in \"sunset+1h30m30s\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+0.01h",
+    "error": "offset \"0.01h\" in \"sunset+0.01h\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+.5m",
+    "error": "offset \".5m\" in \"sunset+.5m\" is not a whole number of minutes"
+  },
+  {
+    "in": "sunset+",
+    "error": "invalid time \"sunset+\": expected a duration after \"sunset+\", e.g. sunset+30m"
+  },
+  {
+    "in": "sunset-",
+    "error": "invalid time \"sunset-\": expected a duration after \"sunset-\", e.g. sunset-30m"
+  },
+  {
+    "in": "sunset+-30m",
+    "error": "invalid time \"sunset+-30m\": expected a duration after \"sunset+\", e.g. sunset+30m"
+  },
+  {
+    "in": "sunset-+30m",
+    "error": "invalid time \"sunset-+30m\": expected a duration after \"sunset-\", e.g. sunset-30m"
+  },
+  {
+    "in": "sunset++30m",
+    "error": "invalid time \"sunset++30m\": expected a duration after \"sunset+\", e.g. sunset+30m"
+  },
+  {
+    "in": "sunset--30m",
+    "error": "invalid time \"sunset--30m\": expected a duration after \"sunset-\", e.g. sunset-30m"
+  },
+  {
+    "in": "sunset+30",
+    "error": "invalid offset \"30\" in \"sunset+30\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+.h",
+    "error": "invalid offset \".h\" in \"sunset+.h\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+.",
+    "error": "invalid offset \".\" in \"sunset+.\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+h",
+    "error": "invalid offset \"h\" in \"sunset+h\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+30x",
+    "error": "invalid offset \"30x\" in \"sunset+30x\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+30mm",
+    "error": "invalid offset \"30mm\" in \"sunset+30mm\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1e3m",
+    "error": "invalid offset \"1e3m\" in \"sunset+1e3m\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+30 m",
+    "error": "invalid offset \"30 m\" in \"sunset+30 m\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+3.6e12ns",
+    "error": "invalid offset \"3.6e12ns\" in \"sunset+3.6e12ns\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+٣٠m",
+    "error": "invalid offset \"٣٠m\" in \"sunset+٣٠m\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+30m-",
+    "error": "invalid offset \"30m-\" in \"sunset+30m-\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1h.",
+    "error": "invalid offset \"1h.\" in \"sunset+1h.\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset*30m",
+    "error": "invalid time \"sunset*30m\": expected \"HH:MM\", or sunrise/sunset/dawn/dusk with an optional offset such as \"sunset-30m\""
+  },
+  {
+    "in": "sunset+1constructor",
+    "error": "invalid offset \"1constructor\" in \"sunset+1constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1toString",
+    "error": "invalid offset \"1tostring\" in \"sunset+1toString\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1__proto__",
+    "error": "invalid offset \"1__proto__\" in \"sunset+1__proto__\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1hasOwnProperty",
+    "error": "invalid offset \"1hasownproperty\" in \"sunset+1hasOwnProperty\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1valueOf",
+    "error": "invalid offset \"1valueof\" in \"sunset+1valueOf\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+1h1constructor",
+    "error": "invalid offset \"1h1constructor\" in \"sunset+1h1constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+.5constructor",
+    "error": "invalid offset \".5constructor\" in \"sunset+.5constructor\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+9223372036854775807ns",
+    "error": "offset \"9223372036854775807ns\" in \"sunset+9223372036854775807ns\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+9223372036854775808ns",
+    "error": "invalid offset \"9223372036854775808ns\" in \"sunset+9223372036854775808ns\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+9223372036854775809ns",
+    "error": "invalid offset \"9223372036854775809ns\" in \"sunset+9223372036854775809ns\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+99999999999999999999h",
+    "error": "invalid offset \"99999999999999999999h\" in \"sunset+99999999999999999999h\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+2562048h",
+    "error": "invalid offset \"2562048h\" in \"sunset+2562048h\": use a duration such as 30m or 1h15m"
+  },
+  {
+    "in": "sunset+2562047h",
+    "error": "offset \"2562047h\" in \"sunset+2562047h\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+153722867m",
+    "error": "offset \"153722867m\" in \"sunset+153722867m\" exceeds the maximum of 12h"
+  },
+  {
+    "in": "sunset+9223372036854775808ns9223372036854775808ns",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+0.99999999999999999999999999h",
+    "event": "sunset",
+    "offset_minutes": 60,
+    "canonical": "sunset+1h"
+  },
+  {
+    "in": "sunset+1.00000000000000000000000001h",
+    "event": "sunset",
+    "offset_minutes": 60,
+    "canonical": "sunset+1h"
+  },
+  {
+    "in": "sunset+0.0000000000000000000000000001h",
+    "event": "sunset",
+    "canonical": "sunset"
+  },
+  {
+    "in": "sunset+11.99999999999999999999h",
+    "event": "sunset",
+    "offset_minutes": 720,
+    "canonical": "sunset+12h"
+  }
+]

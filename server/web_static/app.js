@@ -57,6 +57,42 @@
     }
     setInterval(tickAutoOff, 1000);
 
+    // Next scheduled scene change (CHG-002). /api/state gives the instant as
+    // RFC 3339 with the controller's offset (schedule_next_local); its HH:MM
+    // is printed as text, so a browser in another zone shows the
+    // controller's wall time, with the weekday when the change is more than
+    // 18 h away. Hidden once polls stop arriving, like the auto-off badge.
+    const SCHED_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    function formatScheduleNext(local, inMs) {
+        const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(local || '');
+        if (!m) return '';
+        const t = m[4] + ':' + m[5];
+        if (inMs <= 18 * 3600 * 1000) return t;
+        return SCHED_WEEKDAYS[new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()] + ' ' + t;
+    }
+    function scheduleNextText(d) {
+        if (!d.schedule_next_local || !d.schedule_next_state) return '';
+        return d.schedule_next_state + ' ' + formatScheduleNext(d.schedule_next_local, d.schedule_next_in_ms || 0);
+    }
+    const SCHEDULE_STATUS_HELP = {
+        'waiting for clock': 'The controller\u2019s clock is not set yet (it reads a date before 2026), so no scheduled scene change runs until it is.',
+        'waiting: clock went back': 'The controller\u2019s clock went back. Scheduled changes resume once it passes the time already reached again; if it went back more than 25 hours, the earlier time is taken as wrong and scheduling restarts from the new time at its next check.',
+        'not running': 'The scheduler is not running; this is normal for a moment while the config reloads.',
+        'not running in this program': 'Schedules run only in the swkit daemon.',
+    };
+    function scheduleBanner(state) {
+        const st = state.schedule_status;
+        if (!st) return '';
+        return '<div class="sched-banner" role="status"><b>Scene schedules: ' + escHtml(st) + '.</b> ' + escHtml(SCHEDULE_STATUS_HELP[st] || '') + '</div>';
+    }
+    function tickSchedule() {
+        const stale = Date.now() - lastStateAt > AUTO_OFF_STALE_MS;
+        document.querySelectorAll('[data-sched-next]').forEach(function(el) {
+            el.style.display = stale ? 'none' : '';
+        });
+    }
+    setInterval(tickSchedule, 1000);
+
     // ---- API ----
 
     async function fetchState() {
@@ -159,7 +195,7 @@
             ? '<span class="text-muted">' + escHtml(svc.agent_model || 'enabled') + '</span>'
             : '<span class="text-muted">disabled</span>';
 
-        el.innerHTML = '<div class="dashboard-grid">' +
+        el.innerHTML = scheduleBanner(state) + '<div class="dashboard-grid">' +
             '<div class="card">' +
                 '<div class="card-title">\u26A1 Drivers</div>' +
                 '<div class="stat-value">' + s.drivers_total + '</div>' +
@@ -370,8 +406,10 @@
                 // here since both mean "index 0".
                 const names = d.scene_state_names || [];
                 const idx = d.scene_state_index || 0;
-                const label = names[idx] || ('state ' + idx);
+                const label = names[idx] || ('State ' + (idx + 1)); // app.SceneStateLabel
                 statusBadge = badge(label, idx === 0 ? 'off' : 'on');
+                const next = scheduleNextText(d);
+                if (next) statusBadge += ' <span class="badge badge-sched" data-sched-next="1" title="Next scheduled change">\u2192 ' + escHtml(next) + '</span>';
             } else {
                 statusBadge = d.is_on ? badge('ON', 'on') : badge('OFF', 'off');
             }
@@ -417,6 +455,9 @@
             if (d.type === 'scene' && d.scene_state_names && d.scene_state_names.length > 0) {
                 details += '<div class="row"><dt>States:</dt><dd>' + escHtml(d.scene_state_names.join(', ')) + '</dd></div>';
             }
+            if (d.type === 'scene' && scheduleNextText(d)) {
+                details += '<div class="row" data-sched-next="1"><dt>Next change:</dt><dd>' + escHtml(scheduleNextText(d)) + ' <span class="text-muted">(scheduled)</span></dd></div>';
+            }
 
             // Last event for buttons
             if (d.type === 'button' && d.last_event_time) {
@@ -450,7 +491,7 @@
             '</div>';
         }
 
-        el.innerHTML = '<div class="card"><div class="card-title">\u{1F3E0} Devices</div></div>' +
+        el.innerHTML = scheduleBanner(state) + '<div class="card"><div class="card-title">\u{1F3E0} Devices</div></div>' +
             '<div class="device-grid">' + cards + '</div>';
     }
 

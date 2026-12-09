@@ -1242,7 +1242,9 @@
     }
 
     function formatSceneFact(stateIndex, stateNames) {
-        if (stateIndex > 0 && stateNames && stateNames[stateIndex]) return stateNames[stateIndex];
+        // An unnamed state is "State <n>", n its 1-based position
+        // (app.SceneStateLabel).
+        if (stateIndex > 0) return (stateNames && stateNames[stateIndex]) || 'State ' + (stateIndex + 1);
         return 'off';
     }
 
@@ -1896,6 +1898,11 @@
                     }),
                 }));
             }),
+            // Not edited here, but the save payload is built from this copy,
+            // so the controller's Location (CHG-002) must travel with it;
+            // scene and state fields this tab does not edit (Schedules, ...)
+            // pass through the Object.assign copies above.
+            Location: cfg.Location ? JSON.parse(JSON.stringify(cfg.Location)) : undefined,
         };
     }
 
@@ -3427,6 +3434,9 @@
         render: render,
         parseAutoOff: parseAutoOff,
         formatAutoOff: formatAutoOff,
+        // savePayload is what saveChanges sends for an unedited GET config;
+        // server/config_edit_schema_payload_test.go runs it under node.
+        savePayload: function(cfg) { return sanitizeWorkingCopy(buildWorkingCopy(cfg)); },
         hasUnsavedChanges: function() { return S.editMode && S.dirty; },
         discardSilently: function() {
             S.editMode = false;

@@ -21,7 +21,9 @@ import (
 // both ValidateEditableConfig and SaveConfig see it, is what keeps validation
 // (which rejects empty/duplicate/dangling names) and persistence (which
 // writes whatever was validated) from disagreeing about a name that only
-// differs by leading/trailing whitespace.
+// differs by leading/trailing whitespace. Schedule entries are normalised
+// with NormalizeScheduleEntry, and a Location with neither coordinate becomes
+// nil.
 func NormalizeEditableConfig(cfg *EditableConfig) {
 	for i := range cfg.Lights {
 		cfg.Lights[i].Name = strings.TrimSpace(cfg.Lights[i].Name)
@@ -53,8 +55,12 @@ func NormalizeEditableConfig(cfg *EditableConfig) {
 			for k := range cfg.Scenes[i].States[j].Actions {
 				cfg.Scenes[i].States[j].Actions[k] = strings.TrimSpace(cfg.Scenes[i].States[j].Actions[k])
 			}
+			for k, e := range cfg.Scenes[i].States[j].Schedules {
+				cfg.Scenes[i].States[j].Schedules[k] = NormalizeScheduleEntry(e)
+			}
 		}
 	}
+	cfg.Location = NormalizeLocation(cfg.Location)
 }
 
 // ---- Validation ----
@@ -390,6 +396,13 @@ func ValidateEditableConfig(cfg EditableConfig, state AppState) []string {
 				}
 			}
 		}
+	}
+
+	// ---- Scene schedules and the Location (CHG-002) ----
+	// The same rules as SwKit.Preflight; messages name scene, state and
+	// entry, or the Location field.
+	for _, err := range ValidateSchedules(cfg.ScheduleScenes(), cfg.Location) {
+		errs = append(errs, err.Error())
 	}
 
 	return errs
