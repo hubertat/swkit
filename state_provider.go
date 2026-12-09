@@ -3,6 +3,7 @@ package swkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -189,8 +190,9 @@ func (p *SwKitProvider) GetState() app.AppState {
 	p.mu.RUnlock()
 
 	state := app.AppState{
-		Name:      sw.Name,
-		Timestamp: time.Now(),
+		Name:           sw.Name,
+		Timestamp:      time.Now(),
+		AutoOffRunning: sw.autoOff.Enabled(),
 	}
 
 	// Collect driver states in stable alphabetical order
@@ -420,16 +422,18 @@ func (p *SwKitProvider) buildLightState(light *Light) app.DeviceState {
 		outputIoId = light.output.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           light.name,
 		Type:           app.DeviceTypeLight,
 		IsOn:           isOn,
 		IsHealthy:      isHealthy,
-		IsFaulty:       light.isFaulty,
+		IsFaulty:       light.isFaulty.Load(),
 		HomeKitEnabled: !light.disableHomekit,
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 	}
+	fillAutoOffState(&ds, light.autoOff, light)
+	return ds
 }
 
 func (p *SwKitProvider) buildColorLightState(cl *ColorLight) app.DeviceState {
@@ -453,17 +457,19 @@ func (p *SwKitProvider) buildColorLightState(cl *ColorLight) app.DeviceState {
 		rgbwIoId = cl.rgbwOut.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           cl.name,
 		Type:           app.DeviceTypeColorLight,
 		IsOn:           isOn,
 		IsHealthy:      isHealthy,
-		IsFaulty:       cl.isFaulty,
+		IsFaulty:       cl.isFaulty.Load(),
 		HomeKitEnabled: !cl.disableHomekit,
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 		RgbwIoId:       rgbwIoId,
 	}
+	fillAutoOffState(&ds, cl.autoOff, cl)
+	return ds
 }
 
 func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceState {
@@ -492,7 +498,9 @@ func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceSta
 		// command only once a later poll reports it, so reporting the
 		// device's pending (written, unconfirmed) level would confirm writes
 		// the hardware never applied.
-		if raw, err := dl.briOut.GetState(); err == nil {
+		// A managed analog-only light's raw read still confirms the entry's
+		// pending level and remembers the level to restore (rawAnalogLevel).
+		if raw, err := dl.rawAnalogLevel(); err == nil {
 			min, max := dl.briOut.GetMinMax()
 			brightness = convertIntRange(raw, min, max, 0, 100)
 			if dl.onOut == nil {
@@ -507,18 +515,20 @@ func (p *SwKitProvider) buildDimmableLightState(dl *DimmableLight) app.DeviceSta
 		}
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           dl.name,
 		Type:           app.DeviceTypeDimmableLight,
 		IsOn:           isOn,
 		IsHealthy:      isHealthy,
-		IsFaulty:       dl.isFaulty,
+		IsFaulty:       dl.isFaulty.Load(),
 		HomeKitEnabled: !dl.disableHomekit,
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 		AnalogIoId:     analogIoId,
 		Brightness:     brightness,
 	}
+	fillAutoOffState(&ds, dl.autoOff, dl)
+	return ds
 }
 
 func (p *SwKitProvider) buildOutletState(outlet *Outlet) app.DeviceState {
@@ -537,16 +547,18 @@ func (p *SwKitProvider) buildOutletState(outlet *Outlet) app.DeviceState {
 		outputIoId = outlet.output.String()
 	}
 
-	return app.DeviceState{
+	ds := app.DeviceState{
 		Name:           outlet.name,
 		Type:           app.DeviceTypeOutlet,
 		IsOn:           isOn,
 		IsHealthy:      isHealthy,
-		IsFaulty:       outlet.isFaulty,
+		IsFaulty:       outlet.isFaulty.Load(),
 		HomeKitEnabled: !outlet.disableHomekit,
 		StateError:     stateErr,
 		OutputIoId:     outputIoId,
 	}
+	fillAutoOffState(&ds, outlet.autoOff, outlet)
+	return ds
 }
 
 func (p *SwKitProvider) buildButtonState(button *Button) app.DeviceState {
@@ -658,16 +670,50 @@ func (p *SwKitProvider) ToggleDevice(index int) app.ControlResult {
 		}
 	}
 
-	device.Toggle()
+	if err := toggleDevice(device); err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "toggle", Error: err}
+	}
 
 	// Get new state by reading from the device
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "toggle", Error: err}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "toggle",
 		NewState:   newState,
 	}
+}
+
+// deviceCommander is the error-returning command variant of the switchable
+// devices: it returns errAutoOffClosed when an auto-off member's command was
+// refused because the instance is closing (nothing was read or written).
+type deviceCommander interface {
+	setValue(on bool) error
+	toggle() error
+}
+
+// brightnessCommander is the error-returning SetBrightness (DimmableLight).
+type brightnessCommander interface {
+	setBrightness(pct int) error
+}
+
+func toggleDevice(device Controllable) error {
+	if c, ok := device.(deviceCommander); ok {
+		return c.toggle()
+	}
+	device.Toggle()
+	return nil
+}
+
+func setDeviceValue(device Controllable, state bool) error {
+	if c, ok := device.(deviceCommander); ok {
+		return c.setValue(state)
+	}
+	device.SetValue(state)
+	return nil
 }
 
 // SetDevice sets the device at the given index to the given state
@@ -687,7 +733,11 @@ func (p *SwKitProvider) SetDevice(index int, state bool) app.ControlResult {
 		}
 	}
 
-	device.SetValue(state)
+	// Acknowledges the requested state without a read, as before (R12-F3);
+	// only a refusal (instance closing) is a failed result.
+	if err := setDeviceValue(device, state); err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: actionName(state), Error: err}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),
@@ -715,9 +765,18 @@ func (p *SwKitProvider) SetDeviceBrightness(index int, pct int) app.ControlResul
 		}
 	}
 
-	dimmable.SetBrightness(pct)
+	if bc, ok := device.(brightnessCommander); ok {
+		if err := bc.setBrightness(pct); err != nil {
+			return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+		}
+	} else {
+		dimmable.SetBrightness(pct)
+	}
 
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+	}
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "brightness",
@@ -745,17 +804,28 @@ func (p *SwKitProvider) AdjustDeviceBrightness(index int, delta int) app.Control
 		}
 	}
 
-	cur, err := dimmable.GetBrightness()
-	if err != nil {
-		return app.ControlResult{
-			DeviceName: device.Name(),
-			Action:     "brightness",
-			Error:      err,
+	if adj, ok := device.(brightnessAdjuster); ok {
+		// One command (read, compute, write); fails on a read error or a
+		// refusal, as the two steps below do on a read error.
+		if err := adj.adjustBrightness(delta); err != nil {
+			return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
 		}
+	} else {
+		cur, err := dimmable.GetBrightness()
+		if err != nil {
+			return app.ControlResult{
+				DeviceName: device.Name(),
+				Action:     "brightness",
+				Error:      err,
+			}
+		}
+		dimmable.SetBrightness(cur + delta) // SetBrightness clamps to 0-100
 	}
-	dimmable.SetBrightness(cur + delta) // SetBrightness clamps to 0-100
 
-	newState := p.getDeviceState(device)
+	newState, err := p.getDeviceState(device)
+	if err != nil {
+		return app.ControlResult{DeviceName: device.Name(), Action: "brightness", Error: err}
+	}
 	return app.ControlResult{
 		DeviceName: device.Name(),
 		Action:     "brightness",
@@ -823,7 +893,13 @@ func (p *SwKitProvider) SetDeviceValueFor(index int, state bool, seconds int) ap
 		}
 	}
 
-	sw.SetDeviceValueFor(device, state, time.Duration(seconds)*time.Second)
+	if err := sw.SetDeviceValueFor(device, state, time.Duration(seconds)*time.Second); err != nil {
+		return app.ControlResult{
+			DeviceName: device.Name(),
+			Action:     fmt.Sprintf("%s for %ds", actionName(state), seconds),
+			Error:      err,
+		}
+	}
 
 	return app.ControlResult{
 		DeviceName: device.Name(),
@@ -885,36 +961,73 @@ func (p *SwKitProvider) getControllableByIndex(index int) (Controllable, string,
 	return nil, "", "", fmt.Errorf("device index %d out of range", index)
 }
 
-// getDeviceState reads the current on/off state from the device
-func (p *SwKitProvider) getDeviceState(device Controllable) bool {
+// getDeviceState reads the current on/off state from the device, after a
+// toggle or a brightness command. For an auto-off member the read goes
+// through the controller (R11-F1): refused without a driver call when the
+// instance is closing (errAutoOffClosed, the only error returned), counted
+// in flight otherwise. A failed read reports off, as before.
+func (p *SwKitProvider) getDeviceState(device Controllable) (bool, error) {
+	if m, ok := device.(autoOffMember); ok {
+		if handled, state, err := autoOffOf(device).readState(m, func() (bool, error) { return readDeviceState(device) }); handled {
+			if errors.Is(err, errAutoOffClosed) {
+				return false, err
+			}
+			return err == nil && state, nil
+		}
+	}
+	state, err := readDeviceState(device)
+	return err == nil && state, nil
+}
+
+// readDeviceState is the device's own on/off reading.
+func readDeviceState(device Controllable) (bool, error) {
 	switch d := device.(type) {
 	case *Light:
 		if d.output != nil {
-			if state, err := d.output.GetState(); err == nil {
-				return state
-			}
+			return d.output.GetState()
 		}
 	case *ColorLight:
 		if d.onDigitalOut != nil {
-			if state, err := d.onDigitalOut.GetState(); err == nil {
-				return state
-			}
+			return d.onDigitalOut.GetState()
 		}
 	case *DimmableLight:
 		// GetState covers both the digital-output and analog-only wiring.
-		if state, err := d.GetState(); err == nil {
-			return state
-		}
+		return d.GetState()
 	case *Outlet:
 		if d.output != nil {
-			if state, err := d.output.GetState(); err == nil {
-				return state
-			}
+			return d.output.GetState()
 		}
 	case *Scene:
-		return d.CurrentState() != 0
+		return d.CurrentState() != 0, nil
 	}
-	return false
+	return false, nil
+}
+
+// fillAutoOffState adds the device's auto-off period and the running deadline
+// of its power output to ds. Both come from the controller's own state (a
+// short lock, never a driver call); the period is reported whether or not
+// timers run in this program, the deadline only where they do.
+func fillAutoOffState(ds *app.DeviceState, c *autoOffController, m autoOffMember) {
+	ds.AutoOffSeconds = int(c.periodOf(m) / time.Second)
+	if at, ok := c.deadlineOf(m); ok && c.Enabled() {
+		ds.AutoOffAt = at
+	}
+}
+
+// autoOffOf is the auto-off controller a switchable device was built with
+// (nil for other devices, or one built outside Setup).
+func autoOffOf(device Controllable) *autoOffController {
+	switch d := device.(type) {
+	case *Light:
+		return d.autoOff
+	case *ColorLight:
+		return d.autoOff
+	case *DimmableLight:
+		return d.autoOff
+	case *Outlet:
+		return d.autoOff
+	}
+	return nil
 }
 
 func actionName(state bool) string {

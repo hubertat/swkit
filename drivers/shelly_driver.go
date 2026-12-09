@@ -155,7 +155,7 @@ func (she *ShellyIO) Setup(ctx context.Context, ios []string) (err error) {
 			if component == componentLight {
 				kind = outputKindLight
 			}
-			she.outputs = append(she.outputs, &ShellyOutput{deviceId: actualDeviceId, switchNo: ioNo, kind: kind})
+			she.outputs = append(she.outputs, newShellyOutput(&she.ioMu, actualDeviceId, ioNo, kind))
 			logger.Debug("adding d_out", "dev id:", actualDeviceId, "io no:", ioNo, "kind", component)
 
 		case IoTypeAnalogOutput:
@@ -314,7 +314,11 @@ func (she *ShellyIO) matchDevices() error {
 
 	var err error
 	for ix, output := range she.outputs {
-		if output.dev == nil {
+		if output.ioMu == nil {
+			// Only outputs built without newShellyOutput (test literals).
+			output.ioMu = &she.ioMu
+		}
+		if output.device() == nil {
 			dev := she.getDevice(output.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", output.deviceId))
@@ -324,20 +328,20 @@ func (she *ShellyIO) matchDevices() error {
 				if dev.LightCount() <= output.switchNo {
 					err = errors.Join(err, fmt.Errorf("device %s does not have light %d", output.deviceId, output.switchNo))
 				} else {
-					output.dev = dev
+					output.dev.Store(dev)
 					she.outputs[ix] = output
 				}
 			} else if dev.SwitchCount() <= output.switchNo {
 				err = errors.Join(err, fmt.Errorf("device %s does not have switch %d", output.deviceId, output.switchNo))
 			} else {
-				output.dev = dev
+				output.dev.Store(dev)
 				she.outputs[ix] = output
 			}
 		}
 	}
 
 	for ix, aout := range she.analogOutputs {
-		if aout.dev == nil {
+		if aout.device() == nil {
 			dev := she.getDevice(aout.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", aout.deviceId))
@@ -346,14 +350,14 @@ func (she *ShellyIO) matchDevices() error {
 			} else if dev.LightCount() <= aout.lightNo {
 				err = errors.Join(err, fmt.Errorf("device %s does not have light %d", aout.deviceId, aout.lightNo))
 			} else {
-				aout.dev = dev
+				aout.dev.Store(dev)
 				she.analogOutputs[ix] = aout
 			}
 		}
 	}
 
 	for ix, input := range she.inputs {
-		if input.dev == nil {
+		if input.device() == nil {
 			dev := she.getDevice(input.deviceId)
 			if dev == nil {
 				err = errors.Join(err, fmt.Errorf("device %s not found", input.deviceId))
@@ -364,7 +368,7 @@ func (she *ShellyIO) matchDevices() error {
 					if dev.InputCount() <= input.inputNo {
 						err = errors.Join(err, fmt.Errorf("device %s does not have input %d", input.deviceId, input.inputNo))
 					} else {
-						input.dev = dev
+						input.dev.Store(dev)
 						she.inputs[ix] = input
 					}
 				}
@@ -644,15 +648,24 @@ func (she *ShellyIO) dispatchEvents(deviceId string, evs []shelly.Event) {
 	for _, e := range evs {
 		switch e.ComponentType {
 		case components.ComponentTypeInput:
+			// Snapshot the matching inputs and fire them after releasing
+			// ioMu: a handler runs a button's actions, which can wait for
+			// another driver's write (or an auto-off slot), and must not keep
+			// ioMu (and with it callback registration and late device
+			// matching) blocked meanwhile.
 			she.ioMu.RLock()
+			var targets []*ShellyInput
 			for _, in := range she.inputs {
 				if in.deviceId == deviceId && uint(in.inputNo) == e.ComponentId {
-					if !in.findAndFireEvent(e.EventType) {
-						she.logger.Debug("shelly input event not handled (no matching subscription)", "device", deviceId, "input", in.inputNo, "event", e.EventType)
-					}
+					targets = append(targets, in)
 				}
 			}
 			she.ioMu.RUnlock()
+			for _, in := range targets {
+				if !in.findAndFireEvent(e.EventType) {
+					she.logger.Debug("shelly input event not handled (no matching subscription)", "device", deviceId, "input", in.inputNo, "event", e.EventType)
+				}
+			}
 			key := fmt.Sprintf("%s:%d", deviceId, e.ComponentId)
 			she.stateMu.Lock()
 			she.inputLastEvent[key] = time.Now()
@@ -762,40 +775,64 @@ type ShellyOutput struct {
 	deviceId string
 	kind     shellyOutputKind // switch (relay) or light (dimmer on/off)
 
+	// onStateUpdate is read by the status handler under the driver's ioMu
+	// (notifyStateChanges), so SetOnStateUpdate assigns it under the same
+	// lock. ioMu points at ShellyIO.ioMu and is set by newShellyOutput;
+	// an output without it cannot register a callback.
 	onStateUpdate func(bool)
+	ioMu          *sync.RWMutex
 
-	dev *shelly.ShellyDevice
+	// dev is bound late, by matchDevices under ioMu, while readers (sync,
+	// state provider, observers) access the output without that lock.
+	dev atomic.Pointer[shelly.ShellyDevice]
+}
+
+// device returns the bound Shelly device, or nil before matching.
+func (sout *ShellyOutput) device() *shelly.ShellyDevice {
+	return sout.dev.Load()
+}
+
+// newShellyOutput creates an output of the driver whose ioMu is mu.
+func newShellyOutput(mu *sync.RWMutex, deviceId string, no int, kind shellyOutputKind) *ShellyOutput {
+	return &ShellyOutput{deviceId: deviceId, switchNo: no, kind: kind, ioMu: mu}
 }
 
 func (sout *ShellyOutput) SetOnStateUpdate(onStateUpdate func(bool)) error {
 	if onStateUpdate == nil {
 		return errors.New("onStateUpdate function cannot be nil")
 	}
+	if sout.ioMu == nil {
+		return errors.New("shelly output not attached to a driver, cannot register a state callback")
+	}
+	sout.ioMu.Lock()
+	defer sout.ioMu.Unlock()
 	sout.onStateUpdate = onStateUpdate
 	return nil
 }
 
 func (sout *ShellyOutput) GetState() (bool, error) {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return false, fmt.Errorf("shelly device (%s) internal dev nil error", sout.deviceId)
 	}
 
 	if sout.kind == outputKindLight {
-		on, _, err := sout.dev.GetLightState(sout.switchNo)
+		on, _, err := dev.GetLightState(sout.switchNo)
 		return on, err
 	}
-	return sout.dev.GetOutputState(sout.switchNo)
+	return dev.GetOutputState(sout.switchNo)
 }
 
 func (sout *ShellyOutput) Set(state bool) error {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return errors.New("shelly output internal Switch/Device nil error")
 	}
 	var err error
 	if sout.kind == outputKindLight {
-		err = sout.dev.SetLight(sout.switchNo, &state, nil)
+		err = dev.SetLight(sout.switchNo, &state, nil)
 	} else {
-		err = sout.dev.SetSwitch(sout.switchNo, state)
+		err = dev.SetSwitch(sout.switchNo, state)
 	}
 	if err != nil {
 		return errors.Join(errors.New("failed to set shelly output state"), err)
@@ -821,10 +858,11 @@ func (sout *ShellyOutput) getStringId() string {
 }
 
 func (sout *ShellyOutput) IsHealthy() bool {
-	if sout.dev == nil {
+	dev := sout.device()
+	if dev == nil {
 		return false
 	}
-	return sout.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 // ShellyAnalogOutput exposes a Shelly Light component's brightness (0-100) as an
@@ -840,7 +878,13 @@ type ShellyAnalogOutput struct {
 
 	switchesPower atomic.Bool
 
-	dev *shelly.ShellyDevice
+	// dev is bound late by matchDevices; see ShellyOutput.dev.
+	dev atomic.Pointer[shelly.ShellyDevice]
+}
+
+// device returns the bound Shelly device, or nil before matching.
+func (sao *ShellyAnalogOutput) device() *shelly.ShellyDevice {
+	return sao.dev.Load()
 }
 
 var _ LevelSwitchable = (*ShellyAnalogOutput)(nil)
@@ -854,10 +898,11 @@ func (sao *ShellyAnalogOutput) GetMinMax() (int, int) {
 }
 
 func (sao *ShellyAnalogOutput) GetState() (int, error) {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return 0, fmt.Errorf("shelly device (%s) internal dev nil error", sao.deviceId)
 	}
-	on, brightness, err := sao.dev.GetLightState(sao.lightNo)
+	on, brightness, err := dev.GetLightState(sao.lightNo)
 	level := int(brightness + 0.5)
 	if sao.switchesPower.Load() {
 		if !on {
@@ -872,7 +917,8 @@ func (sao *ShellyAnalogOutput) GetState() (int, error) {
 }
 
 func (sao *ShellyAnalogOutput) Set(value int) error {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return errors.New("shelly analog output internal Light/Device nil error")
 	}
 	var on *bool
@@ -890,7 +936,7 @@ func (sao *ShellyAnalogOutput) Set(value int) error {
 		b := float64(value)
 		brightness = &b
 	}
-	if err := sao.dev.SetLight(sao.lightNo, on, brightness); err != nil {
+	if err := dev.SetLight(sao.lightNo, on, brightness); err != nil {
 		return errors.Join(errors.New("failed to set shelly light brightness"), err)
 	}
 	return nil
@@ -900,30 +946,46 @@ func (sao *ShellyAnalogOutput) String() string {
 	return fmt.Sprintf("shelly:%s:light%d:brightness", sao.deviceId, sao.lightNo)
 }
 
+// PowerChannelAlias is the String() of the ShellyOutput (d_out) of the same
+// Light component, whose on/off this output also switches when its level
+// carries power.
+func (sao *ShellyAnalogOutput) PowerChannelAlias() string {
+	out := ShellyOutput{deviceId: sao.deviceId, switchNo: sao.lightNo, kind: outputKindLight}
+	return out.String()
+}
+
 func (sao *ShellyAnalogOutput) getStringId() string {
 	return fmt.Sprintf("%s%slight%s%d", sao.deviceId, idSeparator, idSeparator, sao.lightNo)
 }
 
 func (sao *ShellyAnalogOutput) IsHealthy() bool {
-	if sao.dev == nil {
+	dev := sao.device()
+	if dev == nil {
 		return false
 	}
-	return sao.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 type ShellyInput struct {
 	inputNo  int
 	deviceId string
 
-	dev *shelly.ShellyDevice
+	// dev is bound late by matchDevices; see ShellyOutput.dev.
+	dev atomic.Pointer[shelly.ShellyDevice]
 
+	// subMu guards logger and subscriptions: Subscribe (a button starting,
+	// possibly late) appends while dispatchEvents fires them from the MQTT
+	// handler. Handlers run outside it.
+	subMu  sync.Mutex
 	logger *log.Logger
 
-	subscriptions []struct {
-		shellyEvent events.ShellyEventType
-		swkitEvent  PushEvent
-		handler     func(PushEvent)
-	}
+	subscriptions []shellyInputSubscription
+}
+
+type shellyInputSubscription struct {
+	shellyEvent events.ShellyEventType
+	swkitEvent  PushEvent
+	handler     func(PushEvent)
 }
 
 func (sin *ShellyInput) getStringId() string {
@@ -938,7 +1000,7 @@ var shellyEventMap = map[PushEvent]events.ShellyEventType{
 }
 
 func (sin *ShellyInput) Subscribe(eventTypes PushEvent, handler func(PushEvent)) error {
-	registered := 0
+	var subs []shellyInputSubscription
 	for _, evt := range AllPushEvents() {
 		if eventTypes&evt != evt {
 			continue
@@ -947,46 +1009,54 @@ func (sin *ShellyInput) Subscribe(eventTypes PushEvent, handler func(PushEvent))
 		if !ok {
 			return errors.New("unsupported event type for shelly input: " + evt.String())
 		}
-		sin.subscriptions = append(sin.subscriptions, struct {
-			shellyEvent events.ShellyEventType
-			swkitEvent  PushEvent
-			handler     func(PushEvent)
-		}{
+		subs = append(subs, shellyInputSubscription{
 			shellyEvent: shellE,
 			swkitEvent:  evt,
 			handler:     handler,
 		})
-		registered++
 	}
-	if registered == 0 {
+	if len(subs) == 0 {
 		return errors.New("no valid event types in bitmask")
 	}
+	sin.subMu.Lock()
+	sin.subscriptions = append(sin.subscriptions, subs...)
+	sin.subMu.Unlock()
 	return nil
 }
 
 func (sin *ShellyInput) findAndFireEvent(shellyEventType events.ShellyEventType) bool {
+	sin.subMu.Lock()
 	if sin.logger == nil {
 		sin.logger = logging.NewLogger(logging.PrefixShelly)
 	}
-
-	fired := false
+	logger := sin.logger
+	var matched []shellyInputSubscription
 	for _, sub := range sin.subscriptions {
 		if sub.shellyEvent == shellyEventType {
-			sin.logger.Debug("shelly input event fired", "device", sin.deviceId, "input", sin.inputNo, "event", shellyEventType)
-			sub.handler(sub.swkitEvent)
-			fired = true
+			matched = append(matched, sub)
 		}
 	}
+	sin.subMu.Unlock()
 
-	return fired
+	for _, sub := range matched {
+		logger.Debug("shelly input event fired", "device", sin.deviceId, "input", sin.inputNo, "event", shellyEventType)
+		sub.handler(sub.swkitEvent)
+	}
+	return len(matched) > 0
+}
+
+// device returns the bound Shelly device, or nil before matching.
+func (sin *ShellyInput) device() *shelly.ShellyDevice {
+	return sin.dev.Load()
 }
 
 func (sin *ShellyInput) GetState() (bool, error) {
-	if sin.dev == nil {
+	dev := sin.device()
+	if dev == nil {
 		return false, fmt.Errorf("shelly device (%s) internal dev nil error", sin.deviceId)
 	}
 
-	return sin.dev.GetInputState(sin.inputNo)
+	return dev.GetInputState(sin.inputNo)
 }
 
 func (sin *ShellyInput) String() string {
@@ -994,10 +1064,11 @@ func (sin *ShellyInput) String() string {
 }
 
 func (sin *ShellyInput) IsHealthy() bool {
-	if sin.dev == nil {
+	dev := sin.device()
+	if dev == nil {
 		return false
 	}
-	return sin.dev.HealthCheck() == nil
+	return dev.HealthCheck() == nil
 }
 
 // PrintStatus() string prints status of device and its io in a readable way

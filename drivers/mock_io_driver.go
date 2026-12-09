@@ -6,17 +6,47 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/charmbracelet/log"
 	"github.com/hubertat/swkit/logging"
 	"github.com/hubertat/swkit/mqtt"
 )
 
+// MockOutput is an in-memory DigitalOutput. Its state is guarded by mu, so
+// it can be read and written concurrently (sync ticker, state provider,
+// auto-off observer and commands all touch outputs at once).
 type MockOutput struct {
+	mu               sync.Mutex
 	state            bool
 	id               string
 	writeTo          io.Writer
 	writeStateChange bool
+
+	// Optional readback lag (SetReadLag): for lag after a Set, GetState
+	// still reports the state from before it, like a driver that reports
+	// a write late (Wago until its next poll).
+	lag      time.Duration
+	reported bool // the state GetState reports during the lag
+	setAt    time.Time
+}
+
+// SetReadLag makes GetState report the previous state for lag after each
+// Set (0, the default, reports the new state at once). For tests and
+// simulations of drivers that report a write late.
+func (mo *MockOutput) SetReadLag(lag time.Duration) {
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
+	mo.lag = lag
+}
+
+// reportedLocked is the state GetState reports; callers hold mu.
+func (mo *MockOutput) reportedLocked() bool {
+	if mo.lag > 0 && time.Since(mo.setAt) < mo.lag {
+		return mo.reported
+	}
+	return mo.state
 }
 
 // NewMockOutput creates a MockOutput with the given id (for tests).
@@ -25,13 +55,19 @@ func NewMockOutput(id string) *MockOutput {
 }
 
 func (mo *MockOutput) GetState() (bool, error) {
-	return mo.state, nil
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
+	return mo.reportedLocked(), nil
 }
 
 func (mo *MockOutput) Set(state bool) error {
+	mo.mu.Lock()
+	defer mo.mu.Unlock()
 	if mo.writeStateChange && state != mo.state {
 		fmt.Fprintf(mo.writeTo, "[pin %s] state changed to %v\n", mo.id, mo.state)
 	}
+	mo.reported = mo.reportedLocked()
+	mo.setAt = time.Now()
 	mo.state = state
 	return nil
 }
@@ -54,8 +90,10 @@ func (mi *MockInput) IsHealthy() bool {
 	return true
 }
 
-// MockAnalogOutput is an in-memory AnalogOutput for testing.
+// MockAnalogOutput is an in-memory AnalogOutput for testing. Its value is
+// guarded by mu, like MockOutput's state.
 type MockAnalogOutput struct {
+	mu       sync.Mutex
 	value    int
 	id       string
 	min, max int
@@ -71,10 +109,14 @@ func (mao *MockAnalogOutput) GetMinMax() (int, int) {
 }
 
 func (mao *MockAnalogOutput) GetState() (int, error) {
+	mao.mu.Lock()
+	defer mao.mu.Unlock()
 	return mao.value, nil
 }
 
 func (mao *MockAnalogOutput) Set(value int) error {
+	mao.mu.Lock()
+	defer mao.mu.Unlock()
 	mao.value = value
 	return nil
 }
@@ -218,8 +260,10 @@ func (md *MockIoDriver) GetAllIo() (inputs []string, outputs []string) {
 
 func (md *MockIoDriver) MonitorStateChanges(writer io.Writer) {
 	for _, out := range md.outputs {
+		out.mu.Lock()
 		out.writeTo = writer
 		out.writeStateChange = true
+		out.mu.Unlock()
 	}
 }
 

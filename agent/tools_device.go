@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/hubertat/swkit/app"
@@ -67,7 +68,7 @@ func registerDeviceTools(registry *ToolRegistry, controller app.DeviceController
 
 	registry.Register(Tool{
 		Name:        "get_device_state",
-		Description: "Get the current state of a device including on/off status and health.",
+		Description: "Get the current state of a device including on/off status, health and auto-off: auto_off_seconds is the configured auto-off period, auto_off_in_ms the time left before it is switched off automatically (each present only when set; auto_off_not_running means this program does not run the timers).",
 		InputSchema: anthropic.ToolInputSchemaParam{
 			Properties: map[string]any{
 				"name": map[string]any{
@@ -215,7 +216,8 @@ func makeGetDeviceState(controller app.DeviceController) func(context.Context, j
 		}
 
 		// Find device by name
-		_, device, err := findDeviceByName(controller, in.Name)
+		snapshot := controller.GetState()
+		_, device, err := findDeviceInState(snapshot, in.Name)
 		if err != nil {
 			return "", err
 		}
@@ -231,6 +233,18 @@ func makeGetDeviceState(controller app.DeviceController) func(context.Context, j
 		if device.Type == app.DeviceTypeDimmableLight {
 			state["brightness"] = device.Brightness
 		}
+		// Auto-off, as on the control API: the device's own configured
+		// period and the time left on the running timer, each only when
+		// present.
+		if device.AutoOffSeconds > 0 {
+			state["auto_off_seconds"] = device.AutoOffSeconds
+			if !snapshot.AutoOffRunning {
+				state["auto_off_not_running"] = true
+			}
+		}
+		if ms := device.AutoOffRemaining(time.Now()).Milliseconds(); ms > 0 {
+			state["auto_off_in_ms"] = ms
+		}
 
 		result, err := json.Marshal(state)
 		if err != nil {
@@ -242,7 +256,12 @@ func makeGetDeviceState(controller app.DeviceController) func(context.Context, j
 
 // findDeviceByName finds a device by name (case-insensitive partial match)
 func findDeviceByName(controller app.DeviceController, name string) (int, app.DeviceState, error) {
-	state := controller.GetState()
+	return findDeviceInState(controller.GetState(), name)
+}
+
+// findDeviceInState is findDeviceByName on a state snapshot the caller
+// already holds.
+func findDeviceInState(state app.AppState, name string) (int, app.DeviceState, error) {
 	nameLower := strings.ToLower(name)
 
 	// First try exact match (case-insensitive)

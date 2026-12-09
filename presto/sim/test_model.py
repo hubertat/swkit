@@ -404,6 +404,76 @@ async def test_resume_then_failed_poll_is_stale():
     assert m.freshness()[0] == "stale", m.freshness()
 
 
+async def test_auto_off_left_format():
+    f = M.auto_off_left
+    assert [f(1), f(1000), f(1001), f(42000), f(59999)] == ["1s", "1s", "2s", "42s", "1m 00s"], \
+        [f(1), f(1000), f(1001), f(42000), f(59999)]
+    assert f(245000) == "4m 05s" and f(599000) == "9m 59s" and f(599001) == "10m"
+    assert f(600000) == "10m" and f(12 * 60000 + 59000) == "12m" and f(3599000) == "59m"
+    assert f(3600000) == "1h 00m" and f(3900000) == "1h 05m" and f(86400000) == "24h 00m"
+    assert M.auto_off_period(1800) == "30m" and M.auto_off_period(5400) == "1h30m" and M.auto_off_period(90) == "1m30s"
+
+
+async def test_auto_off_countdown_and_hide_rules():
+    on = dict(is_on=True, auto_off_seconds=600, auto_off_in_ms=125000)
+    m, c, _ = setup(dev(**on))
+    d = m.devices[0]
+    assert m.view(d).auto_off_ms == 125000
+    advance(5000)                                   # counted down from the poll's arrival
+    assert m.view(d).auto_off_ms == 120000
+    assert m.status(d, m.view(d)) == ("ok", "Confirmed by device", "Switches off in 2m 00s. Updated 5s ago")
+    advance(200000)                                 # never below 1 ms
+    m.last_ok_at = clock[0]
+    assert m.view(d).auto_off_ms == 1
+    # Unchanged except the remaining time: no redraw.
+    m, c, _ = setup(dev(**on))
+    v0 = m.version
+    advance(2000)
+    m.apply_snapshot([dev(**dict(on, auto_off_in_ms=123000))], clock[0])
+    assert m.version == v0, "a ticking countdown must not redraw"
+    # It appearing or vanishing does redraw.
+    m.apply_snapshot([dev(is_on=True, auto_off_seconds=600)], clock[0])
+    assert m.version > v0 and m.view(m.devices[0]).auto_off_ms == 0
+    d = m.devices[0]
+    assert m.status(d, m.view(d))[2].startswith("Auto off after 10m. Updated")
+
+    # Hidden: off, unknown state, offline, pending command, lost connection, resume.
+    m, c, _ = setup(dev(**dict(on, is_on=False)))
+    assert m.view(m.devices[0]).auto_off_ms == 0
+    m, c, _ = setup(dev(**dict(on, state_error="x")))
+    assert m.view(m.devices[0]).auto_off_ms == 0
+    m, c, _ = setup(dev(**dict(on, is_healthy=False)))
+    assert m.view(m.devices[0]).auto_off_ms == 0
+    m, c, _ = setup(dev(**on))
+    c.gate = asyncio.Event()
+    m.tap(m.devices[0])                             # pending command (turning off)
+    assert m.view(m.devices[0]).auto_off_ms == 0
+    c.gate.set()
+    await settle()
+    m, c, _ = setup(dev(**on))
+    advance(60000)
+    assert m.freshness()[0] == "stale" and m.view(m.devices[0]).auto_off_ms == 0
+    m.resume()                                      # "Updating…" over the cached snapshot
+    assert m.freshness()[0] == "connecting" and m.view(m.devices[0]).auto_off_ms == 0
+    d = m.devices[0]
+    assert "Switches off" not in m.status(d, m.view(d))[2]
+    # A scene or a button never shows one.
+    m, c, _ = setup(dev(type="button", controllable=False, auto_off_in_ms=5000))
+    assert m.view(m.devices[0]).auto_off_ms == 0
+
+
+async def test_no_auto_off_fields_is_unchanged():
+    m, c, _ = setup(dev(is_on=True))
+    d = m.devices[0]
+    assert m.view(d).auto_off_ms == 0
+    assert m.status(d, m.view(d)) == ("ok", "Confirmed by device", "Updated just now")
+    # remaining time without a period (a device on a shared output)
+    m, c, _ = setup(dev(is_on=True, auto_off_in_ms=90000))
+    d = m.devices[0]
+    assert m.view(d).auto_off_ms == 90000
+    assert m.status(d, m.view(d))[2] == "Switches off in 1m 30s. Updated just now"
+
+
 def run():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

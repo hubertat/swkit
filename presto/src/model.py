@@ -84,6 +84,25 @@ def ago(ms):
     return "%d d ago" % (h // 24)
 
 
+def auto_off_left(ms):
+    """Time left on an auto-off timer, as control.js autoOffLeft: "42s",
+    "4m 05s", "12m", "1h 05m"; seconds round up."""
+    s = max(1, -(-int(ms) // 1000))
+    if s < 60:
+        return "%ds" % s
+    if s < 600:
+        return "%dm %02ds" % (s // 60, s % 60)
+    if s < 3600:
+        return "%dm" % (s // 60)
+    return "%dh %02dm" % (s // 3600, (s % 3600) // 60)
+
+
+def auto_off_period(seconds):
+    """A configured period, as control.js autoOffPeriod: "1h30m"."""
+    h, m, sec = seconds // 3600, (seconds % 3600) // 60, seconds % 60
+    return (("%dh" % h) if h else "") + (("%dm" % m) if m else "") + (("%ds" % sec) if sec else "")
+
+
 def dur_label(s):
     if s >= 3600:
         return "%d h" % (s // 3600)
@@ -115,7 +134,7 @@ def _live(it):
 
 class View:
     """What a tile or the detail sheet shows for one device."""
-    __slots__ = ("on", "on_known", "unknown", "bri", "sync", "sub", "kind", "busy", "pw", "br", "cmd", "fault", "recent")
+    __slots__ = ("on", "on_known", "unknown", "bri", "sync", "sub", "kind", "busy", "pw", "br", "cmd", "fault", "recent", "auto_off_ms")
 
 
 class Model:
@@ -295,6 +314,14 @@ class Model:
         v.br = br
         v.cmd = cmd
         v.fault = bool(dev.get("is_faulty")) and not offline
+        # Time left on the auto-off timer, counted down locally from the poll
+        # that reported it; 0 = not shown. Hidden like control.js does (pending
+        # command, unknown state, offline, not on, lost connection) and also
+        # while "Updating…" after the panel slept: that snapshot is old.
+        v.auto_off_ms = 0
+        left = dev.get("auto_off_in_ms") or 0
+        if kind == "power" and left > 0 and sync == "ok" and on and self.freshness()[0] in ("live", "aging"):
+            v.auto_off_ms = max(1, left - ticks_diff(ticks_ms(), self.snapshot_at))
         v.recent = kind == "input" and bool(dev.get("last_event_type")) and self.event_age(dev) < RECENT_PRESS_MS
         return v
 
@@ -635,15 +662,21 @@ class Model:
         if s == "unconfirmed":
             r = self.reported_text(dev, v.cmd)
             return s, "Not confirmed", r[:1].upper() + r[1:] + ". Try again."
+        upd = "Updated " + ago(ticks_diff(ticks_ms(), self.last_ok_at))
         if v.kind == "input":
-            return "ok", "Listening", "Updated " + ago(ticks_diff(ticks_ms(), self.last_ok_at))
-        return "ok", "Confirmed by device", "Updated " + ago(ticks_diff(ticks_ms(), self.last_ok_at))
+            return "ok", "Listening", upd
+        if v.auto_off_ms:
+            upd = "Switches off in " + auto_off_left(v.auto_off_ms) + ". " + upd
+        elif (dev.get("auto_off_seconds") or 0) > 0:
+            upd = "Auto off after " + auto_off_period(dev["auto_off_seconds"]) + ". " + upd
+        return "ok", "Confirmed by device", upd
 
 
 def _same(a, b):
-    """Equal for display purposes: the event age ticks on every poll."""
+    """Equal for display purposes: the event age and the auto-off time left
+    tick on every poll (the len() check still sees one appear or vanish)."""
     for k, v in b.items():
-        if k in ("last_event_age_ms", "_event_at"):
+        if k in ("last_event_age_ms", "_event_at", "auto_off_in_ms"):
             continue
         if a.get(k) != v:
             return False

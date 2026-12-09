@@ -1,0 +1,354 @@
+[
+  {
+    "in": "",
+    "seconds": 0
+  },
+  {
+    "in": "   ",
+    "seconds": 0
+  },
+  {
+    "in": "0",
+    "seconds": 0
+  },
+  {
+    "in": "00",
+    "seconds": 0
+  },
+  {
+    "in": "0s",
+    "seconds": 0
+  },
+  {
+    "in": "1",
+    "seconds": 1
+  },
+  {
+    "in": " 90 ",
+    "seconds": 90
+  },
+  {
+    "in": "\t90\n",
+    "seconds": 90
+  },
+  {
+    "in": "90s",
+    "seconds": 90
+  },
+  {
+    "in": "30m",
+    "seconds": 1800
+  },
+  {
+    "in": "1h30m",
+    "seconds": 5400
+  },
+  {
+    "in": "1m30s",
+    "seconds": 90
+  },
+  {
+    "in": "1h",
+    "seconds": 3600
+  },
+  {
+    "in": "5m5m",
+    "seconds": 600
+  },
+  {
+    "in": "1h0m0s",
+    "seconds": 3600
+  },
+  {
+    "in": "01m",
+    "seconds": 60
+  },
+  {
+    "in": "0000000000000000000000001",
+    "seconds": 1
+  },
+  {
+    "in": "86400",
+    "seconds": 86400
+  },
+  {
+    "in": "24h",
+    "seconds": 86400
+  },
+  {
+    "in": "23h59m60s",
+    "seconds": 86400
+  },
+  {
+    "in": "1440m",
+    "seconds": 86400
+  },
+  {
+    "in": "86400s",
+    "seconds": 86400
+  },
+  {
+    "in": "-1",
+    "error": "auto off \"-1\" must not be negative"
+  },
+  {
+    "in": "-5m",
+    "error": "auto off \"-5m\" must not be negative"
+  },
+  {
+    "in": "-0",
+    "error": "auto off \"-0\" must not be negative"
+  },
+  {
+    "in": "- 5",
+    "error": "auto off \"- 5\" must not be negative"
+  },
+  {
+    "in": "-abc",
+    "error": "auto off \"-abc\" must not be negative"
+  },
+  {
+    "in": "1.5m",
+    "error": "auto off \"1.5m\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "0.5",
+    "error": "auto off \"0.5\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "1.",
+    "error": "auto off \"1.\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": ".5",
+    "error": "auto off \".5\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "1.0",
+    "error": "auto off \"1.0\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "1h.5m",
+    "error": "auto off \"1h.5m\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "1e3",
+    "error": "auto off \"1e3\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5.m",
+    "error": "auto off \"5.m\": fractions are not allowed, use whole units such as 1m30s"
+  },
+  {
+    "in": "500ms",
+    "error": "auto off \"500ms\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "1s500ms",
+    "error": "auto off \"1s500ms\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "10us",
+    "error": "auto off \"10us\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "10µs",
+    "error": "auto off \"10µs\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "10μs",
+    "error": "auto off \"10μs\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "1ns",
+    "error": "auto off \"1ns\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "+0",
+    "error": "auto off \"+0\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "+5m",
+    "error": "auto off \"+5m\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "+5ms",
+    "error": "auto off \"+5ms\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "86401",
+    "error": "auto off \"86401\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "24h1s",
+    "error": "auto off \"24h1s\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "25h",
+    "error": "auto off \"25h\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "1441m",
+    "error": "auto off \"1441m\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "99999999999999999999",
+    "error": "auto off \"99999999999999999999\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "9999999999999h",
+    "error": "auto off \"9999999999999h\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "9223372036854775807",
+    "error": "auto off \"9223372036854775807\" exceeds the maximum of 24h"
+  },
+  {
+    "in": "9223372036854775808ns9223372036854775808ns",
+    "error": "auto off \"9223372036854775808ns9223372036854775808ns\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "99999999999999999999ns",
+    "error": "auto off \"99999999999999999999ns\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "9223372036854775807ns",
+    "error": "auto off \"9223372036854775807ns\": the smallest unit is a second (s)"
+  },
+  {
+    "in": "9223372036854775808ns",
+    "error": "auto off \"9223372036854775808ns\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "abc",
+    "error": "auto off \"abc\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "30 m",
+    "error": "auto off \"30 m\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "30M",
+    "error": "auto off \"30M\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "m",
+    "error": "auto off \"m\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1d",
+    "error": "auto off \"1d\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "+5",
+    "error": "auto off \"+5\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "+",
+    "error": "auto off \"+\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "h",
+    "error": "auto off \"h\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1h30",
+    "error": "auto off \"1h30\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "30mm",
+    "error": "auto off \"30mm\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "0x10",
+    "error": "auto off \"0x10\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1_000",
+    "error": "auto off \"1_000\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "١٢",
+    "error": "auto off \"١٢\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5\"",
+    "error": "auto off \"5\\\"\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "a\\b",
+    "error": "auto off \"a\\\\b\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1\t2",
+    "error": "auto off \"1\\t2\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": " 5m ",
+    "seconds": 300
+  },
+  {
+    "in": " 5m",
+    "seconds": 300
+  },
+  {
+    "in": "﻿5m",
+    "error": "auto off \"\\ufeff5m\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5m",
+    "seconds": 300
+  },
+  {
+    "in": "5 m",
+    "error": "auto off \"5\\u00a0m\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5​m",
+    "error": "auto off \"5\\u200bm\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5\u0007",
+    "error": "auto off \"5\\a\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "5",
+    "error": "auto off \"5\\x7f\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "😀",
+    "error": "auto off \"😀\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1constructor",
+    "error": "auto off \"1constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1toString",
+    "error": "auto off \"1toString\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1__proto__",
+    "error": "auto off \"1__proto__\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1hasOwnProperty",
+    "error": "auto off \"1hasOwnProperty\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1valueOf",
+    "error": "auto off \"1valueOf\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "1h1constructor",
+    "error": "auto off \"1h1constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "constructor",
+    "error": "auto off \"constructor\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  },
+  {
+    "in": "__proto__",
+    "error": "auto off \"__proto__\" is not valid: use whole seconds (90) or a duration such as 30m or 1h30m"
+  }
+]

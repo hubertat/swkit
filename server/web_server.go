@@ -177,9 +177,11 @@ func (ws *WebServer) handleApiState(w http.ResponseWriter, r *http.Request) {
 	state := ws.provider.GetState()
 	summary := state.Summary()
 
+	now := time.Now()
 	resp := apiStateResponse{
-		Name:      state.Name,
-		Timestamp: state.Timestamp,
+		Name:           state.Name,
+		Timestamp:      state.Timestamp,
+		AutoOffRunning: state.AutoOffRunning,
 		Summary: apiSummary{
 			DriversTotal:        summary.DriversTotal,
 			DriversReady:        summary.DriversReady,
@@ -228,6 +230,8 @@ func (ws *WebServer) handleApiState(w http.ResponseWriter, r *http.Request) {
 			Brightness:      d.Brightness,
 			SceneStateIndex: d.SceneStateIndex,
 			SceneStateNames: d.SceneStateNames,
+			AutoOffSeconds:  d.AutoOffSeconds,
+			AutoOffInMs:     d.AutoOffRemaining(now).Milliseconds(),
 		}
 		if !d.LastEventTime.IsZero() {
 			dev.LastEventTime = &d.LastEventTime
@@ -374,6 +378,9 @@ type apiStateResponse struct {
 	HomeKit    apiHomeKit      `json:"homekit"`
 	Services   apiServices     `json:"services"`
 	ConfigJSON json.RawMessage `json:"config_json,omitempty"`
+	// AutoOffRunning is false in a program that does not run auto-off
+	// timers (the standalone TUI); configured periods are then shown only.
+	AutoOffRunning bool `json:"auto_off_running"`
 }
 
 type apiServices struct {
@@ -428,6 +435,12 @@ type apiDevice struct {
 	Brightness      int      `json:"brightness,omitempty"`
 	SceneStateIndex int      `json:"scene_state_index,omitempty"`
 	SceneStateNames []string `json:"scene_state_names,omitempty"`
+
+	// Auto-off, as on the control API: the device's own configured period
+	// (omitted when none) and the time until the running timer of its power
+	// output switches it off (at least 1; omitted when none runs).
+	AutoOffSeconds int   `json:"auto_off_seconds,omitempty"`
+	AutoOffInMs    int64 `json:"auto_off_in_ms,omitempty"`
 }
 
 type apiControlRelation struct {

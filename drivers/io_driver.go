@@ -184,6 +184,16 @@ type LevelSwitchable interface {
 	SetLevelSwitchesPower(bool)
 }
 
+// PowerChannelAliased is implemented by an analog output that, once its level
+// carries power (LevelSwitchable), switches the same power channel as a
+// digital output of the same driver: a Shelly Light component is reachable
+// as d_out (on/off) and as a_out (level). PowerChannelAlias returns that
+// digital output's String(). Used only to warn that auto-off treats the two
+// as different outputs.
+type PowerChannelAliased interface {
+	PowerChannelAlias() string
+}
+
 // PushEventEmitter represents an input that emits events, as in PushEvent type
 type PushEventEmitter interface {
 	Subscribe(eventTypes PushEvent, handler func(PushEvent)) error

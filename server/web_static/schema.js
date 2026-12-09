@@ -2252,6 +2252,137 @@
         return { nodes: nodes, edges: edges };
     }
 
+    // ---- Auto-off period: JavaScript twin of app.ParseAutoOff ----
+    //
+    // parseAutoOff accepts and rejects exactly what app.ParseAutoOff does,
+    // with the same messages (Go's %q quoting included), so the editor can
+    // reject input before a save. Keep the two in step; the shared case
+    // table is app/testdata/auto_off_cases.json. Returns {seconds} or
+    // {error}.
+    const AUTO_OFF_MAX_SECONDS = 86400;
+    // unicode.IsSpace, which strings.TrimSpace uses (String.prototype.trim
+    // differs: it trims U+FEFF and keeps U+0085).
+    const GO_SPACE = '\t\n\v\f\r \u0085   -     　';
+    const GO_TRIM_RE = new RegExp('^[' + GO_SPACE + ']+|[' + GO_SPACE + ']+$', 'g');
+    const GO_PRINT_RE = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u;
+    // Lookup tables are Maps: a unit such as "constructor" or "__proto__"
+    // must not resolve to an inherited object property.
+    const GO_DURATION_UNITS = new Map([
+        ['ns', 1n], ['us', 1000n], ['µs', 1000n], ['μs', 1000n],
+        ['ms', 1000000n], ['s', 1000000000n], ['m', 60000000000n], ['h', 3600000000000n],
+    ]);
+
+    // goQuote is strconv.Quote (what %q prints for a string).
+    function goQuote(s) {
+        const named = new Map([['\x07', '\\a'], ['\b', '\\b'], ['\f', '\\f'], ['\n', '\\n'], ['\r', '\\r'], ['\t', '\\t'], ['\v', '\\v']]);
+        let out = '"';
+        for (const ch of s) {
+            const cp = ch.codePointAt(0);
+            if (ch === '"' || ch === '\\') { out += '\\' + ch; continue; }
+            if ((cp >= 0x20 && cp < 0x7f) || (cp >= 0x80 && GO_PRINT_RE.test(ch))) { out += ch; continue; }
+            if (named.has(ch)) { out += named.get(ch); continue; }
+            if (cp < 0x20 || cp === 0x7f) out += '\\x' + cp.toString(16).padStart(2, '0');
+            else if (cp < 0x10000) out += '\\u' + cp.toString(16).padStart(4, '0');
+            else out += '\\U' + cp.toString(16).padStart(8, '0');
+        }
+        return out + '"';
+    }
+
+    // goParseDurationOK reports whether time.ParseDuration accepts s. Only
+    // called for text with no '.' and no leading '-', so fractions and the
+    // sign of a negative need no handling here.
+    function goParseDurationOK(s) {
+        const LIMIT = 1n << 63n;
+        if (s[0] === '+') s = s.slice(1);
+        if (s === '0') return true;
+        if (s === '') return false;
+        let d = 0n;
+        while (s !== '') {
+            const digits = /^[0-9]*/.exec(s)[0];
+            if (digits === '') return false;
+            let v = 0n;
+            for (const c of digits) {
+                if (v > LIMIT / 10n) return false;
+                v = v * 10n + BigInt(c);
+                if (v > LIMIT) return false;
+            }
+            s = s.slice(digits.length);
+            const unitText = /^[^.0-9]*/.exec(s)[0];
+            if (unitText === '') return false;
+            const unit = GO_DURATION_UNITS.get(unitText);
+            if (unit === undefined) return false;
+            s = s.slice(unitText.length);
+            if (v > LIMIT / unit) return false;
+            d = BigInt.asUintN(64, d + v * unit); // uint64, as in Go
+            if (d > LIMIT) return false;
+        }
+        return d <= LIMIT - 1n;
+    }
+
+    function parseAutoOff(text) {
+        const s = String(text == null ? '' : text).replace(GO_TRIM_RE, '');
+        const q = goQuote(s);
+        const invalid = { error: 'auto off ' + q + ' is not valid: use whole seconds (90) or a duration such as 30m or 1h30m' };
+        const tooLong = { error: 'auto off ' + q + ' exceeds the maximum of ' + formatAutoOff(AUTO_OFF_MAX_SECONDS) };
+        if (s === '') return { seconds: 0 };
+        if (s[0] === '-') return { error: 'auto off ' + q + ' must not be negative' };
+        if (/^[0-9]+$/.test(s)) {
+            const n = BigInt(s);
+            return n > BigInt(AUTO_OFF_MAX_SECONDS) ? tooLong : { seconds: Number(n) };
+        }
+        if (s.indexOf('.') !== -1) {
+            return { error: 'auto off ' + q + ': fractions are not allowed, use whole units such as 1m30s' };
+        }
+        if (!/^([0-9]+[hms])+$/.test(s)) {
+            if (goParseDurationOK(s)) return { error: 'auto off ' + q + ': the smallest unit is a second (s)' };
+            return invalid;
+        }
+        const per = new Map([['h', 3600n], ['m', 60n], ['s', 1n]]);
+        let total = 0n;
+        for (const m of s.matchAll(/([0-9]+)([hms])/g)) total += BigInt(m[1]) * per.get(m[2]);
+        return total > BigInt(AUTO_OFF_MAX_SECONDS) ? tooLong : { seconds: Number(total) };
+    }
+
+    // formatAutoOff mirrors app.FormatStepDelay for whole seconds ("1h30m");
+    // 0 (never) is shown as an empty field.
+    function formatAutoOff(seconds) {
+        if (!(seconds > 0)) return '';
+        const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), sec = seconds % 60;
+        return (h ? h + 'h' : '') + (m ? m + 'm' : '') + (sec ? sec + 's' : '');
+    }
+
+    // autoOffFieldEl edits entry.AutoOffSeconds as text in the shared
+    // grammar. Invalid input keeps the previous value, shows the error next
+    // to the field and keeps the typed text for correction; a valid value is
+    // shown back in its canonical form. 0 removes the field from the entry.
+    function autoOffFieldEl(entry) {
+        const wrap = mkEl('div', { class: 'edit-field' });
+        wrap.appendChild(mkEl('label', { class: 'edit-label' }, 'Auto off'));
+        const input = mkEl('input', { type: 'text', class: 'edit-input', placeholder: 'never (e.g. 30m, 1h30m, 90)' });
+        input.value = formatAutoOff(entry.AutoOffSeconds || 0);
+        const errEl = mkEl('div', { class: 'edit-field-error' });
+        errEl.style.display = 'none';
+        input.addEventListener('blur', function() {
+            const res = parseAutoOff(input.value);
+            if (res.error) {
+                errEl.textContent = res.error;
+                errEl.style.display = '';
+                return;
+            }
+            errEl.style.display = 'none';
+            input.value = formatAutoOff(res.seconds);
+            if (res.seconds === (entry.AutoOffSeconds || 0)) return; // unchanged: no-op
+            if (res.seconds > 0) entry.AutoOffSeconds = res.seconds;
+            else delete entry.AutoOffSeconds;
+            markDirty();
+            scheduleRedrawEdit();
+        });
+        input.addEventListener('keydown', function(e) { if (e.key === 'Enter') input.blur(); });
+        wrap.appendChild(input);
+        wrap.appendChild(errEl);
+        return wrap;
+    }
+
     // ---- Form field builders ----
 
     function labeledField(labelText, inputEl) {
@@ -2480,6 +2611,7 @@
         panel.appendChild(ioFieldEl('Digital Out', entry.DigitalOutName, 'd_out', function(v) {
             entry.DigitalOutName = v; markDirty(); scheduleRedrawEdit();
         }));
+        panel.appendChild(autoOffFieldEl(entry));
         panel.appendChild(checkboxFieldEl('Disable HomeKit', entry.DisableHomekit, function(v) {
             entry.DisableHomekit = v; markDirty(); redrawEdit();
         }));
@@ -2490,6 +2622,7 @@
         panel.appendChild(ioFieldEl('Digital Out', entry.DigitalOutName, 'd_out', function(v) {
             entry.DigitalOutName = v; markDirty(); scheduleRedrawEdit();
         }));
+        panel.appendChild(autoOffFieldEl(entry));
         panel.appendChild(checkboxFieldEl('Disable HomeKit', entry.DisableHomekit, function(v) {
             entry.DisableHomekit = v; markDirty(); redrawEdit();
         }));
@@ -2508,6 +2641,7 @@
         panel.appendChild(labeledField('Default Setpoint (0-100)', numberInputEl(entry.DefaultSetpoint, 0, 100, function(v) {
             entry.DefaultSetpoint = Math.max(0, Math.min(100, v)); markDirty(); scheduleRedrawEdit();
         })));
+        panel.appendChild(autoOffFieldEl(entry));
         panel.appendChild(checkboxFieldEl('Disable HomeKit', entry.DisableHomekit, function(v) {
             entry.DisableHomekit = v; markDirty(); redrawEdit();
         }));
@@ -3291,6 +3425,8 @@
 
     window.swkitSchema = {
         render: render,
+        parseAutoOff: parseAutoOff,
+        formatAutoOff: formatAutoOff,
         hasUnsavedChanges: function() { return S.editMode && S.dirty; },
         discardSilently: function() {
             S.editMode = false;

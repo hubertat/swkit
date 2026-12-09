@@ -54,12 +54,23 @@ type appServices struct {
 	hkErrCh       <-chan error
 }
 
-// loadSwKit reads the config file, unmarshals it, and calls Setup.
+// loadSwKit reads the config file, unmarshals it, runs the hardware-free
+// Preflight and then Setup, with auto-off enabled (the daemon is the only
+// program that runs auto-off timers, Q12).
 func loadSwKit(configPath string, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
 	sk, err := parseSwKit(configPath)
 	if err != nil {
 		return nil, err
 	}
+	return setupSwKit(sk, ctx, logger)
+}
+
+// setupSwKit is loadSwKit after parsing: Preflight, EnableAutoOff, Setup.
+func setupSwKit(sk *swkit.SwKit, ctx context.Context, logger *log.Logger) (*swkit.SwKit, error) {
+	if err := sk.Preflight(); err != nil {
+		return nil, err
+	}
+	sk.EnableAutoOff()
 	if err := sk.Setup(ctx, logger); err != nil {
 		return nil, err
 	}
@@ -79,27 +90,43 @@ func parseSwKit(configPath string) (*swkit.SwKit, error) {
 	return sk, nil
 }
 
-// startServices starts the sync ticker and HomeKit (if configured) for sk.
+// startHomeKit and runTicker are what startServices calls; tests wrap them to
+// observe the order.
+var (
+	startHomeKit = (*swkit.SwKit).StartHomeKit
+	runTicker    = (*swkit.SwKit).StartTicker
+	// beforeProviderSwap runs in performReload after the new instance's
+	// Setup succeeded and before the providers are swapped to it (tests
+	// hold the reload there).
+	beforeProviderSwap = func(*swkit.SwKit) {}
+)
+
+// startServices starts HomeKit (if configured) and then the sync ticker for sk.
+//
+// The ticker starts only after StartHomeKit has returned: StartHomeKit runs
+// every device's InitHk synchronously (also when it then fails to start the
+// server), and a Sync running in the middle of an InitHk would see a
+// half-initialised accessory.
 func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time.Duration, forceEvery int, version string, logger *log.Logger) *appServices {
 	ctx, cancel := context.WithCancel(parentCtx)
-
-	done := make(chan struct{})
-	go func() {
-		sk.StartTicker(ctx, syncDuration, forceEvery)
-		close(done)
-	}()
 
 	var hkCancel func()
 	var hkErrCh <-chan error
 	if len(sk.HkPin) == 8 {
 		var err error
-		hkCancel, hkErrCh, err = sk.StartHomeKit(ctx, version)
+		hkCancel, hkErrCh, err = startHomeKit(sk, ctx, version)
 		if err != nil {
 			logger.Error("failed to start HomeKit", "err", err)
 		} else {
 			logger.Info("HomeKit started", "pin", sk.HkPin)
 		}
 	}
+
+	done := make(chan struct{})
+	go func() {
+		runTicker(sk, ctx, syncDuration, forceEvery)
+		close(done)
+	}()
 
 	return &appServices{
 		serviceCancel: cancel,
@@ -110,8 +137,8 @@ func startServices(parentCtx context.Context, sk *swkit.SwKit, syncDuration time
 }
 
 // performReload loads the new config, stops old services, swaps the provider, and starts new services.
-// Config is parsed first for early validation; drivers (and MQTT) are only set up after old ones are torn down.
-// On config parse failure, the old sk and svcs are returned unchanged so the app keeps running.
+// Config is parsed and preflighted first for early validation; drivers (and MQTT) are only set up after old ones are torn down.
+// On a config parse or preflight failure, the old sk and svcs are returned unchanged so the app keeps running.
 func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.SwKitProvider, configProvider *swkit.SwKitConfigProvider,
 	svcs *appServices, parentCtx context.Context, syncDuration time.Duration, forceEvery int, version string, logger *log.Logger) (*swkit.SwKit, *appServices) {
 
@@ -119,6 +146,14 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	newSk, err := parseSwKit(configPath)
 	if err != nil {
 		logger.Error("reload failed (config parse error), keeping current config", "err", err)
+		return currentSk, svcs
+	}
+
+	// Semantic checks that need no hardware (e.g. an out-of-range
+	// AutoOffSeconds from a hand edit) run before anything is stopped, so an
+	// invalid config keeps the running instance, and its timers, in place.
+	if err := newSk.Preflight(); err != nil {
+		logger.Error("reload failed (invalid config), keeping current config", "err", err)
 		return currentSk, svcs
 	}
 
@@ -134,7 +169,9 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 		logger.Error("error closing old SwKit drivers", "err", closeErr)
 	}
 
-	// Now set up new drivers and MQTT connections.
+	// Now set up new drivers and MQTT connections, with auto-off enabled
+	// before Setup so it governs devices from the moment they exist.
+	newSk.EnableAutoOff()
 	if err := newSk.Setup(parentCtx, logger); err != nil {
 		logger.Error("reload failed (setup error), no active config — restart required", "err", err)
 		return currentSk, svcs
@@ -145,6 +182,7 @@ func performReload(configPath string, currentSk *swkit.SwKit, provider *swkit.Sw
 	// keeps reading/writing through the old (now-closed) SwKit, and a save
 	// triggered from the web UI (which itself causes a reload) would revert
 	// any changes this reload just picked up.
+	beforeProviderSwap(newSk)
 	provider.Reload(newSk)
 	configProvider.Swap(newSk)
 

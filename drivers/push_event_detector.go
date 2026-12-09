@@ -112,18 +112,24 @@ func (ped *PushEventDetector) Start() {
 	go ped.pollLoop()
 }
 
-// Stop stops the polling goroutine and cleans up resources.
+// Stop stops the polling goroutine and cleans up resources. It returns once
+// the polling goroutine has taken the stop, i.e. after the detection pass in
+// progress (and any handler it runs) has finished. The handoff is made after
+// releasing mu, which that pass takes to publish its health.
 func (ped *PushEventDetector) Stop() {
 	ped.mu.Lock()
-	defer ped.mu.Unlock()
-
 	if ped.stopped {
+		ped.mu.Unlock()
 		return
 	}
-
 	ped.stopped = true
-	if ped.ticker != nil {
+	running := ped.ticker != nil
+	if running {
 		ped.ticker.Stop()
+	}
+	ped.mu.Unlock()
+
+	if running {
 		ped.quit <- true
 		close(ped.quit)
 	}
@@ -160,10 +166,15 @@ func (ped *PushEventDetector) String() string {
 
 // IsHealthy returns the health status of the detector.
 // Implements PushEventEmitter interface.
+//
+// The detector's own flag is read under mu, which is released before the
+// input's health is asked: the input may take its driver's lock (Wago), and
+// a driver Close holding that lock must be able to Stop the detector.
 func (ped *PushEventDetector) IsHealthy() bool {
 	ped.mu.Lock()
-	defer ped.mu.Unlock()
-	return ped.healthy && ped.input.IsHealthy()
+	healthy := ped.healthy
+	ped.mu.Unlock()
+	return healthy && ped.input.IsHealthy()
 }
 
 // pollLoop is the main goroutine that polls the input and runs the state machine.

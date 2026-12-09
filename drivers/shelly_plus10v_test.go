@@ -185,7 +185,8 @@ func TestShellyAnalogOutputLevelSwitchesPower(t *testing.T) {
 	if err := dev.FillStatus(shelly.GetStatus{Light0: []byte(`{"output":false,"brightness":50}`)}); err != nil {
 		t.Fatalf("FillStatus: %v", err)
 	}
-	aout := &ShellyAnalogOutput{deviceId: plus10vId, lightNo: 0, dev: dev}
+	aout := &ShellyAnalogOutput{deviceId: plus10vId, lightNo: 0}
+	aout.dev.Store(dev)
 
 	if v, _ := aout.GetState(); v != 50 {
 		t.Errorf("brightness-only GetState while off = %d, want 50", v)

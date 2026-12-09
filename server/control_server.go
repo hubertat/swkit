@@ -218,6 +218,14 @@ type controlDeviceResponse struct {
 	// LastEventAgeMs is how long ago the button's last event happened, so the
 	// client can show a relative time without trusting its own clock.
 	LastEventAgeMs int64 `json:"last_event_age_ms,omitempty"`
+	// AutoOffSeconds is the device's own configured auto-off period;
+	// omitted when none is configured for it.
+	AutoOffSeconds int `json:"auto_off_seconds,omitempty"`
+	// AutoOffInMs is the time until the running auto-off timer of the
+	// device's power output switches it off (at least 1); omitted when no
+	// timer is running. Relative, like LastEventAgeMs, so the client counts
+	// down from it without trusting its own clock.
+	AutoOffInMs int64 `json:"auto_off_in_ms,omitempty"`
 }
 
 // handleDeviceList returns the list of devices with their current state
@@ -228,6 +236,7 @@ func (cs *ControlServer) handleDeviceList(w http.ResponseWriter, r *http.Request
 	}
 
 	state := cs.provider.GetState()
+	now := time.Now()
 	result := make([]controlDeviceResponse, 0, len(state.Devices))
 
 	for i, d := range state.Devices {
@@ -239,17 +248,19 @@ func (cs *ControlServer) handleDeviceList(w http.ResponseWriter, r *http.Request
 		hasBrightness := d.Type == app.DeviceTypeDimmableLight
 
 		resp := controlDeviceResponse{
-			Index:         i,
-			Name:          d.Name,
-			Type:          string(d.Type),
-			IsOn:          d.IsOn,
-			IsHealthy:     d.IsHealthy,
-			IsFaulty:      d.IsFaulty,
-			Controllable:  controllable,
-			HasBrightness: hasBrightness,
-			Brightness:    d.Brightness,
-			LastEventType: d.LastEventType,
-			StateError:    d.StateError,
+			Index:          i,
+			Name:           d.Name,
+			Type:           string(d.Type),
+			IsOn:           d.IsOn,
+			IsHealthy:      d.IsHealthy,
+			IsFaulty:       d.IsFaulty,
+			Controllable:   controllable,
+			HasBrightness:  hasBrightness,
+			Brightness:     d.Brightness,
+			LastEventType:  d.LastEventType,
+			StateError:     d.StateError,
+			AutoOffSeconds: d.AutoOffSeconds,
+			AutoOffInMs:    d.AutoOffRemaining(now).Milliseconds(),
 		}
 		if !d.LastEventTime.IsZero() {
 			resp.LastEventAgeMs = max(time.Since(d.LastEventTime).Milliseconds(), 1)

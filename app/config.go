@@ -75,6 +75,9 @@ type LightEditConfig struct {
 	Name           string
 	DigitalOutName string
 	DisableHomekit bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 // OutletEditConfig represents an editable Outlet configuration
@@ -82,6 +85,9 @@ type OutletEditConfig struct {
 	Name           string
 	DigitalOutName string
 	DisableHomekit bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 // DimmableLightEditConfig represents an editable DimmableLight configuration
@@ -97,6 +103,9 @@ type DimmableLightEditConfig struct {
 	// used when switching on with no earlier level to restore.
 	DefaultSetpoint int
 	DisableHomekit  bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 // ButtonEditConfig represents an editable Button configuration

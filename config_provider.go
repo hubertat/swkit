@@ -103,6 +103,7 @@ func (p *SwKitConfigProvider) editableConfigLocked() app.EditableConfig {
 			Name:           l.Name,
 			DigitalOutName: l.DigitalOutName,
 			DisableHomekit: l.DisableHomekit,
+			AutoOffSeconds: l.AutoOffSeconds,
 		})
 	}
 
@@ -113,6 +114,7 @@ func (p *SwKitConfigProvider) editableConfigLocked() app.EditableConfig {
 			AnalogOutName:   dl.AnalogOutName,
 			DefaultSetpoint: dl.DefaultSetpoint,
 			DisableHomekit:  dl.DisableHomekit,
+			AutoOffSeconds:  dl.AutoOffSeconds,
 		})
 	}
 
@@ -121,6 +123,7 @@ func (p *SwKitConfigProvider) editableConfigLocked() app.EditableConfig {
 			Name:           o.Name,
 			DigitalOutName: o.DigitalOutName,
 			DisableHomekit: o.DisableHomekit,
+			AutoOffSeconds: o.AutoOffSeconds,
 		})
 	}
 
@@ -220,6 +223,7 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 			Name:           l.Name,
 			DigitalOutName: l.DigitalOutName,
 			DisableHomekit: l.DisableHomekit,
+			AutoOffSeconds: l.AutoOffSeconds,
 		}
 	}
 
@@ -231,6 +235,7 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 			AnalogOutName:   dl.AnalogOutName,
 			DefaultSetpoint: dl.DefaultSetpoint,
 			DisableHomekit:  dl.DisableHomekit,
+			AutoOffSeconds:  dl.AutoOffSeconds,
 		}
 	}
 
@@ -240,6 +245,7 @@ func (p *SwKitConfigProvider) saveConfigLocked(config app.EditableConfig) error 
 			Name:           o.Name,
 			DigitalOutName: o.DigitalOutName,
 			DisableHomekit: o.DisableHomekit,
+			AutoOffSeconds: o.AutoOffSeconds,
 		}
 	}
 

@@ -609,14 +609,18 @@ func (wio *WagoIO) mapAoPhysicalToProcess(physicalIndex int) int {
 
 func (wio *WagoIO) Close() error {
 	wio.mu.Lock()
-	defer wio.mu.Unlock()
-
 	wio.isReady = false
+	pushers := wio.pushers
+	wio.mu.Unlock()
 
-	// Stop pushers
-	for _, push := range wio.pushers {
+	// Stop pushers outside mu: a detector's poll and health check read its
+	// input through mu, and Stop waits for the poll in progress.
+	for _, push := range pushers {
 		push.Stop()
 	}
+
+	wio.mu.Lock()
+	defer wio.mu.Unlock()
 
 	// Stop polling
 	if wio.pollTicker != nil {
@@ -854,7 +858,12 @@ func (wdo *WagoDO) String() string {
 	return GetIoIdString(wagoDriverName, IoTypeDigitalOutput, strconv.Itoa(int(wdo.index)))
 }
 
+// SetOnStateUpdate registers the state callback. Set reads it under the
+// driver's mu (while a write may already be in progress), so registration
+// takes the same lock.
 func (wdo *WagoDO) SetOnStateUpdate(onStateUpdate func(bool)) error {
+	wdo.driver.mu.Lock()
+	defer wdo.driver.mu.Unlock()
 	wdo.onStateUpdate = onStateUpdate
 	return nil
 }

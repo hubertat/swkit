@@ -384,6 +384,11 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
     font-variant-numeric: tabular-nums;
 }
 
+/* auto-off countdown, after the state: "On · off in 12m" */
+.dev-timer::before { content: " · "; }
+.dev-timer[hidden] { display: none; }
+.sheet-note { margin-top: 6px; }
+
 /* status badge on the icon's corner: spinner / ! / ? */
 .dev-mark {
     position: absolute;
@@ -626,6 +631,11 @@ html[data-variant="compact"] .dev-bri { display: none; }
 html[data-variant="compact"] .dev:is([data-sync="sending"], [data-sync="waiting"], [data-sync="unconfirmed"], [data-sync="unknown"], [data-sync="offline"]) .dev-sub { display: block; font-size: 0.68rem; }
 html[data-variant="compact"] .dev:is([data-sync="sending"], [data-sync="waiting"], [data-sync="unconfirmed"], [data-sync="unknown"], [data-sync="offline"]) .dev-name { -webkit-line-clamp: 1; }
 html[data-variant="compact"] .dev:not([data-type="dimmable_light"]) { padding-right: 12px; }
+/* compact shows no state line; a running auto-off timer gets one, timer only */
+html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-sub { display: block; font-size: 0.68rem; }
+html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-state { display: none; }
+html[data-variant="compact"] .dev[data-sync="ok"][data-autooff="1"] .dev-name { -webkit-line-clamp: 1; }
+html[data-variant="compact"] .dev-timer::before { content: none; }
 html[data-variant="compact"] .section-head { min-height: 24px; }
 
 /* ---------- Brightness slider ---------- */

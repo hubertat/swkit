@@ -137,6 +137,56 @@ type Model struct {
 	// lastInput is updated on every tea.KeyMsg/tea.MouseMsg and read by the
 	// idle watchdog tick to decide whether the session has gone idle.
 	lastInput time.Time
+
+	// stateReceivedAt is when the current state snapshot arrived (by
+	// clock). Auto-off countdowns progress from it between snapshots and
+	// are hidden once it is older than autoOffStaleAfter.
+	stateReceivedAt time.Time
+	// clock is the presentation clock (nil = time.Now; tests replace it).
+	clock func() time.Time
+}
+
+// autoOffStaleAfter is how old the last state snapshot may be before the
+// auto-off countdown is hidden: polls run every 500 ms, so a snapshot this
+// old means they have stopped completing (a blocked driver read).
+const autoOffStaleAfter = 5 * time.Second
+
+// autoOffTickInterval repaints running auto-off countdowns between state
+// snapshots.
+const autoOffTickInterval = time.Second
+
+// autoOffTickMsg drives the countdown repaint (see autoOffTickInterval).
+type autoOffTickMsg struct{}
+
+func autoOffTick() tea.Cmd {
+	return tea.Tick(autoOffTickInterval, func(time.Time) tea.Msg { return autoOffTickMsg{} })
+}
+
+// now is the model's presentation clock.
+func (m Model) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
+	}
+	return time.Now()
+}
+
+// autoOffLeft is the time left on device's auto-off timer for display, and
+// whether to show it: the controller's deadline counted down locally from
+// when the snapshot arrived, shown only for a usable snapshot (not older
+// than autoOffStaleAfter) of a device that reads on, healthy and readable.
+// The list and the detail use the same rule.
+func (m Model) autoOffLeft(device app.DeviceState) (time.Duration, bool) {
+	if device.AutoOffAt.IsZero() || !device.IsOn || !device.IsHealthy || device.IsFaulty || device.StateError != "" {
+		return 0, false
+	}
+	if m.stateReceivedAt.IsZero() {
+		return 0, false
+	}
+	elapsed := m.now().Sub(m.stateReceivedAt)
+	if elapsed > autoOffStaleAfter {
+		return 0, false
+	}
+	return device.AutoOffRemaining(m.state.Timestamp.Add(max(elapsed, 0))), true
 }
 
 // StateUpdateMsg is sent when state is updated
@@ -269,9 +319,9 @@ func NewModelFromOptions(opts Options) Model {
 // does that lazily via LogsView.Start when the user actually views it.
 func (m Model) Init() tea.Cmd {
 	if m.idleTimeout > 0 {
-		return tea.Batch(m.waitForNextState(), idleWatchdogTick())
+		return tea.Batch(m.waitForNextState(), idleWatchdogTick(), autoOffTick())
 	}
-	return m.waitForNextState()
+	return tea.Batch(m.waitForNextState(), autoOffTick())
 }
 
 // idleWatchdogInterval is how often the idle watchdog checks elapsed time
@@ -809,6 +859,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.logs.Update(msg)
 		return m, cmd
 
+	case autoOffTickMsg:
+		// Nothing to update: the repaint after this message advances the
+		// countdowns (autoOffLeft) and hides them once the snapshot is stale.
+		return m, autoOffTick()
+
 	case StateUpdateMsg:
 		m.applyState(msg.State)
 		return m, m.waitForNextState()
@@ -857,6 +912,7 @@ func (m *Model) applyState(state app.AppState) {
 		m.configEditor.RefreshIfStale()
 	}
 	m.state = state
+	m.stateReceivedAt = m.now()
 }
 
 // refreshState returns a command that fetches a fresh state snapshot off the
@@ -1435,8 +1491,14 @@ func (m Model) renderDeviceList(rows int) string {
 			brightnessText = " " + m.theme.Secondary.Render(itoa(device.Brightness)+"%")
 		}
 
+		// Auto-off countdown (see autoOffLeft)
+		autoOffText := ""
+		if rem, ok := m.autoOffLeft(device); ok {
+			autoOffText = " " + m.theme.Secondary.Render("off in "+formatAutoOffRemaining(rem))
+		}
+
 		line := prefix + icon + " " + m.theme.Primary.Render(padRight(device.Name, 20)) +
-			" " + stateText + brightnessText + eventTimerText + healthText + hkText
+			" " + stateText + brightnessText + autoOffText + eventTimerText + healthText + hkText
 
 		lines = append(lines, style.Render(line))
 	}
@@ -1483,6 +1545,7 @@ func (m Model) renderDeviceDetail() string {
 	if device.Type == app.DeviceTypeDimmableLight {
 		lines = append(lines, m.theme.Secondary.Render("Brightness: ")+itoa(device.Brightness)+"%")
 	}
+	lines = append(lines, m.autoOffDetailLines(device)...)
 
 	// IO Config section
 	hasIo := device.OutputIoId != "" || device.RgbwIoId != "" || device.AnalogIoId != "" || device.EventInputId != ""
@@ -1537,6 +1600,43 @@ func (m Model) renderDeviceDetail() string {
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+// autoOffDetailLines is the auto-off part of the device detail: the
+// configured period and, while a timer runs, the time left (shown under the
+// same rule as the list, autoOffLeft). In a program
+// that does not run the timers (the standalone TUI) it says so instead.
+func (m Model) autoOffDetailLines(device app.DeviceState) []string {
+	var lines []string
+	if device.AutoOffSeconds > 0 {
+		period := app.FormatStepDelay(time.Duration(device.AutoOffSeconds) * time.Second)
+		line := m.theme.Secondary.Render("Auto off: ") + period
+		if !m.state.AutoOffRunning {
+			line += m.theme.Muted.Render(" (timers are not running in this program)")
+		}
+		lines = append(lines, line)
+	}
+	if rem, ok := m.autoOffLeft(device); ok {
+		lines = append(lines, m.theme.Secondary.Render("Off in:   ")+m.theme.On.Render(formatAutoOffRemaining(rem)))
+	}
+	return lines
+}
+
+// formatAutoOffRemaining is the time left on an auto-off timer, coarser as
+// it grows: "42s", "4m 05s", "12m", "1h 05m". Seconds round up, so the
+// display never reads 0s while the timer is still running.
+func formatAutoOffRemaining(d time.Duration) string {
+	s := int((d + time.Second - 1) / time.Second)
+	switch {
+	case s < 60:
+		return fmt.Sprintf("%ds", s)
+	case s < 10*60:
+		return fmt.Sprintf("%dm %02ds", s/60, s%60)
+	case s < 3600:
+		return fmt.Sprintf("%dm", s/60)
+	default:
+		return fmt.Sprintf("%dh %02dm", s/3600, (s%3600)/60)
+	}
 }
 
 // renderHomeKit renders the HomeKit view

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
@@ -16,12 +17,15 @@ type LightConfig struct {
 	Name           string
 	DigitalOutName string
 	DisableHomekit bool
+	// AutoOffSeconds, when > 0, switches the device off this many seconds
+	// after it was switched on (0 = never, max app.MaxAutoOffSeconds).
+	AutoOffSeconds int `json:",omitzero"`
 }
 
 type Light struct {
 	name           string
 	disableHomekit bool
-	isFaulty       bool
+	isFaulty       atomic.Bool
 
 	output       drivers.DigitalOutput
 	withCallback bool
@@ -30,6 +34,11 @@ type Light struct {
 	hk    *accessory.Lightbulb
 	fault *characteristic.StatusFault
 	lock  sync.Mutex
+
+	// autoOff is the instance's auto-off controller, set by Setup before the
+	// light can be commanded (nil when built outside Setup). Power commands
+	// of a member go through it; otherwise they go straight to the output.
+	autoOff *autoOffController
 }
 
 func NewLight(config LightConfig, dOut drivers.DigitalOutput, logger *log.Logger) *Light {
@@ -86,25 +95,27 @@ func (li *Light) Name() string {
 
 // Sync() is called periodically by swkit managing server to sync from drivers io
 // If subscribe model is available and used this should be skipped
-// If there is no homekit, there is no internal state - skip
+// If there is no homekit, there is no internal state - skip. That includes a
+// light whose accessory was never initialised (no HomeKit PIN configured, or
+// a sync before StartHomeKit ran).
 func (li *Light) Sync(force bool) (err error) {
-	if li.disableHomekit {
+	if li.disableHomekit || li.hk == nil {
 		return nil
 	}
 
 	if li.withCallback && !force {
 		if li.output.IsHealthy() {
-			if li.isFaulty {
+			if li.isFaulty.Load() {
 				li.logger.Debug("light health restored", "light", li.name)
 			}
 			li.fault.SetValue(characteristic.StatusFaultNoFault)
-			li.isFaulty = false
+			li.isFaulty.Store(false)
 		} else {
-			if !li.isFaulty {
+			if !li.isFaulty.Load() {
 				li.logger.Debug("light became faulty", "light", li.name)
 			}
 			li.fault.SetValue(characteristic.StatusFaultGeneralFault)
-			li.isFaulty = true
+			li.isFaulty.Store(true)
 		}
 		return nil
 	}
@@ -116,13 +127,13 @@ func (li *Light) Sync(force bool) (err error) {
 
 	if err != nil {
 		li.fault.SetValue(characteristic.StatusFaultGeneralFault)
-		li.isFaulty = true
+		li.isFaulty.Store(true)
 		li.logger.Debug("sync failed to get state", "light", li.name, "err", err)
 		return errors.Wrap(err, "Sync failed on output.GetState()")
 	}
 
 	li.fault.SetValue(characteristic.StatusFaultNoFault)
-	li.isFaulty = false
+	li.isFaulty.Store(false)
 
 	if onState != li.hk.Lightbulb.On.Value() {
 		li.logger.Debug("sync detected state mismatch, updating homekit", "light", li.name, "hwState", onState, "hkState", li.hk.Lightbulb.On.Value())
@@ -138,11 +149,30 @@ func (li *Light) GetState() (bool, error) {
 }
 
 func (li *Light) SetValue(state bool) {
+	_ = li.setValue(state)
+}
+
+// setValue is SetValue returning errAutoOffClosed when a member's command was
+// refused (instance closing). Other errors are logged, not returned, as
+// SetValue has always dropped them.
+func (li *Light) setValue(state bool) error {
 	li.logger.Debug("setting light value", "light", li.name, "state", state)
+	if handled, err := li.autoOff.setPower(li, state); handled {
+		return autoOffCommandResult(li.logger, li.name, err)
+	}
 	li.output.Set(state)
+	return nil
 }
 
 func (li *Light) Toggle() {
+	_ = li.toggle()
+}
+
+// toggle is Toggle returning errAutoOffClosed when refused (see setValue).
+func (li *Light) toggle() error {
+	if handled, err := li.autoOff.toggle(li); handled {
+		return autoOffCommandResult(li.logger, li.name, err)
+	}
 	oldState, err := li.output.GetState()
 	if err == nil {
 		li.logger.Debug("toggling light", "light", li.name, "oldState", oldState, "newState", !oldState)
@@ -150,4 +180,10 @@ func (li *Light) Toggle() {
 	} else {
 		li.logger.Debug("toggle failed to get current state", "light", li.name, "err", err)
 	}
+	return nil
 }
+
+// powerWrite and rawPowerState make the light an autoOffMember; only the
+// controller calls them.
+func (li *Light) powerWrite(on bool) error     { return li.output.Set(on) }
+func (li *Light) rawPowerState() (bool, error) { return li.output.GetState() }
